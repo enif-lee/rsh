@@ -601,6 +601,40 @@ fn ordinary_session_scrolls_with_a_header_overlay_and_full_terminal_size() {
 }
 
 #[test]
+fn backspace_edits_the_remote_line_in_the_terminal_view() {
+    let server = Server::spawn();
+    server.allow("fixture.example", "token");
+    let dir = Temp::new("backspace");
+    let auth = dir.0.join("known");
+    let mut store = AuthStore::new();
+    store.insert("fixture.example", "token");
+    store.save(&auth).unwrap();
+    let address = server.addr().to_string();
+    let command = "stty erase '^?'; printf '\\nREADY> '; read reply; printf 'RESULT:%s\\n' \"$reply\"; read finish";
+    let args = [
+        "--auth", auth.to_str().unwrap(), "--peer", &address, "fixture.example",
+        "backspace", "--", command,
+    ];
+    let mut menu = Menu::start(&args, &dir.0, false, "xterm-256color");
+    menu.wait("READY>");
+    menu.send(b"keepXY");
+    menu.wait("READY> keepXY");
+    menu.send(b"\x1b[127;");
+    menu.send(b"1u");
+    menu.wait_for("encoded Backspace removes Y", |text| {
+        text.lines().any(|line| line == "READY> keepX")
+    });
+    menu.send(b"\x7f");
+    menu.wait_for("legacy Backspace removes X", |text| {
+        text.lines().any(|line| line == "READY> keep")
+    });
+    menu.send(b"\r");
+    menu.wait_for("edited line reached the remote PTY", |text| {
+        text.lines().any(|line| line == "RESULT:keep")
+    });
+}
+
+#[test]
 fn header_stats_toggle_live_and_persist_as_global_defaults() {
     let server = Server::spawn();
     server.allow("fixture.example", "token");

@@ -282,6 +282,14 @@ impl Viewport {
                 if !matches!(unit, Unit::Report) {
                     self.live();
                 }
+                if let Some(pressed) = legacy_backspace(raw)
+                    .filter(|_| !window && !self.terminal.extended_keyboard())
+                {
+                    if pressed {
+                        out.push(0x7f);
+                    }
+                    continue;
+                }
                 out.extend_from_slice(raw);
             }
         }
@@ -487,8 +495,13 @@ impl Viewport {
                 badge.insert_str(0, " [inspect]");
             }
         }
-        if unicode_width::UnicodeWidthStr::width(badge.as_str()) > cols {
-            badge.clone_from(&self.badge);
+        let available = cols.saturating_sub(20);
+        if unicode_width::UnicodeWidthStr::width(badge.as_str()) > available {
+            if offset > 0 {
+                badge = format!(" [scroll +{offset}] ");
+            } else {
+                badge.clone_from(&self.badge);
+            }
         }
         let width = unicode_width::UnicodeWidthStr::width(badge.as_str());
         let mut from = cols.saturating_sub(width);
@@ -702,6 +715,25 @@ enum MouseInput {
     Ready(usize),
     Incomplete,
     Invalid(usize),
+}
+
+/// Whether an unmodified CSI u Backspace is a press/repeat or a release.
+/// Leave modified Backspace bindings and other extended keys alone.
+fn legacy_backspace(raw: &[u8]) -> Option<bool> {
+    let params = raw.strip_prefix(b"\x1b[127")?.strip_suffix(b"u")?;
+    if params.is_empty() {
+        return Some(true);
+    }
+    let modifiers = std::str::from_utf8(params.strip_prefix(b";")?).ok()?;
+    let (modifiers, event) = modifiers.split_once(':').unwrap_or((modifiers, "1"));
+    if !matches!(modifiers.parse::<u32>(), Ok(1 | 65 | 129 | 193)) {
+        return None;
+    }
+    match event {
+        "1" | "2" => Some(true),
+        "3" => Some(false),
+        _ => None,
+    }
 }
 
 /// Recognize reports before the generic key parser so malformed or delayed
@@ -1543,5 +1575,41 @@ mod tests {
         let mut tty = Terminal::with_size(40, 10);
         tty.feed(&drawn);
         assert!(!tty.screen_line(0).contains("host"));
+    }
+
+    #[test]
+    fn extended_backspace_interoperates_with_legacy_sessions() {
+        let mut view = Viewport::new((80, 5));
+        let now = Instant::now();
+        assert_eq!(view.input(b"\x7f\x08", false, now), b"\x7f\x08");
+        assert_eq!(view.input(b"\x1b[127u\x1b[127;65:2u\x1b[127;1:3u", false, now), b"\x7f\x7f");
+        assert!(view.input(b"\x1b[127;", false, now).is_empty());
+        assert_eq!(view.input(b"1u", false, now), b"\x7f");
+        let modified = b"\x1b[127;2u\x1b[127;5u";
+        assert_eq!(view.input(modified, false, now), modified);
+        let paste = b"\x1b[200~\x1b[127u\x1b[201~";
+        assert_eq!(view.input(paste, false, now), paste);
+        assert_eq!(view.input(b"\x1b[127u", true, now), b"\x1b[127u");
+        view.feed(b"\x1b[>4;2m");
+        assert_eq!(view.input(b"\x1b[127u", false, now), b"\x1b[127u");
+        view.feed(b"\x1b[>4;0m\x1b[>1u");
+        assert_eq!(view.input(b"\x1b[127u", false, now), b"\x1b[127u");
+        view.feed(b"\x1b[<u");
+        assert_eq!(view.input(b"\x1b[127u", false, now), b"\x7f");
+    }
+
+    #[test]
+    fn narrow_history_view_keeps_its_scroll_indicator() {
+        let mut view = Viewport::new((36, 5));
+        view.badge = " a-long-session-name:remote.example ".into();
+        view.feed(b"history\x1b[?25l");
+        view.status(ScrollStatus { serial: 0, offset: 10 });
+        let mut tty = Terminal::with_size(36, 5);
+        tty.feed(&view.draw());
+        assert_eq!(tty.screen_line(0).split_whitespace().collect::<Vec<_>>(), ["history", "[scroll", "+10]"]);
+
+        view.status(ScrollStatus { serial: 0, offset: 0 });
+        tty.feed(&view.draw());
+        assert_eq!(tty.screen_line(0), "history");
     }
 }
