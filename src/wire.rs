@@ -69,7 +69,32 @@ pub struct TcpWire {
 
 fn prepare(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_nonblocking(true)
+    stream.set_nonblocking(true)?;
+    let fd = stream.as_raw_fd();
+    unsafe {
+        let on: libc::c_int = 1;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            // Detect blackholed/roamed TCP connections within 10s instead of ~15 min
+            // while tolerating transient loss bursts on high-latency cellular links.
+            let timeout_ms: libc::c_uint = 10_000;
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&timeout_ms as *const libc::c_uint).cast(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Appends one framed packet; false when the backlog is full.
@@ -98,11 +123,18 @@ fn flush(stream: &mut TcpStream, wbuf: &mut Vec<u8>) -> bool {
     true
 }
 
-/// Reads what is there into `rbuf`; false once the connection is closed.
+/// Reads what is there into `rbuf` up to `TCP_BACKLOG`; returns `true` while
+/// the connection is alive (stopping early if `rbuf` is full so the caller can
+/// unframe and drain it), or `false` on EOF/error.
 fn fill(stream: &mut TcpStream, rbuf: &mut Vec<u8>) -> bool {
     let mut chunk = [0u8; 16384];
     loop {
-        match stream.read(&mut chunk) {
+        let room = TCP_BACKLOG.saturating_sub(rbuf.len());
+        if room == 0 {
+            return true;
+        }
+        let want = chunk.len().min(room);
+        match stream.read(&mut chunk[..want]) {
             Ok(0) => return false,
             Ok(n) => rbuf.extend_from_slice(&chunk[..n]),
             Err(err) if err.kind() == ErrorKind::Interrupted => {}
@@ -291,9 +323,13 @@ fn recv_stamped(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAd
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_TIMESTAMP {
                 let tv: libc::timeval = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast());
-                let stamp = UNIX_EPOCH + Duration::new(tv.tv_sec as u64, tv.tv_usec as u32 * 1000);
-                if let Ok(ago) = SystemTime::now().duration_since(stamp) {
-                    at = now.checked_sub(ago).unwrap_or(now);
+                if tv.tv_sec >= 0 && (0..1_000_000).contains(&tv.tv_usec) {
+                    let stamp = UNIX_EPOCH + Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32) * 1000);
+                    if let Ok(ago) = SystemTime::now().duration_since(stamp) {
+                        if ago <= Duration::from_secs(10) {
+                            at = now.checked_sub(ago).unwrap_or(now);
+                        }
+                    }
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
@@ -358,8 +394,14 @@ impl TcpWire {
         let _ = stream.shutdown(std::net::Shutdown::Write);
         // Until the server's end, which follows ours, or nothing is unread.
         let mut sink = Vec::new();
-        while fill(&mut stream, &mut sink) && !sink.is_empty() && wait(&stream, libc::POLLIN) {
+        loop {
+            if !fill(&mut stream, &mut sink) {
+                break;
+            }
             sink.clear();
+            if !wait(&stream, libc::POLLIN) {
+                break;
+            }
         }
     }
 
@@ -415,6 +457,7 @@ struct Conn {
     /// When it was made, then when it last brought a packet that opened.
     heard: Instant,
     known: bool,
+    eof: bool,
     broken: bool,
 }
 
@@ -447,8 +490,13 @@ impl TcpSide {
             fds.push(libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         }
         for conn in self.conns.borrow().values() {
-            let events = if conn.wbuf.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT };
-            fds.push(libc::pollfd { fd: conn.stream.as_raw_fd(), events, revents: 0 });
+            let mut events = if conn.eof { 0 } else { libc::POLLIN };
+            if !conn.wbuf.is_empty() {
+                events |= libc::POLLOUT;
+            }
+            if events != 0 {
+                fds.push(libc::pollfd { fd: conn.stream.as_raw_fd(), events, revents: 0 });
+            }
         }
     }
 
@@ -467,9 +515,56 @@ impl TcpSide {
 
     /// Sends one packet to the connection `addr` stands for, if it is still there.
     pub fn send(&self, packet: &[u8], addr: SocketAddr) {
-        if let Some(conn) = self.conns.borrow_mut().get_mut(&addr) {
+        let mut conns = self.conns.borrow_mut();
+        let close = if let Some(conn) = conns.get_mut(&addr) {
             conn.broken |= !frame(&mut conn.wbuf, packet) || !flush(&mut conn.stream, &mut conn.wbuf);
+            conn.broken || (conn.eof && conn.wbuf.is_empty())
+        } else {
+            false
+        };
+        if close {
+            conns.remove(&addr);
         }
+    }
+
+    /// Frames a batch of packets and flushes them in a single `write` burst.
+    pub fn send_batch(&self, packets: &[Vec<u8>], addr: SocketAddr) {
+        if packets.is_empty() {
+            return;
+        }
+        let mut conns = self.conns.borrow_mut();
+        let close = if let Some(conn) = conns.get_mut(&addr) {
+            for packet in packets {
+                if !frame(&mut conn.wbuf, packet) {
+                    conn.broken = true;
+                    break;
+                }
+            }
+            if !conn.broken && !flush(&mut conn.stream, &mut conn.wbuf) {
+                conn.broken = true;
+            }
+            conn.broken || (conn.eof && conn.wbuf.is_empty())
+        } else {
+            false
+        };
+        if close {
+            conns.remove(&addr);
+        }
+    }
+
+    /// Drops half-closed connections whose write buffers have fully drained
+    /// (called after dispatching received packets so no CLOSE_WAIT leaks).
+    pub fn sweep_eof(&mut self) {
+        self.conns.get_mut().retain(|_, conn| !conn.broken && !(conn.eof && conn.wbuf.is_empty()));
+    }
+
+    /// Drops broken, drained half-closed, or idle connections on server timers.
+    pub fn sweep_idle(&mut self, now: Instant) {
+        self.conns.get_mut().retain(|_, conn| {
+            !conn.broken
+                && !(conn.eof && conn.wbuf.is_empty())
+                && now.duration_since(conn.heard) < if conn.known { IDLE } else { UNKNOWN_IDLE }
+        });
     }
 
     /// Takes new connections, writes what waits, and returns the packets
@@ -491,7 +586,7 @@ impl TcpSide {
                     }
                     self.next += 1;
                     let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::from(PSEUDO | u128::from(self.next))), 0);
-                    conns.insert(addr, Conn { stream, rbuf: Vec::new(), wbuf: Vec::new(), heard: now, known: false, broken: false });
+                    conns.insert(addr, Conn { stream, rbuf: Vec::new(), wbuf: Vec::new(), heard: now, known: false, eof: false, broken: false });
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => {}
                 Err(_) => break,
@@ -499,11 +594,20 @@ impl TcpSide {
         }
         let mut packets = Vec::new();
         for (addr, conn) in conns.iter_mut() {
-            if !fill(&mut conn.stream, &mut conn.rbuf) || !flush(&mut conn.stream, &mut conn.wbuf) {
+            if !conn.eof && !fill(&mut conn.stream, &mut conn.rbuf) {
+                conn.eof = true;
+            }
+            if !flush(&mut conn.stream, &mut conn.wbuf) {
                 conn.broken = true;
             }
+            let before = packets.len();
             while let Some(packet) = unframe(&mut conn.rbuf) {
                 packets.push((packet, *addr));
+            }
+            // Keep half-closed connections alive for one turn if packets were
+            // just unframed (so dispatch can queue a reply), and until wbuf drains.
+            if conn.eof && packets.len() == before && conn.wbuf.is_empty() {
+                conn.broken = true;
             }
         }
         conns.retain(|_, conn| !conn.broken && now.duration_since(conn.heard) < if conn.known { IDLE } else { UNKNOWN_IDLE });
@@ -552,5 +656,41 @@ mod tests {
         server.write_all(&bytes[bytes.len() - 2..]).unwrap();
         wait_readable(&wire, Duration::from_secs(1));
         assert_eq!(wire.recv(&mut buf).map(|(n, _)| buf[..n].to_vec()), Some(b"four".to_vec()));
+    }
+
+    #[test]
+    fn tcp_side_delivers_reply_even_after_client_half_close() {
+        let mut side = TcpSide::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = side.listener.as_ref().unwrap().local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut req = Vec::new();
+        assert!(frame(&mut req, b"hello"));
+        client.write_all(&req).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let end = Instant::now() + Duration::from_secs(2);
+        let mut got = None;
+        while Instant::now() < end {
+            let now = Instant::now();
+            let packets = side.receive(now);
+            if let Some((payload, peer)) = packets.into_iter().next() {
+                assert_eq!(payload, b"hello");
+                side.send(b"world", peer);
+                got = Some(peer);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got.is_some());
+        for _ in 0..20 {
+            let _ = side.receive(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).unwrap();
+        let mut expected = Vec::new();
+        assert!(frame(&mut expected, b"world"));
+        assert_eq!(resp, expected);
     }
 }

@@ -416,16 +416,63 @@ const USAGE: &str = "rsh [OPTIONS] <HOST> [NAME] [-- <COMMAND>...]
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, clap::Error> {
-        let cli = Cli::try_parse_from(std::iter::once("rsh".to_string()).chain(args.iter().cloned()))?;
-        // `rsh <host> serve` names a session `serve`; clap would read the
-        // word as the subcommand.
-        if let (Some(_), Some(host)) = (&cli.command, &cli.host) {
-            if let Some(at) = args.iter().position(|arg| arg == host).filter(|at| at + 1 < args.len()) {
-                let mut named = args.to_vec();
-                named[at + 1] = format!("--name={}", named[at + 1]);
-                return Self::parse(&named);
+        Self::parse_inner(args, true)
+    }
+
+    fn parse_inner(args: &[String], allow_rewrite: bool) -> Result<Self, clap::Error> {
+        // `rsh <host> <subcmd>` (e.g. `rsh box serve`, `rsh box --tmux ls`,
+        // `rsh box kill`, `rsh box test`) names a session after a subcommand;
+        // clap would parse the second positional word as a subcommand (and
+        // fail on `kill`/`test` before returning). Rewrite the second positional
+        // word to `--name=<word>` once before parsing when the first positional
+        // word is not itself a subcommand.
+        if allow_rewrite {
+            const SUBCOMMANDS: &[&str] = &["ls", "kill", "serve", "bootstrap", "test"];
+            let mut pos = 0usize;
+            let mut first_is_subcmd = false;
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--" {
+                    break;
+                }
+                if a.starts_with('-') {
+                    if matches!(
+                        a,
+                        "-n" | "--name"
+                            | "-L"
+                            | "-R"
+                            | "--auth"
+                            | "--authorized"
+                            | "--client"
+                            | "--peer"
+                            | "--bind"
+                            | "--ssh"
+                            | "--server"
+                            | "--disconnect-timeout"
+                            | "--compress"
+                    ) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if pos == 0 {
+                    first_is_subcmd = SUBCOMMANDS.contains(&a);
+                    pos = 1;
+                    i += 1;
+                    continue;
+                }
+                if !first_is_subcmd && SUBCOMMANDS.contains(&a) {
+                    let mut named = args.to_vec();
+                    named[i] = format!("--name={a}");
+                    return Self::parse_inner(&named, false);
+                }
+                break;
             }
         }
+        let cli = Cli::try_parse_from(std::iter::once("rsh".to_string()).chain(args.iter().cloned()))?;
         // RSH_AUTH as RSH_PEER: an empty value means unset.
         let auth = cli.auth.or_else(|| env::var_os("RSH_AUTH").filter(|v| !v.is_empty()).map(PathBuf::from));
         let bench = match &cli.command {
@@ -576,7 +623,12 @@ fn peer_of(host: &str, store: &AuthStore, ssh: &str, peer: Option<&str>) -> Resu
     let name = crate::remote::Ssh::new(ssh, host, None)
         .hostname()
         .unwrap_or_else(|| ssh_host(host).to_string());
-    resolve_peer(&format!("{name}:{port}"))
+    let addr = if name.contains(':') && !name.starts_with('[') {
+        format!("[{name}]:{port}")
+    } else {
+        format!("{name}:{port}")
+    };
+    resolve_peer(&addr)
 }
 
 /// Moves the client tokens of the old `~/.rsh/auth`, which held both kinds,
@@ -605,6 +657,18 @@ fn migrate_legacy(opts: &Options) {
             "rsh: moved the host tokens of ~/.rsh/auth to {}; its server token is no longer accepted",
             opts.auth.display()
         );
+    }
+}
+
+fn loopback_for(bind: SocketAddr) -> SocketAddr {
+    if bind.ip().is_unspecified() {
+        if bind.is_ipv6() {
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], bind.port()))
+        } else {
+            SocketAddr::from(([127, 0, 0, 1], bind.port()))
+        }
+    } else {
+        bind
     }
 }
 
@@ -670,7 +734,7 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
         }
     };
     let bind = opts.bind.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)));
-    let local = SocketAddr::from(([127, 0, 0, 1], bind.port()));
+    let local = loopback_for(bind);
     let key = Key::from_token(&token);
     let mut log = io::stderr();
     // A running server re-reads the auth file every two seconds, so a token
@@ -863,9 +927,23 @@ fn stop_servers(opts: &Options, port: u16, same_protocol_too: bool) -> Result<()
         if pid == me || !crate::upgrade::is_rsh_serve(&args) || crate::upgrade::serve_port(&args, DEFAULT_PORT) != port {
             continue;
         }
-        let compatible = crate::upgrade::process_version(pid, &args)
-            .and_then(|line| crate::version::parse(&line))
-            .is_some_and(|r| r.protocol == Some(crate::version::PROTOCOL));
+        let proc_auth = crate::upgrade::serve_authorized(&args)
+            .unwrap_or_else(|| home().join(".rsh").join("authorized"));
+        let same_auth = fs::canonicalize(&proc_auth)
+            .ok()
+            .zip(fs::canonicalize(&opts.authorized).ok())
+            .is_some_and(|(a, b)| a == b);
+        let same_exe = crate::upgrade::process_exe(&args)
+            .and_then(|p| fs::canonicalize(p).ok())
+            .zip(env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok()))
+            .is_some_and(|(a, b)| a == b);
+        let disk_replaced = !Path::new(&format!("/proc/{pid}/exe")).exists()
+            && same_exe
+            && same_auth;
+        let compatible = !disk_replaced
+            && crate::upgrade::process_version(pid, &args)
+                .and_then(|line| crate::version::parse(&line))
+                .is_some_and(|r| r.protocol == Some(crate::version::PROTOCOL));
         if compatible && !same_protocol_too {
             return Err(format!(
                 "port {port} is served by an rsh of this protocol (pid {pid}) that does not know this token; \
@@ -896,7 +974,7 @@ fn stop_servers(opts: &Options, port: u16, same_protocol_too: bool) -> Result<()
 /// Starts this binary as `rsh serve` in its own session and waits until it
 /// answers, so the ssh that ran `bootstrap` can end.
 fn start_server(opts: &Options, bind: SocketAddr, key: &Key) -> Result<(), String> {
-    let local = SocketAddr::from(([127, 0, 0, 1], bind.port()));
+    let local = loopback_for(bind);
     let deadline = Instant::now() + Duration::from_secs(3);
     while std::net::UdpSocket::bind(bind).is_err() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
@@ -1225,7 +1303,7 @@ fn attach(
             label: current_label,
         };
         let lister: client::Lister = {
-            let store = load_store(&opts.auth).unwrap_or_default();
+            let auth_path = opts.auth.clone();
             let here = match &tmux {
                 Some(name) => Target::Tmux(host.clone(), name.clone()),
                 None => Target::Rsh(host.clone(), attached.session),
@@ -1234,6 +1312,7 @@ fn attach(
             let label = controls.label.clone();
             std::sync::Arc::new(move || {
                 let here = match &here { Target::Tmux(host, _) => Target::Tmux(host.clone(), label.lock().unwrap().clone()), other => other.clone() };
+                let store = load_store(&auth_path).unwrap_or_default();
                 session_overview(&store, &ssh, peer.as_deref(), &host, &here, &history_path)
             })
         };
@@ -1315,15 +1394,13 @@ fn new_name(live: &[SessionInfo], tty: bool) -> Result<String, String> {
     // On stdout, which is the terminal here (stderr may not be).
     client::install_signal_handlers();
     let term = console::Term::stdout();
-    let name: String = dialoguer::Input::with_theme(&dialoguer::theme::ColorfulTheme::default())
-        .with_prompt("session name")
-        .default(fallback.clone())
-        .interact_text_on(&term)
-        .map_err(|_| {
-            let _ = term.show_cursor();
-            "cancelled".to_string()
-        })?;
-    let name = name.trim();
+    let _ = term.write_str(&format!("session name [{fallback}]: "));
+    let _ = term.flush();
+    let line = term.read_line().map_err(|_| {
+        let _ = term.show_cursor();
+        "cancelled".to_string()
+    })?;
+    let name = line.trim();
     Ok(if name.is_empty() { fallback } else { name.to_string() })
 }
 
@@ -1510,6 +1587,40 @@ fn rename_prompt(term: &console::Term, initial: &str) -> io::Result<Option<Strin
     }
 }
 
+/// Keeps stdin out of canonical/echo mode across consecutive `Term::read_key`
+/// calls while leaving output post-processing (OPOST) intact.
+struct CbreakGuard {
+    fd: i32,
+    saved: libc::termios,
+}
+
+impl CbreakGuard {
+    fn enter(fd: i32) -> Option<Self> {
+        unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut saved) != 0 {
+                return None;
+            }
+            let mut mode = saved;
+            mode.c_lflag &= !(libc::ICANON | libc::ECHO);
+            mode.c_cc[libc::VMIN] = 1;
+            mode.c_cc[libc::VTIME] = 0;
+            if libc::tcsetattr(fd, libc::TCSANOW, &mode) != 0 {
+                return None;
+            }
+            Some(Self { fd, saved })
+        }
+    }
+}
+
+impl Drop for CbreakGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+        }
+    }
+}
+
 /// Inline menu: draws below the cursor and redraws in place, so the
 /// terminal's earlier contents stay. Returns None when there is no input.
 fn choose_row(rows: &mut [Row], keys: &mut Keys, stdout: &mut dyn Write, tty: bool, rename: Option<&crate::session_ui::Renamer>) -> Result<Option<usize>, String> {
@@ -1551,6 +1662,7 @@ fn choose_row(rows: &mut [Row], keys: &mut Keys, stdout: &mut dyn Write, tty: bo
         return pick_typed(rows, &shown, text).map(Some).ok_or_else(|| format!("no row {text}"));
     }
     let term = console::Term::stdout();
+    let _cbreak = CbreakGuard::enter(0);
     let down: Vec<_> = rows.iter().filter(|row| matches!(row, Row::Down { .. })).map(|row| colored_row(0, row, false)).collect();
     if rows.iter().all(|row| matches!(row, Row::Down { .. })) {
         for line in down { term.write_line(&line).map_err(io_err)?; }
@@ -1648,14 +1760,15 @@ fn reachable_rows(store: &AuthStore, opts: &Options) -> Vec<(Row, SocketAddr, Op
 
 fn host_rows(store: &AuthStore, hosts: Vec<String>, ssh: &str, peer: Option<&str>, history_path: &Path) -> Vec<(Row, SocketAddr, Option<Key>)> {
     let unknown = SocketAddr::from(([0, 0, 0, 0], 0));
-    // Hosts are asked at once, so unreachable ones cost one timeout in total.
+    // Resolve peers (`ssh -G`) and query hosts concurrently so N hosts cost
+    // one lookup and one timeout in total.
     let answers: Vec<_> = std::thread::scope(|scope| {
         let jobs: Vec<_> = hosts
             .into_iter()
             .filter_map(|host| store.token(&host).map(|token| (host, Key::from_token(token))))
             .map(|(host, key)| {
-                let peer = peer_of(&host, store, ssh, peer);
                 scope.spawn(move || {
+                    let peer = peer_of(&host, store, ssh, peer);
                     let listed = peer
                         .as_ref()
                         .map_err(Clone::clone)
@@ -1873,6 +1986,9 @@ fn install_binary(exe: &Path, dest: &Path) -> Result<(), String> {
 }
 
 fn install_launch_agent(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Err("rsh serve install is only supported on macOS (launchd)".into());
+    }
     let home = env::var_os("HOME").map(PathBuf::from).ok_or("HOME required")?;
     let exe = env::current_exe().map_err(|err| err.to_string())?;
     let dest_dir = home.join(".rsh").join("bin");
@@ -2374,6 +2490,12 @@ mod tests {
         assert!(Options::parse(&args(&["host", "work", "--name", "other"])).is_err());
         let named = Options::parse(&args(&["host", "serve"])).unwrap();
         assert!(named.command == Sub::Connect && named.name.as_deref() == Some("serve"), "a subcommand word after the host is a name");
+        let tmux_ls = Options::parse(&args(&["host", "--tmux", "ls"])).unwrap();
+        assert!(tmux_ls.command == Sub::Connect && tmux_ls.tmux && tmux_ls.name.as_deref() == Some("ls"));
+        let named_kill = Options::parse(&args(&["host", "kill"])).unwrap();
+        assert!(named_kill.command == Sub::Connect && named_kill.name.as_deref() == Some("kill"));
+        let named_test = Options::parse(&args(&["host", "test"])).unwrap();
+        assert!(named_test.command == Sub::Connect && named_test.name.as_deref() == Some("test"));
         assert_eq!(Options::parse(&args(&["host", "--name=serve"])).unwrap().name.as_deref(), Some("serve"));
         assert_eq!(resume_command("h", "work", false), "rsh h work");
         assert_eq!(resume_command("h", "serve", false), "rsh h --name=serve");

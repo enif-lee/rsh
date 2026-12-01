@@ -155,11 +155,39 @@ pub const SQUEEZED: usize = 16 * CHUNK;
 /// Raw deflate, fast level: a datagram is compressed on its own, so a lost
 /// one costs nothing else.
 pub fn deflate(bytes: &[u8]) -> Vec<u8> {
-    miniz_oxide::deflate::compress_to_vec(bytes, 1)
+    let mut z = flate2::Compress::new(flate2::Compression::fast(), false);
+    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 8 + 32);
+    loop {
+        let read = z.total_in() as usize;
+        match z.compress_vec(&bytes[read..], &mut out, flate2::FlushCompress::Finish) {
+            Ok(flate2::Status::StreamEnd) => break,
+            Ok(_) => out.reserve(out.capacity().max(64)),
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 pub fn inflate(bytes: &[u8]) -> Option<Vec<u8>> {
-    miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, SQUEEZED).ok()
+    let mut z = flate2::Decompress::new(false);
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2).min(SQUEEZED));
+    let mut scratch = [0u8; 8 * 1024];
+    loop {
+        let read = z.total_in() as usize;
+        let before_out = z.total_out();
+        let status = z.decompress(&bytes[read..], &mut scratch, flate2::FlushDecompress::Finish).ok()?;
+        let written = (z.total_out() - before_out) as usize;
+        if out.len() + written > SQUEEZED {
+            return None;
+        }
+        out.extend_from_slice(&scratch[..written]);
+        match status {
+            flate2::Status::StreamEnd => return Some(out),
+            flate2::Status::Ok if written == 0 && z.total_in() as usize == bytes.len() => return None,
+            flate2::Status::BufError if written == 0 => return None,
+            _ => {}
+        }
+    }
 }
 
 /// One generation's output as a raw deflate stream: its history spans
@@ -224,16 +252,18 @@ impl Deflater {
         if level == self.level {
             return;
         }
-        if let Some(z) = Self::start(level, &self.history) {
+        let dict = &self.history[self.history.len().saturating_sub(WINDOW_BYTES)..];
+        if let Some(z) = Self::start(level, dict) {
             self.z = Some(z);
             self.level = level;
         }
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 8 + 64);
+        let mut out = Vec::with_capacity(bytes.len().min(8192) + bytes.len() / 8 + 64);
         if self.z.is_none() {
-            self.z = Self::start(self.level, &self.history);
+            let dict = &self.history[self.history.len().saturating_sub(WINDOW_BYTES)..];
+            self.z = Self::start(self.level, dict);
         }
         let z = self.z.as_mut().expect("deflate dictionary");
         let start = z.total_in();
@@ -247,39 +277,70 @@ impl Deflater {
             }
             out.reserve(out.capacity().max(64));
         }
-        let keep = bytes.len().min(WINDOW_BYTES);
-        let drop = (self.history.len() + keep).saturating_sub(WINDOW_BYTES);
-        self.history.drain(..drop);
-        self.history.extend_from_slice(&bytes[bytes.len() - keep..]);
+        // Keep the trailing WINDOW_BYTES of input with 2x slack to amortize
+        // compaction and avoid a 32 KiB memmove on every small push.
+        if bytes.len() >= WINDOW_BYTES {
+            self.history.clear();
+            self.history.extend_from_slice(&bytes[bytes.len() - WINDOW_BYTES..]);
+        } else {
+            self.history.extend_from_slice(bytes);
+            if self.history.len() > WINDOW_BYTES * 2 {
+                let drop = self.history.len() - WINDOW_BYTES;
+                self.history.drain(..drop);
+            }
+        }
         out
     }
 }
 
-/// The client's end of a `Deflater`.
-pub struct Inflater(Box<miniz_oxide::inflate::stream::InflateState>);
+/// The client's end of a `Deflater` (reuses a 64 KiB scratch buffer on zlib-rs).
+pub struct Inflater {
+    z: flate2::Decompress,
+    buf: Vec<u8>,
+}
 
 impl Default for Inflater {
     fn default() -> Self {
-        Inflater(miniz_oxide::inflate::stream::InflateState::new_boxed(miniz_oxide::DataFormat::Raw))
+        Inflater {
+            z: flate2::Decompress::new(false),
+            buf: vec![0u8; 64 * 1024],
+        }
     }
 }
 
 impl Inflater {
     /// The output for the next bytes of the stream; None if it is broken.
     pub fn push(&mut self, mut bytes: &[u8]) -> Option<Vec<u8>> {
-        use miniz_oxide::inflate::stream::inflate;
-        use miniz_oxide::{MZError, MZFlush, MZStatus};
         let mut out = Vec::new();
-        let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let result = inflate(&mut self.0, bytes, &mut buf, MZFlush::None);
-            out.extend_from_slice(&buf[..result.bytes_written]);
-            bytes = &bytes[result.bytes_consumed..];
-            match result.status {
-                Ok(MZStatus::Ok) if bytes.is_empty() && result.bytes_written < buf.len() => return Some(out),
-                Ok(MZStatus::Ok) => {}
-                Err(MZError::Buf) => return Some(out),
-                _ => return None,
+            let before_in = self.z.total_in();
+            let before_out = self.z.total_out();
+            let status = self
+                .z
+                .decompress(bytes, &mut self.buf, flate2::FlushDecompress::Sync)
+                .ok()?;
+            let consumed = (self.z.total_in() - before_in) as usize;
+            let written = (self.z.total_out() - before_out) as usize;
+            out.extend_from_slice(&self.buf[..written]);
+            bytes = &bytes[consumed..];
+            match status {
+                flate2::Status::StreamEnd => return None,
+                flate2::Status::Ok => {
+                    if bytes.is_empty() && written < self.buf.len() {
+                        return Some(out);
+                    }
+                    if consumed == 0 && written == 0 {
+                        return Some(out);
+                    }
+                }
+                flate2::Status::BufError => {
+                    if bytes.is_empty() && written < self.buf.len() {
+                        return Some(out);
+                    }
+                    if consumed == 0 && written == 0 {
+                        return Some(out);
+                    }
+                }
             }
         }
     }
@@ -301,8 +362,7 @@ pub fn seal(key: &Key, dir: Dir, kind: u8, session: u64, payload: &[u8]) -> Vec<
     out.push(kind);
     out.extend_from_slice(&session.to_be_bytes());
     out.extend_from_slice(&nonce);
-    let sealed = key.seal(dir, &nonce, &out, payload);
-    out.extend_from_slice(&sealed);
+    key.seal_append(dir, &nonce, HEADER_LEN, payload, &mut out);
     out
 }
 
@@ -335,12 +395,15 @@ pub fn open(key: &Key, dir: Dir, buf: &[u8]) -> Option<Packet> {
 /// Remembers which nonces of one sender were seen, so a replayed or
 /// duplicated packet is dropped while reordered ones still count. The
 /// sender is pinned by the random nonce prefix of its first packet.
+/// 4096-bit window absorbs multi-session bursts and MAX_WINDOW reordering.
 #[derive(Clone, Debug)]
 pub struct ReplayWindow {
     prefix: Option<[u8; 16]>,
     top: u64,
-    seen: u128,
+    seen: [u64; 64],
 }
+
+const REPLAY_BITS: u64 = 64 * 64;
 
 impl Default for ReplayWindow {
     fn default() -> Self {
@@ -353,7 +416,7 @@ impl ReplayWindow {
         Self {
             prefix: None,
             top: 0,
-            seen: 0,
+            seen: [0; 64],
         }
     }
 
@@ -374,30 +437,55 @@ impl ReplayWindow {
         }
         if counter > self.top {
             let shift = counter - self.top;
-            self.seen = if shift >= 128 { 0 } else { self.seen << shift };
-            self.seen |= 1;
+            if shift >= REPLAY_BITS {
+                self.seen = [0; 64];
+            } else {
+                let words = (shift / 64) as usize;
+                let bits = (shift % 64) as u32;
+                let mut next = [0u64; 64];
+                for (i, slot) in next.iter_mut().enumerate().skip(words) {
+                    let mut v = self.seen[i - words] << bits;
+                    if bits > 0 && i > words {
+                        v |= self.seen[i - words - 1] >> (64 - bits);
+                    }
+                    *slot = v;
+                }
+                self.seen = next;
+            }
+            self.seen[0] |= 1;
             self.top = counter;
             return true;
         }
         let age = self.top - counter;
-        if age >= 128 || self.seen & (1u128 << age) != 0 {
+        if age >= REPLAY_BITS {
             return false;
         }
-        self.seen |= 1u128 << age;
+        let word = (age / 64) as usize;
+        let bit = 1u64 << (age % 64);
+        if self.seen[word] & bit != 0 {
+            return false;
+        }
+        self.seen[word] |= bit;
         true
     }
 
-    /// Writes the window so another process can continue it.
+    /// Writes the window so another process can continue it (preserves RSHUP3 128-bit format).
     pub fn save(&self, w: &mut Writer) {
         let prefix = self.prefix.unwrap_or([0; 16]);
-        w.u8(u8::from(self.prefix.is_some())).rest(&prefix).u64(self.top).rest(&self.seen.to_be_bytes());
+        let low128 = u128::from(self.seen[0]) | (u128::from(self.seen[1]) << 64);
+        w.u8(u8::from(self.prefix.is_some())).rest(&prefix).u64(self.top).rest(&low128.to_be_bytes());
     }
 
     pub fn load(r: &mut Reader) -> Option<Self> {
         let pinned = r.u8()? != 0;
         let prefix: [u8; 16] = r.take(16)?.try_into().ok()?;
         let top = r.u64()?;
-        let seen = u128::from_be_bytes(r.take(16)?.try_into().ok()?);
+        let low128 = u128::from_be_bytes(r.take(16)?.try_into().ok()?);
+        // Mark ages 128..4095 as already seen so packets older than the saved
+        // 128-bit window cannot be replayed after a live RSHUP3 upgrade.
+        let mut seen = [u64::MAX; 64];
+        seen[0] = low128 as u64;
+        seen[1] = (low128 >> 64) as u64;
         Some(Self {
             prefix: pinned.then_some(prefix),
             top,
@@ -851,6 +939,18 @@ pub struct ClientStream<'a> {
 }
 
 impl<'a> ClientStream<'a> {
+    pub fn encoded_len(&self) -> usize {
+        // u8 flags + u16 cols + u16 rows + u32 out_gen + u64 out_ack + u64 in_offset = 25
+        let feedback_len = if self.scroll.is_some() {
+            // 3 * u64 (24) + u32 len (4) + feedback.len(), padded up to multiple of 8
+            (28 + self.feedback.len()).div_ceil(8) * 8
+        } else {
+            self.feedback.len()
+        };
+        let fb_field = if feedback_len > 0 { 4 + feedback_len } else { 0 };
+        25 + fb_field + self.data.len()
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         let mut extension = Writer::new();
@@ -934,6 +1034,11 @@ pub struct ServerStream<'a> {
 }
 
 impl<'a> ServerStream<'a> {
+    pub fn encoded_len(&self) -> usize {
+        // u8 flags + u64 in_ack + u32 out_gen + u64 out_offset + i32 exit_code + u64 end_offset = 33
+        33 + if self.pn.is_some() { 4 } else { 0 } + if self.scroll.is_some() { 12 } else { 0 } + self.data.len()
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         let flags = if self.scroll.is_some() { self.flags | FLAG_SCROLL } else { self.flags & !FLAG_SCROLL };
@@ -966,6 +1071,23 @@ pub fn shrink<T>(deque: &mut VecDeque<T>) {
     if deque.capacity() * std::mem::size_of::<T>() > 64 * 1024 && deque.len() < deque.capacity() / 4 {
         deque.shrink_to(deque.len() * 2);
     }
+}
+
+fn copy_deque_range(deque: &VecDeque<u8>, start: usize, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let (front, back) = deque.as_slices();
+    if start < front.len() {
+        let take = (front.len() - start).min(len);
+        out.extend_from_slice(&front[start..start + take]);
+        let rem = len - take;
+        if rem > 0 {
+            out.extend_from_slice(&back[..rem]);
+        }
+    } else {
+        let off = start - front.len();
+        out.extend_from_slice(&back[off..off + len]);
+    }
+    out
 }
 
 /// Reliable, ordered byte stream over datagrams: cumulative byte-offset acks
@@ -1099,6 +1221,21 @@ pub struct Sender {
     /// which would only queue copies ahead of new data. A new connection
     /// `rewind`s instead.
     lossless: bool,
+    /// Packet number -> (stream start, stream end, sent_at) for wire-compatible
+    /// SACK and RACK-style early hole detection from `Feedback.arrivals`.
+    pn_map: VecDeque<(u32, u64, u64, Instant)>,
+    /// Merged, sorted byte ranges >= `base` confirmed received via `Feedback.arrivals`.
+    sacked: Vec<(u64, u64)>,
+    /// Unacked holes detected via SACK/RACK waiting for selective retransmission: (start, end).
+    sack_holes: VecDeque<(u64, u64)>,
+    /// Recently selectively resent holes to avoid rapid duplicates: (start, end, at).
+    sack_resent: VecDeque<(u64, u64, Instant)>,
+    /// Highest packet number reported arrived in the current generation.
+    max_sacked_pn: Option<u32>,
+    /// Whether a Tail Loss Probe has already fired for the current flight tail.
+    tlp_sent: bool,
+    /// PathModel loss estimates: (total_loss, random_loss).
+    path_loss: (f64, f64),
 }
 
 impl Sender {
@@ -1156,6 +1293,13 @@ impl Sender {
             path: None,
             path_window: 0,
             lossless: false,
+            pn_map: VecDeque::new(),
+            sacked: Vec::new(),
+            sack_holes: VecDeque::new(),
+            sack_resent: VecDeque::new(),
+            max_sacked_pn: None,
+            tlp_sent: false,
+            path_loss: (0.0, 0.0),
         }
     }
 
@@ -1193,15 +1337,16 @@ impl Sender {
         };
         // Never below what the path delivered lately while kept busy, nor
         // `MIN_CAPACITY`: an estimate off that far only starves the link.
-        let delivered = self.busy_delivery_rate();
+        let now = self.last_ack.unwrap_or_else(Instant::now);
+        let delivered = self.busy_delivery_rate(now);
         rate.map(|rate| rate.max(delivered.unwrap_or(0.0)).max(MIN_CAPACITY)).filter(|rate| *rate < SLOW_RATE)
     }
 
     /// What the path delivered over its last two least round trips, wire
     /// bytes a second, when this sender kept it busy then.
-    fn busy_delivery_rate(&self) -> Option<f64> {
+    fn busy_delivery_rate(&self, now: Instant) -> Option<f64> {
         let floor = self.floor_rtt?;
-        match self.recent_delivery(Instant::now())? {
+        match self.recent_delivery(now)? {
             (delivered, true) => Some(delivered as f64 / (2.0 * floor / 1000.0)),
             _ => None,
         }
@@ -1352,6 +1497,131 @@ impl Sender {
     /// The path model's rate and least round trip (see `path`).
     pub fn set_path(&mut self, rate: Option<f64>, rtt: Option<f64>) {
         self.path = Some((rate, rtt));
+    }
+
+    /// The path model's total and random (queue-free) loss shares.
+    pub fn set_path_loss(&mut self, total: f64, random: f64) {
+        self.path_loss = (total, random);
+    }
+
+    /// Associates a sent datagram's packet number with its stream byte range
+    /// so `Feedback.arrivals` can drive selective retransmission (SACK/RACK)
+    /// without changing the wire protocol.
+    pub fn note_pn(&mut self, pn: u32, start: u64, len: usize, now: Instant) {
+        if self.lossless || len == 0 {
+            return;
+        }
+        let end = start + len as u64;
+        self.pn_map.push_back((pn, start, end, now));
+        while self.pn_map.len() > 256 {
+            self.pn_map.pop_front();
+        }
+    }
+
+    /// Consumes client `Feedback.arrivals` to mark selectively acknowledged
+    /// ranges and queue unacked holes ahead of arrived packets (RACK/SACK).
+    pub fn on_feedback(&mut self, report: &Feedback, now: Instant) {
+        if self.lossless || report.arrivals.is_empty() || self.pn_map.is_empty() {
+            return;
+        }
+        let mut max_sent_at: Option<Instant> = None;
+        for &(pn, _) in &report.arrivals {
+            if let Some(&(_, start, end, sent_at)) = self.pn_map.iter().rev().find(|(p, _, _, _)| *p == pn) {
+                if end > self.base {
+                    self.record_sack(start.max(self.base), end);
+                }
+                self.max_sacked_pn = Some(self.max_sacked_pn.map_or(pn, |m| {
+                    if pn.wrapping_sub(m) < 0x8000_0000 { pn } else { m }
+                }));
+                max_sent_at = Some(max_sent_at.map_or(sent_at, |t| t.max(sent_at)));
+            }
+        }
+        let Some(max_pn) = self.max_sacked_pn else {
+            return;
+        };
+        // Only queue selective retransmissions on fast links when there is a real
+        // gap past `self.base` (avoid unpaced bursts on constrained slow links).
+        if self.slow_rate().is_some() || !self.sacked.iter().any(|&(s, _)| s > self.base) {
+            return;
+        }
+        let reorder_win = self.srtt().map_or(Duration::from_millis(10), |s| (s / 4).max(Duration::from_millis(2)));
+        let resent_guard = self.srtt().map_or(Duration::from_millis(50), |s| (s * 3 / 2).max(Duration::from_millis(25)));
+        self.sack_resent.retain(|&(_, _, at)| now.duration_since(at) < resent_guard);
+        for &(pn, start, end, sent_at) in &self.pn_map {
+            if end <= self.base || start >= self.sent {
+                continue;
+            }
+            let s = start.max(self.base);
+            let e = end.min(self.sent);
+            if s >= e || self.is_sacked(s, e) {
+                continue;
+            }
+            // Only treat a range as lost if a strictly later byte range was already SACKed.
+            if !self.sacked.iter().any(|&(ss, _)| ss >= e) {
+                continue;
+            }
+            let behind_pns = max_pn.wrapping_sub(pn);
+            let past_reorder = behind_pns < 0x8000_0000
+                && (behind_pns >= 3
+                    || (behind_pns >= 1
+                        && max_sent_at.is_some_and(|t| t >= sent_at + reorder_win)));
+            if past_reorder
+                && self.sack_holes.len() < 4
+                && !self.sack_holes.iter().any(|&(hs, he)| hs <= s && he >= e)
+                && !self.sack_resent.iter().any(|&(rs, re, _)| rs <= s && re >= e)
+            {
+                self.sack_holes.push_back((s, e));
+            }
+        }
+    }
+
+    fn record_sack(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        self.sacked.push((start, end));
+        self.sacked.sort_unstable_by_key(|&(s, _)| s);
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.sacked.len());
+        for (s, e) in self.sacked.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        if merged.len() > 64 {
+            merged.truncate(64);
+        }
+        self.sacked = merged;
+    }
+
+    fn is_sacked(&self, start: u64, end: u64) -> bool {
+        self.sacked.iter().any(|&(s, e)| s <= start && e >= end)
+    }
+
+    fn prune_sack(&mut self) {
+        let base = self.base;
+        self.sacked.retain_mut(|(s, e)| {
+            if *e <= base {
+                false
+            } else {
+                *s = (*s).max(base);
+                true
+            }
+        });
+        self.sack_holes.retain_mut(|(s, e)| {
+            if *e <= base {
+                false
+            } else {
+                *s = (*s).max(base);
+                true
+            }
+        });
+        while self.pn_map.front().is_some_and(|&(_, _, e, _)| e <= base) {
+            self.pn_map.pop_front();
+        }
     }
 
     /// The least window while the path model sees no bottleneck: twice
@@ -1513,6 +1783,12 @@ impl Sender {
         self.recover = None;
         self.probe = None;
         self.timed_out = None;
+        self.pn_map.clear();
+        self.sacked.clear();
+        self.sack_holes.clear();
+        self.sack_resent.clear();
+        self.max_sacked_pn = None;
+        self.tlp_sent = false;
     }
 
     /// Applies the peer's cumulative ack. `carries_data` says the packet
@@ -1657,6 +1933,8 @@ impl Sender {
         }
         self.buf.drain(..advanced);
         self.base = offset;
+        self.tlp_sent = false;
+        self.prune_sack();
         self.delivered += advanced as u64;
         self.acked_at.push_back((now, self.delivered_wire, self.flight_wire()));
         let keep = Duration::from_secs_f64((2.0 * self.floor_rtt.unwrap_or(0.0) / 1000.0 + 0.1).max(1.0));
@@ -1808,7 +2086,15 @@ impl Sender {
     }
 
     fn enter_recovery(&mut self, now: Instant) {
-        self.window = (self.window / 2).max(self.window.min(WINDOW));
+        let (total_loss, random_loss) = self.path_loss;
+        let random_dominant = random_loss >= 0.005
+            && random_loss >= 0.5 * total_loss
+            && self.queueing() < Duration::from_millis(20);
+        if random_dominant {
+            self.window = (self.window - self.window / 8).max(self.window.min(WINDOW));
+        } else {
+            self.window = (self.window / 2).max(self.window.min(WINDOW));
+        }
         self.recover = Some(self.sent);
         self.resend_base = true;
         self.timing = None;
@@ -1948,10 +2234,66 @@ impl Sender {
             // Each repair, not only a timeout's: one chunk a round trip
             // would take seconds over a run of losses.
             self.probe = Some(self.base + len as u64);
-            let chunk: Vec<u8> = self.buf.range(..len).copied().collect();
+            if self.sack_resent.len() >= 32 {
+                self.sack_resent.pop_front();
+            }
+            self.sack_resent.push_back((self.base, self.base + len as u64, now));
+            let chunk = copy_deque_range(&self.buf, 0, len);
             return Some((self.base, chunk));
         }
         self.resend_base = false;
+        // Selective retransmission (SACK/RACK) for holes detected from Feedback.arrivals.
+        if !self.lossless {
+            while let Some((hs, he)) = self.sack_holes.pop_front() {
+                let s = hs.max(self.base);
+                let e = he.min(self.sent).min(self.end());
+                if s >= e || self.is_sacked(s, e) {
+                    continue;
+                }
+                if s == self.base && self.probe.is_some() {
+                    continue;
+                }
+                let len = (e - s).min(CHUNK as u64) as usize;
+                let off = (s - self.base) as usize;
+                if off + len <= self.buf.len() {
+                    self.resent = self.resent * 0.998 + 0.002;
+                    self.resend_seen = true;
+                    self.rate_span = None;
+                    self.last_ack = None;
+                    self.sack_resent.push_back((s, s + len as u64, now));
+                    if s + (len as u64) < e && self.sack_holes.len() < 16 {
+                        self.sack_holes.push_front((s + len as u64, e));
+                    }
+                    let chunk = copy_deque_range(&self.buf, off, len);
+                    return Some((s, chunk));
+                }
+            }
+            // Tail Loss Probe (TLP): probe the last unacked chunk before RTO
+            // without collapsing cwnd or backing off RTO.
+            if self.tlp_at().is_some_and(|at| now >= at) {
+                self.tlp_sent = true;
+                let len = (self.sent - self.base).min(CHUNK as u64) as usize;
+                let s = self.sent - len as u64;
+                let off = (s - self.base) as usize;
+                if off + len <= self.buf.len() {
+                    self.resend_seen = true;
+                    let chunk = copy_deque_range(&self.buf, off, len);
+                    return Some((s, chunk));
+                }
+            }
+        }
+        // During go-back-N recovery, skip ranges already confirmed via SACK
+        // (never skip at `self.base` so cumulative ACK progress cannot stall).
+        while self.sent > self.base && self.sent < self.high {
+            if let Some(&(_, se)) = self.sacked.iter().find(|&&(s, e)| s <= self.sent && e > self.sent) {
+                self.sent = se.min(self.end());
+            } else {
+                break;
+            }
+        }
+        if self.sent > self.base && self.deadline.is_none() {
+            self.deadline = Some(now + self.timeout(now));
+        }
         let end = self.end();
         if self.sent >= end {
             return None;
@@ -1982,9 +2324,18 @@ impl Sender {
             self.limited = true;
             return None;
         }
-        let len = (end - self.sent).min(max as u64).min(window - (self.sent - self.base)) as usize;
+        let avail = window - (self.sent - self.base);
+        let remaining = end - self.sent;
+        // SWS avoidance (RFC 1122): avoid emitting tiny sub-256B fragments
+        // when data is already in flight and the window can hold at least 2 chunks.
+        let sws_floor = (CHUNK as u64 / 4).min(window / 4);
+        if self.sent > self.base && window >= 2 * CHUNK as u64 && remaining > avail && avail < sws_floor {
+            self.limited = true;
+            return None;
+        }
+        let len = remaining.min(max as u64).min(avail) as usize;
         let start = (self.sent - self.base) as usize;
-        let chunk: Vec<u8> = self.buf.range(start..start + len).copied().collect();
+        let chunk = copy_deque_range(&self.buf, start, len);
         let offset = self.sent;
         let high = self.high;
         self.fresh = Some((offset, self.high, self.peak));
@@ -1995,6 +2346,7 @@ impl Sender {
             self.last_ack = None;
         }
         self.sent += len as u64;
+        self.tlp_sent = false;
         self.peak = self.peak.max(self.sent - self.base);
         // New data, also the part of a go-back-N chunk past what went before.
         if self.sent > high {
@@ -2015,10 +2367,32 @@ impl Sender {
         Some((offset, chunk))
     }
 
-    /// When the retransmission timer fires, if anything is in flight.
+    fn tlp_at(&self) -> Option<Instant> {
+        if self.lossless
+            || self.tlp_sent
+            || self.sent <= self.base
+            || self.sent < self.end()
+            || self.recover.is_some()
+            || self.slow_rate().is_some()
+            || self.pn_map.is_empty()
+        {
+            return None;
+        }
+        let srtt = self.srtt()?;
+        let last_at = self.flight.back().map(|(_, at, _, _)| *at)?;
+        let pto = (srtt * 2).max(Duration::from_millis(25));
+        let at = last_at + pto;
+        let rto_at = self.deadline?;
+        (at + Duration::from_millis(15) < rto_at).then_some(at)
+    }
+
+    /// When the retransmission (or TLP) timer fires, if anything is in flight.
     pub fn deadline(&self) -> Option<Instant> {
         if self.sent > self.base && !self.lossless {
-            self.deadline
+            match (self.deadline, self.tlp_at()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
         } else {
             None
         }
@@ -2033,6 +2407,9 @@ impl Sender {
         self.probe_from = None;
         self.carried = 0;
         self.flight.clear();
+        self.sack_holes.clear();
+        self.sack_resent.clear();
+        self.tlp_sent = false;
         self.sent = self.base;
         self.timing = None;
         self.deadline = None;
@@ -3018,5 +3395,65 @@ mod tcp_transit_floor_probe60_tests {
         for tcp in [false, true] {
             assert_eq!(tcp_probe60_fixture(tcp, 8100, false, 100).capacity, Some(125_000.0));
         }
+    }
+
+    #[test]
+    fn replay_window_accepts_wide_reordering_and_preserves_save_load() {
+        let nonce = |counter: u64| {
+            let mut n = [0u8; NONCE_LEN];
+            n[..16].copy_from_slice(&[7u8; 16]);
+            n[16..].copy_from_slice(&counter.to_be_bytes());
+            n
+        };
+        let mut w = ReplayWindow::default();
+        assert!(w.check(&nonce(5000)));
+        assert!(w.check(&nonce(5000 - 3000)), "reordered packet within 4096 window must be accepted");
+        assert!(!w.check(&nonce(5000 - 3000)), "duplicate in wide window must be rejected");
+        assert!(!w.check(&nonce(5000 - 4096)), "packet at or beyond 4096 behind must be rejected");
+        assert!(w.check(&nonce(5000 - 4095)), "packet 4095 behind must be accepted");
+        assert!(w.check(&nonce(4990)));
+        let mut wr = Writer::new();
+        w.save(&mut wr);
+        let bytes = wr.finish();
+        let mut rd = Reader::new(&bytes);
+        let mut restored = ReplayWindow::load(&mut rd).expect("load replay window");
+        assert!(!restored.check(&nonce(5000)));
+        assert!(!restored.check(&nonce(4990)));
+        assert!(!restored.check(&nonce(5000 - 3000)), "counters older than 128-bit saved window must not become replayable");
+        assert!(restored.check(&nonce(4991)));
+    }
+
+    #[test]
+    fn sack_from_feedback_selectively_resends_missing_hole_and_tlp_probes_tail() {
+        let t0 = Instant::now();
+        let mut tx = Sender::new(1);
+        tx.push(&vec![b'x'; 5 * CHUNK]);
+        let mut pns = Vec::new();
+        for pn in 1u32..=5 {
+            let (off, chunk) = tx.next_chunk(t0 + Duration::from_millis(u64::from(pn))).unwrap();
+            tx.note_pn(pn, off, chunk.len(), t0 + Duration::from_millis(u64::from(pn)));
+            pns.push((pn, off, chunk.len()));
+        }
+        // Packet 2 was lost; packets 1, 3, 4, 5 arrived.
+        tx.on_ack(1, CHUNK as u64, t0 + Duration::from_millis(40), false);
+        tx.on_feedback(
+            &Feedback {
+                sent_us: 50_000,
+                arrivals: vec![(1, 10_000), (3, 30_000), (4, 40_000), (5, 50_000)],
+            },
+            t0 + Duration::from_millis(50),
+        );
+        // Selective retransmission immediately emits ONLY packet 2's hole without rewinding 3..5.
+        let (off, chunk) = tx.next_chunk(t0 + Duration::from_millis(50)).expect("selective hole resend");
+        assert_eq!(off, CHUNK as u64);
+        assert_eq!(chunk.len(), CHUNK);
+        assert!(tx.next_chunk(t0 + Duration::from_millis(50)).is_none(), "packets 3..5 already SACKed");
+
+        // Random-loss dominance preserves 7/8 cwnd instead of halving.
+        let mut tx2 = Sender::new(1);
+        tx2.window = 128 * 1024;
+        tx2.set_path_loss(0.05, 0.045);
+        tx2.enter_recovery(t0);
+        assert_eq!(tx2.window, 112 * 1024);
     }
 }

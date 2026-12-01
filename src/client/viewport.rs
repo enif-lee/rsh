@@ -38,6 +38,7 @@ struct ShiftPlan {
     bottom: usize,
     moved: std::ops::Range<usize>,
     exposed: std::ops::Range<usize>,
+    plans: Vec<Option<crate::terminal::RowDiffPlan>>,
 }
 
 pub(super) struct Viewport {
@@ -53,6 +54,7 @@ pub(super) struct Viewport {
     inspect_painted: Vec<Option<RowUpdate>>,
     pub badge: String,
     pub armed: bool,
+    pub alert_active: bool,
     pub dirty: bool,
     pub interactive: bool,
     pub scroll_until: Option<Instant>,
@@ -66,7 +68,7 @@ pub(super) struct Viewport {
     cell_size: (u16, u16),
     cell_size_requested: bool,
     pixel_mouse: bool,
-    last_modes: Vec<u8>,
+    last_modes: Option<crate::terminal::DisplayModesKey>,
 }
 
 impl Viewport {
@@ -86,6 +88,7 @@ impl Viewport {
             inspect_painted: Vec::new(),
             badge: String::new(),
             armed: false,
+            alert_active: false,
             dirty: true,
             interactive: false,
             scroll_until: None,
@@ -99,7 +102,7 @@ impl Viewport {
             cell_size: (0, 0),
             cell_size_requested: false,
             pixel_mouse: false,
-            last_modes: Vec::new(),
+            last_modes: None,
         }
     }
 
@@ -131,7 +134,7 @@ impl Viewport {
     pub fn invalidate(&mut self) {
         self.rows.clear();
         self.inspect_painted.clear();
-        self.last_modes.clear();
+        self.last_modes = None;
         self.dirty = true;
     }
 
@@ -180,7 +183,7 @@ impl Viewport {
                     continue;
                 }
                 Some(MouseInput::Ready(len)) => (len, Unit::Report),
-                None => next_unit(rest),
+                None => next_unit(rest, !window),
             };
             if unit == Unit::Partial {
                 if since.is_some_and(|at| now.duration_since(at) >= PARTIAL_WAIT) {
@@ -242,7 +245,9 @@ impl Viewport {
                     }
                 } else if let Some(lines) = lines.filter(|_| !window) {
                     if !self.terminal.alt_screen() {
-                        self.scroll(lines);
+                        if lines > 0 || self.scrolling {
+                            self.scroll(lines);
+                        }
                     } else {
                         // Full-screen programs without mouse reporting retain
                         // the usual alternate-screen wheel-as-arrow behavior.
@@ -264,10 +269,13 @@ impl Viewport {
             }
             let page = i32::from(self.terminal.size().1.saturating_sub(1).max(1));
             let scrolled = self.scrolling;
-            if !window && (raw == b"\x1b[5;2~" || scrolled && raw == b"\x1b[5~") {
+            let alt = self.terminal.alt_screen();
+            if !window && !alt && (raw == b"\x1b[5;2~" || scrolled && raw == b"\x1b[5~") {
                 self.scroll(page);
-            } else if !window && (raw == b"\x1b[6;2~" || scrolled && raw == b"\x1b[6~") {
-                self.scroll(-page);
+            } else if !window && !alt && (raw == b"\x1b[6;2~" || scrolled && raw == b"\x1b[6~") {
+                if scrolled {
+                    self.scroll(-page);
+                }
             } else if !window && scrolled && raw == b"\x1b" {
                 self.live();
             } else {
@@ -281,6 +289,9 @@ impl Viewport {
     }
 
     fn scroll(&mut self, lines: i32) {
+        if lines < 0 && !self.scrolling {
+            return;
+        }
         self.request.serial += 1;
         self.request.position = self.request.position.saturating_add(i64::from(lines));
         self.scrolling |= lines > 0;
@@ -307,11 +318,10 @@ impl Viewport {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         let alternate = self.terminal.alt_screen();
-        self.terminal.feed(bytes);
+        self.terminal.feed_with_effects(bytes, &mut self.parser, &mut self.effects);
         if alternate != self.terminal.alt_screen() {
             self.invalidate();
         }
-        self.parser.advance(&mut self.effects, bytes);
         let (cols, rows) = self.terminal.size();
         for event in self.terminal.take_events() {
             match event {
@@ -331,8 +341,14 @@ impl Viewport {
         self.dirty |= !bytes.is_empty();
     }
 
+    #[allow(dead_code)]
     pub fn draw(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
+        self.draw_into(&mut out);
+        out
+    }
+
+    pub fn draw_into(&mut self, out: &mut Vec<u8>) {
         if !self.started {
             out.extend_from_slice(b"\x1b[?1049h\x1b[2J");
             // Cell dimensions answer pixel size queries from remote apps.
@@ -364,10 +380,13 @@ impl Viewport {
         if self.inspecting {
             self.inspect_painted.resize(rows.len(), None);
         }
-        let shifted = self.shift_rows(&rows).inspect(|plan| {
+        let mut shifted = self.shift_rows(&rows);
+        if let Some(plan) = &shifted {
             out.extend_from_slice(&plan.control);
             pen = Attr::default();
-        });
+        }
+        let mut cached_pen = Attr::default();
+        let mut can_reuse_shift_plans = !self.inspecting;
         for (row, snap) in rows.iter().enumerate() {
             let old = self.rows.get(row);
             let exposed = shifted
@@ -386,15 +405,23 @@ impl Viewport {
                 }
                 continue;
             }
-            let Some(plan) = plan_row_diff(
-                row,
-                &snap.line,
-                old.map(|prev| &*prev.line),
-                snap.cols,
-                pen,
-            ) else {
+            let cached = shifted.as_mut().and_then(|s| {
+                if can_reuse_shift_plans && row >= s.top && row <= s.bottom && pen == cached_pen {
+                    s.plans[row - s.top].take()
+                } else {
+                    None
+                }
+            });
+            let Some(plan) = cached.or_else(|| {
+                plan_row_diff(row, &snap.line, old.map(|prev| &*prev.line), snap.cols, pen)
+            }) else {
                 continue;
             };
+            if shifted.as_ref().is_some_and(|s| row >= s.top && row <= s.bottom) {
+                cached_pen = plan.pen;
+            } else if shifted.as_ref().is_some_and(|s| row < s.top) {
+                can_reuse_shift_plans = plan.pen == Attr::default();
+            }
             if self.inspecting {
                 let moved_row = shifted
                     .as_ref()
@@ -470,7 +497,7 @@ impl Viewport {
             && self.terminal.cursor_visible()
             && cursor_row == 0
             && cursor_col + 2 >= from;
-        if width > 0 && cols >= width + 20 && !in_the_way {
+        if width > 0 && cols >= width + 20 && !in_the_way && !self.alert_active {
             if from > 0
                 && self
                     .terminal
@@ -491,10 +518,10 @@ impl Viewport {
             self.badge_from = Some(from);
         }
         self.pixel_mouse = self.terminal.pixel_mouse() && self.cell_size.1 > 0;
-        let modes = self.terminal.display_modes(self.pixel_mouse);
-        if modes != self.last_modes {
-            out.extend_from_slice(&modes);
-            self.last_modes = modes;
+        let mode_key = self.terminal.display_modes_key(self.pixel_mouse);
+        if self.last_modes != Some(mode_key) {
+            out.extend_from_slice(&self.terminal.display_modes(self.pixel_mouse));
+            self.last_modes = Some(mode_key);
         }
         if offset == 0 && self.terminal.cursor_visible() {
             let (row, col) = self.terminal.cursor();
@@ -502,7 +529,6 @@ impl Viewport {
         }
         self.dirty = false;
         self.interactive = false;
-        out
     }
 
     /// Infer movement from frame contents, including an application's
@@ -554,6 +580,7 @@ impl Viewport {
         }
         let mut after = control.len();
         let mut pen_after = Attr::default();
+        let mut plans = Vec::with_capacity(bottom + 1 - top);
         for (row, cur) in next.iter().enumerate().take(bottom + 1).skip(top) {
             let from = row as isize + k;
             let prev = if from >= top as isize && from <= bottom as isize {
@@ -562,12 +589,16 @@ impl Viewport {
                 &blank
             };
             if cur.hash == prev.hash && same_row_cells(&cur.line, &prev.line, cur.cols) {
+                plans.push(None);
                 continue;
             }
             if let Some(plan) = plan_row_diff(row, &cur.line, Some(&prev.line), cur.cols, pen_after)
             {
                 after += plan.bytes.len();
                 pen_after = plan.pen;
+                plans.push(Some(plan));
+            } else {
+                plans.push(None);
             }
         }
         // Cell-level byte costs guard against hash collisions and cases where
@@ -607,6 +638,7 @@ impl Viewport {
             bottom,
             moved: a..b,
             exposed,
+            plans,
         })
     }
 
@@ -615,7 +647,7 @@ impl Viewport {
             return Vec::new();
         }
         self.started = false;
-        self.last_modes.clear();
+        self.last_modes = None;
         b"\x1b[?2026l\x1b[<99u\x1b[>4;0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[0 q\x1b[?7h\x1b[?25h\x1b[?1049l".to_vec()
     }
 }
@@ -709,6 +741,8 @@ fn mouse_input(raw: &[u8]) -> Option<MouseInput> {
                 field += 1;
                 digits = 0;
             }
+            // Empty parameter in non-SGR CSI (e.g. kitty `\x1b[97;;97u`) is not a mouse report.
+            b';' if !sgr && digits == 0 => return None,
             b'M' | b'm' if field == 2 && digits > 0 && (sgr || byte == b'M') => {
                 return Some(MouseInput::Ready(at + 1))
             }
@@ -1488,5 +1522,26 @@ mod tests {
         tty.feed(&cleared);
         assert_eq!(tty.screen_line(1), "");
         assert_eq!(tty.screen_line(2), "");
+    }
+
+    #[test]
+    fn step4_mouse_kitty_empty_param_and_alt_screen_shift_pageup() {
+        assert!(
+            mouse_input(b"\x1b[97;;97u").is_none(),
+            "kitty CSI with empty modifier must not be parsed as mouse"
+        );
+        let mut view = Viewport::new((40, 10));
+        view.feed(b"\x1b[?1049h");
+        let pass = view.input(b"\x1b[5;2~", false, Instant::now());
+        assert_eq!(pass, b"\x1b[5;2~", "Shift+PageUp passes through in alt screen");
+        assert_eq!(view.request.serial, 0);
+        // Alert active hides the badge while keeping viewport contents.
+        view.feed(b"\x1b[?1049lhello");
+        view.badge = " host ".into();
+        view.alert_active = true;
+        let drawn = view.draw();
+        let mut tty = Terminal::with_size(40, 10);
+        tty.feed(&drawn);
+        assert!(!tty.screen_line(0).contains("host"));
     }
 }

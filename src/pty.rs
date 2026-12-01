@@ -45,7 +45,9 @@ impl Pty {
         unsafe {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             let flags = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
         }
         Self { fd, pid }
     }
@@ -112,20 +114,25 @@ pub fn kill_group(pid: i32) {
 /// 128 + signal number like a shell reports it.
 pub fn try_wait(pid: i32) -> Option<i32> {
     let mut status = 0;
-    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-    if waited == pid {
-        if libc::WIFEXITED(status) {
-            return Some(libc::WEXITSTATUS(status));
+    loop {
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if waited == pid {
+            if libc::WIFEXITED(status) {
+                return Some(libc::WEXITSTATUS(status));
+            }
+            if libc::WIFSIGNALED(status) {
+                return Some(128 + libc::WTERMSIG(status));
+            }
+            return Some(-1);
         }
-        if libc::WIFSIGNALED(status) {
-            return Some(128 + libc::WTERMSIG(status));
+        if waited < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Some(-1);
         }
-        return Some(-1);
+        return None;
     }
-    if waited < 0 {
-        return Some(-1);
-    }
-    None
 }
 
 impl Drop for Pty {
@@ -156,6 +163,8 @@ unsafe fn spawn_pty(opts: &SpawnOptions) -> io::Result<Pty> {
     };
     #[cfg(not(target_os = "linux"))]
     let slave_name = {
+        static PTSNAME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PTSNAME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let name_ptr = libc::ptsname(master);
         if name_ptr.is_null() {
             libc::close(master);
@@ -190,7 +199,9 @@ unsafe fn spawn_pty(opts: &SpawnOptions) -> io::Result<Pty> {
     let mut envp: Vec<*const libc::c_char> = env_owned.iter().map(|item| item.as_ptr()).collect();
     envp.push(std::ptr::null());
     let flags = libc::fcntl(master, libc::F_GETFL);
-    libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    if flags >= 0 {
+        libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
     libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
     let (cols, rows) = (opts.cols.max(1), opts.rows.max(1));
     let pid = libc::fork();
@@ -201,15 +212,16 @@ unsafe fn spawn_pty(opts: &SpawnOptions) -> io::Result<Pty> {
     if pid == 0 {
         libc::setsid();
         let slave = libc::open(slave_name.as_ptr(), libc::O_RDWR);
-        if slave >= 0 {
-            prepare_slave(slave, cols, rows);
-            libc::ioctl(slave, TIOCSCTTY as _, 0);
-            libc::dup2(slave, 0);
-            libc::dup2(slave, 1);
-            libc::dup2(slave, 2);
-            if slave > 2 {
-                libc::close(slave);
-            }
+        if slave < 0 {
+            libc::_exit(127);
+        }
+        prepare_slave(slave, cols, rows);
+        libc::ioctl(slave, TIOCSCTTY as _, 0);
+        libc::dup2(slave, 0);
+        libc::dup2(slave, 1);
+        libc::dup2(slave, 2);
+        if slave > 2 {
+            libc::close(slave);
         }
         libc::close(master);
         for signal in [libc::SIGPIPE, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGCHLD, libc::SIGWINCH, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {

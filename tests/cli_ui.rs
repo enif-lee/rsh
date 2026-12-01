@@ -643,7 +643,7 @@ fn header_stats_toggle_live_and_persist_as_global_defaults() {
     menu.send(b"\x1b");
     menu.wait_gone("rsh settings");
     // Rename through settings is still reachable after inserting the new rows.
-    menu.send(b"~,\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r");
+    menu.send(b"~,\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r");
     menu.wait("Rename session");
     menu.send(b"\x15"); // Rename input ignores control characters.
     menu.send(b"\x7f\x7f\x7f\x7f\x7f\x7f\x7frenamed\r");
@@ -658,7 +658,7 @@ fn header_stats_toggle_live_and_persist_as_global_defaults() {
     assert!(menu.text().contains("renamed:fixture.example"));
     assert!(rsh::config::Config::load(&config).unwrap().show_stats);
     // A new prefix key is saved and applies to this attachment at once.
-    menu.send(b"~,\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r");
+    menu.send(b"~,\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r");
     menu.wait("press the new key");
     menu.send(b"\x1e");
     menu.wait("Saved; Ctrl-^. now detaches");

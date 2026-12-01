@@ -143,7 +143,7 @@ struct State {
     /// Token keys by the id clients put in the header.
     keys: BTreeMap<u64, Key>,
     auth_path: Option<PathBuf>,
-    auth_stamp: Option<(SystemTime, SystemTime, u64, u32)>,
+    auth_stamp: Option<(SystemTime, SystemTime, u64, u32, u64)>,
     auth_checked: Instant,
     sessions: BTreeMap<u64, Session>,
     /// Attachment id → session, for packets sealed with attachment keys.
@@ -159,6 +159,21 @@ struct State {
     /// Binary to exec and directory for the state file on SIGUSR2.
     upgrade: Option<(PathBuf, PathBuf)>,
     tmux: TmuxList,
+    tmux_renames: Vec<PendingRename>,
+}
+
+const MAX_TMUX_WAITERS: usize = 256;
+const MAX_TMUX_RENAMES: usize = 32;
+
+struct PendingRename {
+    attach: u64,
+    key: Key,
+    addr: SocketAddr,
+    target: String,
+    name: String,
+    features: u8,
+    started: Instant,
+    rx: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
 /// The host's tmux sessions for LIST. tmux runs on a thread so the loop
@@ -212,6 +227,7 @@ struct Session {
     pty: Option<Pty>,
     pid: i32,
     closed_at: Option<Instant>,
+    hung_up_at: Option<Instant>,
     exit_code: Option<i32>,
     ended_at: Option<Instant>,
     term: Terminal,
@@ -392,6 +408,7 @@ impl Server {
                 disconnect_timeout,
                 upgrade: None,
                 tmux: TmuxList::default(),
+                tmux_renames: Vec::new(),
             }),
             stop: AtomicBool::new(false),
         });
@@ -463,6 +480,7 @@ impl Server {
                 disconnect_timeout,
                 upgrade: Some((exe, dir)),
                 tmux: TmuxList::default(),
+                tmux_renames: Vec::new(),
             }),
             stop: AtomicBool::new(false),
         });
@@ -544,7 +562,8 @@ impl Drop for Server {
                 pty.hangup();
             }
         }
-        let pids: Vec<i32> = state.sessions.values().map(|s| s.pid).collect();
+        let mut pids: Vec<i32> = state.sessions.values().map(|s| s.pid).collect();
+        pids.extend(state.zombies.drain(..).map(|(pid, _)| pid));
         state.sessions.clear();
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut waiting = pids;
@@ -648,11 +667,11 @@ fn listen_remote(specs: &[String]) -> (Forwarder, Vec<String>) {
 }
 
 /// Changes when the file is rewritten, replaced, removed or chmod-ed.
-fn modified(path: &PathBuf) -> Option<(SystemTime, SystemTime, u64, u32)> {
+fn modified(path: &PathBuf) -> Option<(SystemTime, SystemTime, u64, u32, u64)> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
     let changed = UNIX_EPOCH + Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec().clamp(0, 999_999_999) as u32);
-    Some((meta.modified().ok()?, changed, meta.ino(), meta.mode()))
+    Some((meta.modified().ok()?, changed, meta.ino(), meta.mode(), meta.len()))
 }
 
 pub fn now_ms() -> u64 {
@@ -662,23 +681,39 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Clone, Copy)]
+enum PollTag {
+    Net,
+    Pty(u64),
+    Forward(u64),
+}
+
 fn serve(shared: Arc<Shared>) {
     let mut buf = vec![0u8; 65536];
+    let mut fds: Vec<libc::pollfd> = Vec::with_capacity(64);
+    let mut tags: Vec<PollTag> = Vec::with_capacity(64);
+    let mut ready_forwards: Vec<u64> = Vec::new();
     // The UDP socket's and the TCP side's entries come first in `fds`.
     let mut net;
     while !shared.stop.load(Ordering::Relaxed) {
-        let (mut fds, timeout) = {
+        let timeout = {
             let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            let mut fds = vec![libc::pollfd {
+            fds.clear();
+            tags.clear();
+            fds.push(libc::pollfd {
                 fd: state.socket.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
-            }];
+            });
             state.tcp.pollfds(&mut fds);
             net = fds.len();
+            tags.resize(net, PollTag::Net);
             for session in state.sessions.values() {
                 if let Some(attach) = &session.attach {
+                    let before = fds.len();
                     attach.forward.pollfds(&mut fds);
+                    tags.resize(fds.len(), PollTag::Forward(session.id));
+                    let _ = before;
                 }
                 if let Some(pty) = &session.pty {
                     let mut events = libc::POLLIN;
@@ -690,9 +725,10 @@ fn serve(shared: Arc<Shared>) {
                         events,
                         revents: 0,
                     });
+                    tags.push(PollTag::Pty(session.id));
                 }
             }
-            (fds, state.next_timeout(Instant::now()))
+            state.next_timeout(Instant::now())
         };
         unsafe {
             libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.as_millis().min(200) as i32);
@@ -704,20 +740,29 @@ fn serve(shared: Arc<Shared>) {
         if fds[..net].iter().any(|fd| fd.revents != 0) {
             state.receive(&mut buf, now);
         }
-        for fd in &fds[1..] {
+        ready_forwards.clear();
+        for (fd, &tag) in fds[net..].iter().zip(&tags[net..]) {
             if fd.revents == 0 {
                 continue;
             }
-            if let Some(id) = state.session_by_fd(fd.fd) {
-                if fd.revents & libc::POLLOUT != 0 {
-                    state.flush_input(id);
+            match tag {
+                PollTag::Pty(id) => {
+                    if fd.revents & libc::POLLOUT != 0 {
+                        state.flush_input(id);
+                    }
+                    if fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                        state.read_pty(id, &mut buf, now);
+                    }
                 }
-                if fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                    state.read_pty(id, &mut buf, now);
+                PollTag::Forward(id) => {
+                    if ready_forwards.last() != Some(&id) {
+                        ready_forwards.push(id);
+                    }
                 }
+                PollTag::Net => {}
             }
         }
-        state.forwards(&fds, Instant::now());
+        state.forwards(&fds, &ready_forwards, Instant::now());
         state.timers(Instant::now());
         if crate::upgrade::take_request() {
             state.upgrade();
@@ -771,6 +816,10 @@ struct Handoff {
 /// screen rebuilt from the rendered terminal, unreaped children and the
 /// HELLO/KILL replies that must still not run twice.
 fn import(bytes: &[u8]) -> Option<Handoff> {
+    import_with(bytes, true)
+}
+
+fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
     use std::os::fd::FromRawFd;
     let mut r = proto::Reader::new(bytes);
     if r.bytes()? != HANDOFF_MAGIC {
@@ -778,7 +827,8 @@ fn import(bytes: &[u8]) -> Option<Handoff> {
     }
     let now = Instant::now();
     let prefix: [u8; 16] = r.bytes_fixed(16)?.try_into().ok()?;
-    if !crate::crypto::resume_nonces(prefix, r.u64()?) {
+    let counter = r.u64()?;
+    if resume_nonce && !crate::crypto::resume_nonces(prefix, counter) {
         return None;
     }
     let socket_fd = r.i32()?;
@@ -816,6 +866,7 @@ fn import(bytes: &[u8]) -> Option<Handoff> {
             pty: (fd >= 0).then(|| Pty::adopt(fd, pid)),
             pid,
             closed_at: closed.then_some(now),
+            hung_up_at: None,
             exit_code,
             ended_at: ended.then_some(now),
             term,
@@ -841,11 +892,8 @@ fn import(bytes: &[u8]) -> Option<Handoff> {
             output.reset(&session.screen(0));
             output.set_lossless(is_tcp_addr(addr));
             let remote_forwards = r.strs()?;
-            let (mut forward, notes) = listen_remote(&remote_forwards);
+            let mut forward = Forwarder::new(false);
             forward.set_next_id(r.u32()?);
-            for note in notes {
-                eprintln!("rsh: after upgrade: {note}");
-            }
             session.attach = Some(Attachment {
                 scroll: None,
                 id: attach_id,
@@ -901,34 +949,84 @@ fn import(bytes: &[u8]) -> Option<Handoff> {
         let at = since(now, r.u64()?);
         replies.push_back((nonce, addr, at, r.bytes()?.to_vec()));
     }
-    if let Some(tag) = r.bytes_fixed(4) {
-        if tag != b"SCRL" { return None; }
-        for _ in 0..r.u16()? {
-            let session = sessions.get_mut(&r.u64()?)?;
-            let request = proto::ScrollRequest { serial: r.u64()?, reset: r.u64()?, position: r.u64()? as i64 };
-            let offset = r.u32()?;
-            let was_active = r.u8()? != 0;
-            let _skipped = r.u8()? != 0;
-            let reset = r.bytes()?.to_vec();
-            let effects = r.bytes()?.to_vec();
-            let previous = r.bytes()?;
-            if !previous.is_empty() {
-                let (cols, rows) = session.term.size();
-                let mut shadow = Terminal::with_history(cols, rows, 0);
-                shadow.feed(previous);
-                session.attach.as_mut()?.shadow = Some(shadow);
+    let mut scroll_sessions = Vec::new();
+    while let Some(tag) = r.bytes_fixed(4) {
+        match tag {
+            b"SCRL" => {
+                for _ in 0..r.u16()? {
+                    let sid = r.u64()?;
+                    let session = sessions.get_mut(&sid)?;
+                    let request = proto::ScrollRequest { serial: r.u64()?, reset: r.u64()?, position: r.u64()? as i64 };
+                    let offset = r.u32()?;
+                    let was_active = r.u8()? != 0;
+                    let _skipped = r.u8()? != 0;
+                    let reset = r.bytes()?.to_vec();
+                    let effects = r.bytes()?.to_vec();
+                    let previous = r.bytes()?;
+                    if !previous.is_empty() {
+                        let (cols, rows) = session.term.size();
+                        let mut shadow = Terminal::with_history(cols, rows, 0);
+                        shadow.feed(previous);
+                        session.attach.as_mut()?.shadow = Some(shadow);
+                    }
+                    session.term.scroll_display(offset.min(i32::MAX as u32) as i32);
+                    let mut scroll = ServerScroll::new(now);
+                    scroll.request = request;
+                    scroll.active = offset == 0 && was_active;
+                    scroll.skipped = true; // A new generation restores the last complete view.
+                    scroll.mode_reset = reset;
+                    scroll.effects.bytes = effects;
+                    scroll.parser.advance(&mut scroll.effects, &session.tail);
+                    scroll.dirty = true;
+                    session.term.capture_events();
+                    session.attach.as_mut()?.scroll = Some(scroll);
+                    scroll_sessions.push(sid);
+                }
             }
-            session.term.scroll_display(offset.min(i32::MAX as u32) as i32);
-            let mut scroll = ServerScroll::new(now);
-            scroll.request = request;
-            scroll.active = offset == 0 && was_active;
-            scroll.skipped = true; // A new generation restores the last complete view.
-            scroll.mode_reset = reset;
-            scroll.effects.bytes = effects;
-            scroll.parser.advance(&mut scroll.effects, &session.tail);
-            scroll.dirty = true;
-            session.term.capture_events();
-            session.attach.as_mut()?.scroll = Some(scroll);
+            b"FEAT" => {
+                for _ in 0..r.u16()? {
+                    let sid = r.u64()?;
+                    let feat = r.u8()?;
+                    let forwards_closed = r.u8()? != 0;
+                    if let Some(session) = sessions.get_mut(&sid) {
+                        let screen = session.screen(0);
+                        if let Some(attach) = session.attach.as_mut() {
+                            attach.deflate = feat & proto::FEATURE_DEFLATE != 0;
+                            attach.screens = feat & proto::FEATURE_SCREENS != 0;
+                            attach.zstream = feat & proto::FEATURE_ZSTREAM != 0;
+                            attach.compress = feat & proto::FEATURE_COMPRESS != 0;
+                            if feat & proto::FEATURE_PATH != 0 && !is_tcp_addr(attach.addr) {
+                                attach.path = Some(PathModel::new(now));
+                            }
+                            if forwards_closed {
+                                attach.forward.close_all();
+                                attach.forwards_closed = true;
+                            }
+                            if attach.scroll.is_none() && attach.zstream && attach.compress {
+                                attach.reset_output(&screen);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    for session in sessions.values_mut() {
+        if let Some(attach) = session.attach.as_mut() {
+            if !attach.forwards_closed && !attach.remote_forwards.is_empty() {
+                let next = attach.forward.next_id();
+                let (mut forward, notes) = listen_remote(&attach.remote_forwards);
+                forward.set_next_id(next);
+                attach.forward = forward;
+                for note in notes {
+                    eprintln!("rsh: after upgrade: {note}");
+                }
+            }
+        }
+    }
+    for sid in scroll_sessions {
+        if let Some(session) = sessions.get_mut(&sid) {
             session.refresh_scroll(now);
         }
     }
@@ -942,7 +1040,7 @@ fn import(bytes: &[u8]) -> Option<Handoff> {
 
 impl State {
     fn next_timeout(&self, now: Instant) -> Duration {
-        let mut wait = Duration::from_millis(if self.tmux.asking.is_some() { 10 } else { 200 });
+        let mut wait = Duration::from_millis(if self.tmux.asking.is_some() || !self.tmux_renames.is_empty() { 10 } else { 200 });
         for session in self.sessions.values() {
             let reachable = session
                 .attach
@@ -963,7 +1061,7 @@ impl State {
             if let Some(at) = session.attach.as_ref().filter(|a| a.output.all_sent()).and_then(Attachment::gathered_at).filter(|_| reachable) {
                 wait = wait.min(at.saturating_duration_since(now));
             }
-            if session.closed_at.is_some() && session.exit_code.is_none() {
+            if (session.closed_at.is_some() || session.hung_up_at.is_some()) && session.exit_code.is_none() {
                 wait = wait.min(Duration::from_millis(20));
             }
             if let Some(attach) = session.attach.as_ref().filter(|_| reachable) {
@@ -1052,6 +1150,19 @@ impl State {
             let previous = session.attach.as_ref().and_then(|a| a.shadow.as_ref()).map(|shadow| shadow.render(0)).unwrap_or_default();
             w.bytes(&previous);
         }
+        // Optional trailing extension preserving negotiated attachment features
+        // and idle-closed forwarding state across live upgrades.
+        let attached: Vec<_> = self.sessions.values().filter_map(|s| s.attach.as_ref().map(|a| (s.id, a))).collect();
+        w.rest(b"FEAT").u16(attached.len() as u16);
+        for (sid, a) in attached {
+            let mut feat = 0u8;
+            if a.deflate { feat |= proto::FEATURE_DEFLATE; }
+            if a.screens { feat |= proto::FEATURE_SCREENS; }
+            if a.path.is_some() { feat |= proto::FEATURE_PATH; }
+            if a.zstream { feat |= proto::FEATURE_ZSTREAM; }
+            if a.compress { feat |= proto::FEATURE_COMPRESS; }
+            w.u64(sid).u8(feat).u8(u8::from(a.forwards_closed));
+        }
         (w.finish(), fds)
     }
 
@@ -1067,13 +1178,6 @@ impl State {
         eprintln!("rsh: upgrade failed, still serving: {err}");
     }
 
-    fn session_by_fd(&self, fd: i32) -> Option<u64> {
-        self.sessions
-            .values()
-            .find(|s| s.pty.as_ref().is_some_and(|pty| pty.fd() == fd))
-            .map(|s| s.id)
-    }
-
     fn receive(&mut self, buf: &mut [u8], now: Instant) {
         for _ in 0..256 {
             match self.socket.recv_from(buf) {
@@ -1081,8 +1185,7 @@ impl State {
                     // Nothing a client sends is this large; drop it before
                     // spending any cryptography on it.
                     if !self.drop_incoming && !self.drop_udp && n <= proto::MAX_REQUEST {
-                        let datagram = buf[..n].to_vec();
-                        self.dispatch(&datagram, addr, now);
+                        self.dispatch(&buf[..n], addr, now);
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::Interrupted => break,
@@ -1094,6 +1197,7 @@ impl State {
                 self.dispatch(&packet, addr, now);
             }
         }
+        self.tcp.sweep_eof();
     }
 
     fn send(&self, key: &Key, kind: u8, id: u64, payload: &[u8], addr: SocketAddr) -> Vec<u8> {
@@ -1234,6 +1338,7 @@ impl State {
         let Some(packet) = proto::open(&pending.key, Dir::ToServer, datagram) else {
             return;
         };
+        self.tcp.known(addr, now);
         if let Some((to, reply)) = &pending.done {
             // Only to where it went: a replay must not be reflected.
             if *to == addr {
@@ -1241,8 +1346,64 @@ impl State {
             }
             return;
         }
+        if self.tmux_renames.iter().any(|r| r.attach == attach) {
+            return;
+        }
         let (key, token) = (pending.key.clone(), pending.token);
         let hello = pending.hello.clone();
+        if let Action::Rename { target, name, tmux: true } = &hello.action {
+            let features = hello.features & proto::FEATURE_SCROLL;
+            let cleaned = Some(crate::tmux::clean_name(name)).filter(|s| !s.is_empty());
+            if cleaned.as_deref() != Some(name.as_str()) {
+                let outcome = Attached {
+                    features,
+                    session: 0,
+                    label: String::new(),
+                    created: false,
+                    notes: Vec::new(),
+                    killed: Vec::new(),
+                    denied: "use a nonempty name of at most 64 characters without controls or tmux separators".into(),
+                };
+                let reply = self.send(&key, KIND_ATTACHED, attach, &outcome.encode(), addr);
+                if let Some(pending) = self.pending.get_mut(&attach) {
+                    pending.done = Some((addr, reply));
+                }
+                return;
+            }
+            if self.tmux_renames.len() >= MAX_TMUX_RENAMES {
+                let outcome = Attached {
+                    features,
+                    session: 0,
+                    label: String::new(),
+                    created: false,
+                    notes: Vec::new(),
+                    killed: Vec::new(),
+                    denied: "too many concurrent tmux renames".into(),
+                };
+                let reply = self.send(&key, KIND_ATTACHED, attach, &outcome.encode(), addr);
+                if let Some(pending) = self.pending.get_mut(&attach) {
+                    pending.done = Some((addr, reply));
+                }
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let target_bg = target.clone();
+            let name_bg = name.clone();
+            let _ = thread::Builder::new().name("rsh-tmux-rename".into()).spawn(move || {
+                let _ = tx.send(crate::tmux::rename(&target_bg, &name_bg));
+            });
+            self.tmux_renames.push(PendingRename {
+                attach,
+                key,
+                addr,
+                target: target.clone(),
+                name: name.clone(),
+                features,
+                started: now,
+                rx,
+            });
+            return;
+        }
         let outcome = self.carry_out(attach, &key, token, &hello, &packet, addr, now);
         let reply = self.send(&key, KIND_ATTACHED, attach, &outcome.encode(), addr);
         if let Some(pending) = self.pending.get_mut(&attach) {
@@ -1267,12 +1428,12 @@ impl State {
         let live = |s: &Session| s.host == hello.host && s.ended_at.is_none();
         if let Action::Kill(target) = &hello.action {
             let mut killed = Vec::new();
-            for session in self.sessions.values() {
+            for session in self.sessions.values_mut() {
                 let matches = session.id.to_string() == *target || session.label == *target;
                 if matches && session.host == hello.host {
                     if let Some(pty) = &session.pty {
                         pty.hangup();
-                        self.zombies.push((session.pid, now));
+                        session.hung_up_at.get_or_insert(now);
                     }
                     killed.push(session.id);
                 }
@@ -1452,6 +1613,7 @@ impl State {
                 pty: Some(pty),
                 pid,
                 closed_at: None,
+                hung_up_at: None,
                 exit_code: None,
                 ended_at: None,
                 term: Terminal::with_size(cols, rows),
@@ -1472,7 +1634,11 @@ impl State {
     fn handle_list(&mut self, key: &Key, packet: &Packet, addr: SocketAddr, tmux: bool, now: Instant) -> Option<Vec<u8>> {
         if tmux && !self.tmux.known.as_ref().is_some_and(|(at, _)| now.duration_since(*at) < TMUX_FRESH) {
             if !self.tmux.waiting.iter().any(|(_, nonce, _)| *nonce == packet.nonce) {
-                self.tmux.waiting.push((key.clone(), packet.nonce, addr));
+                if self.tmux.waiting.len() < MAX_TMUX_WAITERS {
+                    self.tmux.waiting.push((key.clone(), packet.nonce, addr));
+                } else {
+                    return Some(self.list_reply(key, &packet.nonce, addr, true));
+                }
             }
             if self.tmux.asking.is_none() {
                 self.tmux.ask(now);
@@ -1480,6 +1646,59 @@ impl State {
             return None;
         }
         Some(self.list_reply(key, &packet.nonce, addr, tmux))
+    }
+
+    fn answer_renames(&mut self, now: Instant) {
+        if self.tmux_renames.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.tmux_renames.len() {
+            let outcome = match self.tmux_renames[i].rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("tmux rename worker exited".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) if now.duration_since(self.tmux_renames[i].started) >= Duration::from_secs(5) => {
+                    Some(Err("tmux rename timed out".into()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(res) = outcome {
+                ready.push((self.tmux_renames.swap_remove(i), res));
+            } else {
+                i += 1;
+            }
+        }
+        for (req, res) in ready {
+            let mut outcome = Attached {
+                features: req.features,
+                session: 0,
+                label: String::new(),
+                created: false,
+                notes: Vec::new(),
+                killed: Vec::new(),
+                denied: String::new(),
+            };
+            match res {
+                Ok(()) => {
+                    let old_cmd = crate::tmux::command(&req.target);
+                    let new_cmd = crate::tmux::command(&req.name);
+                    for session in self.sessions.values_mut().filter(|s| s.ended_at.is_none() && s.command == old_cmd) {
+                        session.label = req.name.clone();
+                        session.command = new_cmd.clone();
+                    }
+                    self.tmux.invalidate(now);
+                    outcome.label = req.name;
+                }
+                Err(err) => {
+                    outcome.denied = err;
+                }
+            }
+            let reply = self.send(&req.key, KIND_ATTACHED, req.attach, &outcome.encode(), req.addr);
+            if let Some(pending) = self.pending.get_mut(&req.attach) {
+                pending.done = Some((req.addr, reply));
+            }
+        }
     }
 
     /// Sends the LISTs that waited for tmux once it answered or took too long.
@@ -1588,6 +1807,7 @@ impl State {
                 // over TCP nothing else would resend it.
                 if is_tcp_addr(attach.addr) || is_tcp_addr(addr) {
                     attach.output.rewind();
+                    attach.forward.rewind();
                 }
                 attach.output.set_lossless(is_tcp_addr(addr));
                 attach.output.forget_capacity();
@@ -1643,8 +1863,9 @@ impl State {
             }
         }
         let attach = session.attach.as_mut().expect("attachment");
-        if let (Some(path), Some(report)) = (attach.path.as_mut(), proto::Feedback::decode(stream.feedback).filter(|_| !stream.feedback.is_empty())) {
-            path.feedback(&report, now);
+        let feedback_report = proto::Feedback::decode(stream.feedback).filter(|_| !stream.feedback.is_empty());
+        if let (Some(path), Some(report)) = (attach.path.as_mut(), feedback_report.as_ref()) {
+            path.feedback(report, now);
             if !is_tcp_addr(attach.addr) {
                 // A rate over `SLOW_RATE` holds nothing up for the sender (it
                 // takes none over it from its own measure either), and its
@@ -1652,6 +1873,8 @@ impl State {
                 // spreads too (1.3 MB/s read over RTT 300 ms with nothing in
                 // the way kept the sender's own shrunken window).
                 attach.output.set_path(path.rate(now).filter(|rate| *rate < proto::SLOW_RATE), path.window_rtt(now));
+                let (total_loss, random_loss) = path.loss();
+                attach.output.set_path_loss(total_loss, random_loss);
             }
         }
         if let (Some(scroll), Some(request)) = (attach.scroll.as_mut(), stream.scroll) {
@@ -1659,6 +1882,13 @@ impl State {
         }
         attach.open_window(now);
         let advanced = attach.output.on_ack(stream.out_gen, stream.out_ack, now, !stream.data.is_empty() || stream.flags & proto::FLAG_REPEAT != 0);
+        // Apply SACK/RACK feedback AFTER on_ack advances `base` so already
+        // cumulatively acknowledged packets are never mistaken for holes.
+        if !is_tcp_addr(attach.addr) {
+            if let Some(report) = feedback_report.as_ref() {
+                attach.output.on_feedback(report, now);
+            }
+        }
         if !stream.data.is_empty() && stream.in_offset > attach.input.next {
             // Past a gap: acked at once, so duplicate acks reach the client.
             attach.reply_due = true;
@@ -1711,17 +1941,25 @@ impl State {
         self.send_channels(id, now);
     }
 
-    /// Moves forwarded connections along for every attached client.
-    fn forwards(&mut self, fds: &[libc::pollfd], now: Instant) {
-        let ids: Vec<u64> = self
-            .sessions
-            .values()
-            .filter(|s| s.attach.as_ref().is_some_and(|a| !a.forward.is_empty()))
-            .map(|s| s.id)
-            .collect();
+    /// Moves forwarded connections along for sessions with ready fds or active work.
+    fn forwards(&mut self, fds: &[libc::pollfd], ready: &[u64], now: Instant) {
+        let mut ids: Vec<u64> = Vec::new();
+        for session in self.sessions.values() {
+            let Some(attach) = &session.attach else {
+                continue;
+            };
+            if attach.forward.is_empty() {
+                continue;
+            }
+            if ready.contains(&session.id) || attach.forward.needs_service() {
+                ids.push(session.id);
+            }
+        }
         for id in ids {
             if let Some(attach) = self.sessions.get_mut(&id).and_then(|s| s.attach.as_mut()) {
-                attach.forward.mark_ready(fds);
+                if ready.contains(&id) {
+                    attach.forward.mark_ready(fds);
+                }
                 attach.forward.service(now);
             }
             self.send_channels(id, now);
@@ -1868,6 +2106,7 @@ impl State {
                 break;
             }
             let (offset, mut data) = chunk.unwrap_or((attach.output.end(), Vec::new()));
+            let mut raw_len = data.len();
             let mut flags = if exit_code.is_some() { FLAG_EXITED } else { 0 };
             if attach.z.is_some() {
                 flags |= proto::FLAG_ZSTREAM;
@@ -1887,12 +2126,14 @@ impl State {
                     if packed.len() <= proto::CHUNK && packed.len() < keep {
                         attach.ratio = (keep as f64 / packed.len() as f64).clamp(1.0, 16.0);
                         attach.output.take_back(offset, taken, keep);
+                        raw_len = keep;
                         data = packed;
                         flags |= proto::FLAG_DEFLATE;
                         break;
                     }
                     if keep <= proto::CHUNK {
                         attach.output.take_back(offset, taken, keep);
+                        raw_len = keep;
                         data.truncate(keep);
                         break;
                     }
@@ -1916,7 +2157,10 @@ impl State {
                 pn: None,
                 data: &data,
             };
-            stream.pn = number(&mut attach.path, stream.encode().len(), false);
+            stream.pn = number(&mut attach.path, stream.encoded_len(), false);
+            if let Some(pn) = stream.pn {
+                attach.output.note_pn(pn, offset, raw_len, now);
+            }
             let sealed = proto::seal(&attach.key, Dir::ToClient, KIND_STREAM, attach.id, &stream.encode());
             // On a lossy path with room to spare, data goes twice (each copy
             // sealed apart, as the replay window wants unique nonces).
@@ -1975,7 +2219,12 @@ impl State {
                 };
                 for _ in 0..copies {
                     let mut copy = ServerStream { data, pn: None, ..stream.clone() };
-                    copy.pn = number(&mut attach.path, copy.encode().len(), true);
+                    copy.pn = number(&mut attach.path, copy.encoded_len(), true);
+                    if data.len() == stream.data.len() {
+                        if let Some(pn) = copy.pn {
+                            attach.output.note_pn(pn, offset, raw_len, now);
+                        }
+                    }
                     batch.push(proto::seal(&attach.key, Dir::ToClient, KIND_STREAM, attach.id, &copy.encode()));
                 }
             }
@@ -1984,9 +2233,7 @@ impl State {
             attach.ack_at = None;
         }
         if is_tcp_addr(attach.addr) {
-            for packet in &batch {
-                tcp.send(packet, attach.addr);
-            }
+            tcp.send_batch(&batch, attach.addr);
         } else {
             crate::net::send_all(socket, attach.addr, &batch);
             if let Some(path) = attach.path.as_mut() {
@@ -2001,18 +2248,24 @@ impl State {
             let Some(session) = self.sessions.get_mut(&id) else {
                 continue;
             };
-            if session.closed_at.is_some() && session.exit_code.is_none() {
-                session.exit_code = try_wait(session.pid);
-                let waited = session.closed_at.map_or(Duration::ZERO, |at| now.duration_since(at));
-                if session.exit_code.is_none() && waited > Duration::from_secs(2) {
-                    kill_group(session.pid);
-                    self.zombies.push((session.pid, now));
-                    session.exit_code = Some(-1);
-                }
-                if session.exit_code.is_some() {
-                    session.ended_at = Some(now);
-                    if let Some(attach) = session.attach.as_mut() {
-                        attach.reply_due = true;
+            if let Some(since) = session.closed_at.or(session.hung_up_at) {
+                if session.exit_code.is_none() {
+                    session.exit_code = try_wait(session.pid);
+                    let waited = now.duration_since(since);
+                    if session.exit_code.is_none() && waited > Duration::from_secs(2) {
+                        kill_group(session.pid);
+                        self.zombies.push((session.pid, now));
+                        session.exit_code = Some(-1);
+                        session.pty = None;
+                        session.closed_at.get_or_insert(now);
+                    }
+                    if session.exit_code.is_some() {
+                        session.pty = None;
+                        session.closed_at.get_or_insert(now);
+                        session.ended_at = Some(now);
+                        if let Some(attach) = session.attach.as_mut() {
+                            attach.reply_due = true;
+                        }
                     }
                 }
             }
@@ -2071,7 +2324,7 @@ impl State {
                     if let Some(pty) = &session.pty {
                         pty.hangup();
                         session.last_client = now;
-                        self.zombies.push((session.pid, now));
+                        session.hung_up_at.get_or_insert(now);
                     }
                 }
             }
@@ -2084,6 +2337,8 @@ impl State {
             }
         }
         self.answer_lists(now);
+        self.answer_renames(now);
+        self.tcp.sweep_idle(now);
         self.pending.retain(|_, pending| pending.expires > now);
         self.zombies.retain(|(pid, since)| {
             if try_wait(*pid).is_some() {
@@ -2612,26 +2867,21 @@ impl Session {
     fn refresh_scroll(&mut self, now: Instant) {
         let offset = self.term.display_offset();
         let (cols, rows) = self.term.size();
-        // Live rows can be compared directly, without rendering and parsing
-        // an entire screen just to find that nothing changed. Only a history
-        // view needs a separate projection of the authoritative grid.
-        let history = (offset > 0).then(|| {
-            let mut current = Terminal::with_history(cols, rows, 0);
-            current.feed(&self.term.render_view());
-            current
-        });
-        let current = history.as_ref().unwrap_or(&self.term);
         let attach = self.attach.as_mut().expect("attachment");
         let force = attach.scroll.as_ref().expect("scroll").skipped;
-        let same = !force && attach.shadow.as_ref().is_some_and(|previous| current.same_view(previous));
+        let same = !force && attach.shadow.as_ref().is_some_and(|previous| self.term.same_display_view(previous));
         let reset = if same { Vec::new() } else {
             attach.shadow.as_ref().map(Terminal::reset_sequence)
                 .unwrap_or_else(|| attach.scroll.as_ref().unwrap().mode_reset.clone())
         };
         let mut delta = if same { Some(Vec::new()) } else if force { None } else { attach.shadow.as_mut().and_then(|previous| {
-            let bytes = current.diff_from(previous)?;
+            let bytes = self.term.diff_view_from(previous)?;
             previous.feed(&bytes);
-            current.same_screen(previous).then_some(bytes)
+            if offset == 0 {
+                self.term.same_screen(previous).then_some(bytes)
+            } else {
+                self.term.same_display_view(previous).then_some(bytes)
+            }
         }) };
         let effects = std::mem::take(&mut attach.scroll.as_mut().unwrap().effects.bytes);
         let mut sent_bytes = 0usize;
@@ -2651,12 +2901,16 @@ impl Session {
                 sent_bytes = len;
             }
         } else {
-            let screen = current.render(0);
+            let screen = if offset > 0 { self.term.render_view() } else { self.term.render(0) };
             let mut fresh = vec![0x18];
             fresh.extend_from_slice(&reset);
             fresh.extend_from_slice(&screen);
             // A full repaint must clear a former title too.
-            fresh.extend_from_slice(format!("\x1b]2;{}\x07", current.title().chars().take(1024).collect::<String>()).as_bytes());
+            if offset == 0 {
+                fresh.extend_from_slice(format!("\x1b]2;{}\x07", self.term.title().chars().take(1024).collect::<String>()).as_bytes());
+            } else {
+                fresh.extend_from_slice(b"\x1b]2;\x07");
+            }
             fresh.extend_from_slice(&effects);
             attach.reset_output(&fresh);
             let len = attach.output.pending();
@@ -2958,7 +3212,7 @@ mod tests {
             state.sessions.insert(id, Session {
                 id, host: "test".into(), label: format!("older-{id}"), command: String::new(),
                 created: UNIX_EPOCH + Duration::from_secs(id), pty: None, pid,
-                closed_at: None, exit_code: None, ended_at: None, term: Terminal::with_size(2, 2),
+                closed_at: None, hung_up_at: None, exit_code: None, ended_at: None, term: Terminal::with_size(2, 2),
                 tail: Vec::new(), pty_in: VecDeque::new(), attach: None, last_active: now,
                 last_client: now, output_seen: now, trimmed: false,
             });
@@ -3943,5 +4197,35 @@ mod server_scroll_tests {
         }
         assert_eq!(emitted, 18);
         assert!(session.attach.as_ref().unwrap().made.1 > 0, "scroll sessions must track output rate for BDP window opening");
+    }
+
+    #[test]
+    fn handoff_preserves_negotiated_features_and_closed_forwards() {
+        let (server, id) = fixture();
+        let now = Instant::now();
+        let exported = {
+            let mut state = server.state();
+            let session = state.sessions.get_mut(&id).unwrap();
+            let attach = session.attach.as_mut().unwrap();
+            attach.deflate = true;
+            attach.screens = true;
+            attach.zstream = true;
+            attach.compress = true;
+            attach.path = Some(PathModel::new(now));
+            attach.forwards_closed = true;
+            let (bytes, _fds) = state.export();
+            bytes
+        };
+        let restored = import_with(&exported, false).expect("import handoff");
+        let session = restored.sessions.get(&id).expect("session restored");
+        let attach = session.attach.as_ref().expect("attach restored");
+        assert!(attach.deflate);
+        assert!(attach.screens);
+        assert!(attach.zstream);
+        assert!(attach.compress);
+        assert!(attach.path.is_some());
+        assert!(attach.forwards_closed);
+        // Avoid double-closing fds owned by `server`: leak restored fds safely via forget.
+        std::mem::forget(restored);
     }
 }

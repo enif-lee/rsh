@@ -72,7 +72,7 @@ pub fn list() -> Vec<Found> {
 pub fn rename(old: &str, name: &str) -> Result<(), String> {
     let path = locate().ok_or("tmux not found")?;
     let mut command = Command::new(path);
-    command.args(["rename-session", "-t", &format!("={old}"), name]).env_remove("TMUX").env_remove("TMUX_PANE");
+    command.args(["rename-session", "-t", &format!("={old}"), "--", name]).env_remove("TMUX").env_remove("TMUX_PANE");
     let (_, success) = run_checked(command, Duration::from_secs(1), |_| false);
     if success { Ok(()) } else { Err("tmux rename failed (missing session, duplicate name or timeout)".into()) }
 }
@@ -93,13 +93,18 @@ fn parse(lines: &[String]) -> Vec<Found> {
 }
 
 /// tmux as a login shell finds it; looked up again after a minute when it
-/// was missing, so installing tmux needs no server restart.
+/// was missing (or if the cached binary disappeared), without holding the
+/// mutex across the 3-second login-shell probe.
 fn locate() -> Option<PathBuf> {
     static FOUND: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
-    let mut found = FOUND.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, path)) = &*found {
-        if path.is_some() || at.elapsed() < Duration::from_secs(60) {
-            return path.clone();
+    {
+        let found = FOUND.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((at, path)) = &*found {
+            match path {
+                Some(p) if p.exists() => return Some(p.clone()),
+                None if at.elapsed() < Duration::from_secs(60) => return None,
+                _ => {}
+            }
         }
     }
     let shell = crate::pty::login_shell();
@@ -113,6 +118,7 @@ fn locate() -> Option<PathBuf> {
     }
     let is_path = |line: &str| line.starts_with('/') && line.ends_with("/tmux");
     let path = run(command, Duration::from_secs(3), is_path).into_iter().rev().find(|line| is_path(line)).map(PathBuf::from);
+    let mut found = FOUND.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     *found = Some((Instant::now(), path.clone()));
     path
 }
@@ -157,15 +163,17 @@ fn run_checked(mut command: Command, limit: Duration, done: impl Fn(&str) -> boo
             }
         }
     }
-    let success = loop {
+    let (reaped, success) = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            _ if stopped || Instant::now() >= deadline => break false,
+            Ok(Some(status)) => break (true, status.success()),
+            _ if stopped || Instant::now() >= deadline => break (false, false),
             _ => std::thread::sleep(Duration::from_millis(1)),
         }
     };
-    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
-    let _ = child.wait();
+    if !reaped {
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+        let _ = child.wait();
+    }
     (lines, success)
 }
 

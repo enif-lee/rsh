@@ -59,8 +59,9 @@ fn key_name(key: Option<u8>) -> String {
 }
 
 /// Rows of the settings page that can be selected.
-const PREFIX_ROW: usize = 7;
-const RENAME_ROW: usize = 8;
+const AUTO_UPDATE_ROW: usize = 7;
+const PREFIX_ROW: usize = 8;
+const RENAME_ROW: usize = 9;
 
 impl Modal {
     pub fn settings(
@@ -170,6 +171,11 @@ impl Modal {
                     format!("Inspect (frame diff): {inspect}")
                 } else {
                     "Inspect (frame diff): unavailable in tmux".into()
+                },
+                if self.global {
+                    format!("Auto update: {}", self.config.auto_update)
+                } else {
+                    format!("Auto update: {} (Global scope only)", self.config.auto_update)
                 },
                 if self.capturing {
                     "Prefix key: press the new key (Esc cancels)".into()
@@ -317,6 +323,17 @@ impl Modal {
                         }
                         self.status = "Inspect mode is available in ordinary rsh sessions".into();
                     }
+                    AUTO_UPDATE_ROW if self.global => {
+                        let value = !self.config.auto_update;
+                        match Config::save_setting(&controls.config_path, "auto_update", if value { "true" } else { "false" }) {
+                            Ok(()) => {
+                                self.config.auto_update = value;
+                                self.status = "Saved for the next update check".into();
+                            }
+                            Err(err) => self.status = err,
+                        }
+                    }
+                    AUTO_UPDATE_ROW => self.status = "Auto update is a global setting; switch Scope to Global".into(),
                     PREFIX_ROW => {
                         // Saved and applied at once in either scope.
                         self.capturing = true;
@@ -437,6 +454,7 @@ mod tests {
                 show_stats: false,
                 inspect: false,
                 escape_key: Some(b'~'),
+                auto_update: true,
             }
         );
         let _ = std::fs::remove_dir_all(controls.config_path.parent().unwrap());
@@ -481,6 +499,28 @@ mod tests {
         tmux_window.selected = 6;
         assert!(matches!(tmux_window.handle(WindowKey::Enter, &controls, &target, "old"), Effect::None));
         assert!(tmux_window.status.contains("ordinary rsh sessions"));
+        let _ = std::fs::remove_dir_all(controls.config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn auto_update_is_only_changed_and_saved_in_the_global_scope() {
+        let controls = controls();
+        let target = Target::Rsh("h".into(), 1);
+        let mut window = Modal::settings(&controls, true, Mode::Adaptive, false, Some(false), Some(b'~'));
+        let line = |window: &Modal| window.lines(&controls, "h", "peer", "old", false)[AUTO_UPDATE_ROW].clone();
+        assert_eq!(line(&window), "Auto update: true (Global scope only)");
+        window.selected = AUTO_UPDATE_ROW;
+        assert!(matches!(window.handle(WindowKey::Enter, &controls, &target, "old"), Effect::None));
+        assert!(!controls.config_path.exists());
+        assert!(window.status.contains("global setting"));
+        window.selected = 2;
+        window.handle(WindowKey::Right, &controls, &target, "old");
+        window.selected = AUTO_UPDATE_ROW;
+        window.handle(WindowKey::Right, &controls, &target, "old");
+        assert_eq!(line(&window), "Auto update: false");
+        assert_eq!(std::fs::read_to_string(&controls.config_path).unwrap(), "auto_update: false\n");
+        window.handle(WindowKey::Left, &controls, &target, "old");
+        assert!(Config::load(&controls.config_path).unwrap().auto_update);
         let _ = std::fs::remove_dir_all(controls.config_path.parent().unwrap());
     }
 

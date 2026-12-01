@@ -12,7 +12,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             files(&path, out);
-        } else {
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
             out.push(path);
         }
     }
@@ -32,11 +32,10 @@ fn main() {
     for path in &paths {
         eat(path.to_string_lossy().as_bytes());
         eat(&std::fs::read(path).unwrap_or_default());
+        println!("cargo:rerun-if-changed={}", path.display());
     }
     eat(std::env::var("RSH_BUILD_SALT").unwrap_or_default().as_bytes());
     println!("cargo:rustc-env=RSH_BUILD={:012x}", hash >> 16);
     println!("cargo:rerun-if-changed=src");
-    println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-env-changed=RSH_BUILD_SALT");
 }

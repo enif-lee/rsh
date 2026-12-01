@@ -1,4 +1,4 @@
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -27,6 +27,21 @@ pub struct Key {
     to_server: XChaCha20Poly1305,
     to_client: XChaCha20Poly1305,
     id: u64,
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.secret);
+        zeroize_bytes(&mut self.raw.0);
+        zeroize_bytes(&mut self.raw.1);
+    }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 impl std::fmt::Debug for Key {
@@ -97,6 +112,20 @@ impl Key {
             .expect("xchacha20poly1305 encrypt")
     }
 
+    /// Encrypts `plain` directly into `out` (which already ends with `aad` at
+    /// `out[..aad_len]`), appending ciphertext and the 16-byte tag with no
+    /// intermediate allocation.
+    pub fn seal_append(&self, dir: Dir, nonce: &[u8; NONCE_LEN], aad_len: usize, plain: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        out.extend_from_slice(plain);
+        let (header, body) = out.split_at_mut(start);
+        let tag = self
+            .cipher(dir)
+            .encrypt_in_place_detached(XNonce::from_slice(nonce), &header[..aad_len], body)
+            .expect("xchacha20poly1305 encrypt");
+        out.extend_from_slice(&tag);
+    }
+
     pub fn open(&self, dir: Dir, nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
         if nonce.len() != NONCE_LEN {
             return None;
@@ -147,6 +176,7 @@ pub fn ephemeral() -> (x25519_dalek::StaticSecret, [u8; 32]) {
     let mut bytes = [0u8; 32];
     random_bytes(&mut bytes);
     let secret = x25519_dalek::StaticSecret::from(bytes);
+    zeroize_bytes(&mut bytes);
     let public = x25519_dalek::PublicKey::from(&secret).to_bytes();
     (secret, public)
 }
@@ -159,8 +189,48 @@ pub fn shared(secret: &x25519_dalek::StaticSecret, peer: &[u8; 32]) -> Option<[u
 }
 
 pub fn random_bytes(out: &mut [u8]) {
-    let mut file = std::fs::File::open("/dev/urandom").expect("/dev/urandom");
+    if fill_os_random(out) {
+        return;
+    }
+    static URANDOM: OnceLock<std::sync::Mutex<std::fs::File>> = OnceLock::new();
+    let guard = URANDOM.get_or_init(|| {
+        std::sync::Mutex::new(std::fs::File::open("/dev/urandom").expect("/dev/urandom"))
+    });
+    let mut file = guard.lock().unwrap_or_else(|p| p.into_inner());
     file.read_exact(out).expect("read /dev/urandom");
+}
+
+#[cfg(target_os = "macos")]
+fn fill_os_random(out: &mut [u8]) -> bool {
+    for chunk in out.chunks_mut(256) {
+        if unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn fill_os_random(out: &mut [u8]) -> bool {
+    let mut filled = 0;
+    while filled < out.len() {
+        let n = unsafe {
+            libc::getrandom(out[filled..].as_mut_ptr().cast(), out.len() - filled, 0)
+        };
+        if n > 0 {
+            filled += n as usize;
+        } else if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn fill_os_random(_out: &mut [u8]) -> bool {
+    false
 }
 
 pub fn random_u64() -> u64 {

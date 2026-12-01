@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,32 @@ const CHANNEL_BUFFER: usize = 256 * 1024;
 const OPEN_RETRY: Duration = Duration::from_millis(300);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_CHANNELS: usize = 256;
+const MAX_INFLIGHT_CONNECTS: usize = 64;
+
+static INFLIGHT_CONNECTS: AtomicUsize = AtomicUsize::new(0);
+
+struct ConnectPermit;
+
+impl ConnectPermit {
+    fn acquire() -> Option<Self> {
+        let mut cur = INFLIGHT_CONNECTS.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_INFLIGHT_CONNECTS {
+                return None;
+            }
+            match INFLIGHT_CONNECTS.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectPermit {
+    fn drop(&mut self) {
+        INFLIGHT_CONNECTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// A forward request: listen on `listen` and connect each accepted
 /// connection to `target` on the other side.
@@ -34,10 +61,51 @@ pub struct Spec {
     pub target: String,
 }
 
+/// Splits a forward specification into `:`-separated tokens while keeping
+/// bracketed IPv6 literals (`[::1]`) intact.
+fn split_forward_tokens(text: &str) -> Result<Vec<&str>, String> {
+    let mut tokens = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    let mut in_brackets = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                if in_brackets || i != start {
+                    return Err(format!("bad forward {text}; use [bind:]port:host:hostport"));
+                }
+                in_brackets = true;
+            }
+            b']' => {
+                if !in_brackets {
+                    return Err(format!("bad forward {text}; use [bind:]port:host:hostport"));
+                }
+                in_brackets = false;
+            }
+            b':' if !in_brackets => {
+                tokens.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_brackets {
+        return Err(format!("bad forward {text}; unclosed '['"));
+    }
+    tokens.push(&text[start..]);
+    Ok(tokens)
+}
+
+fn strip_brackets(host: &str) -> &str {
+    host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host)
+}
+
 impl Spec {
-    /// `[bind:]port:host:hostport`, as ssh's -L and -R take.
+    /// `[bind:]port:host:hostport`, as ssh's -L and -R take (supports `[::1]` IPv6 literals).
     pub fn parse(text: &str) -> Result<Self, String> {
-        let parts: Vec<&str> = text.split(':').collect();
+        let parts = split_forward_tokens(text)?;
         let (bind, port, host, target_port) = match parts.as_slice() {
             [port, host, target_port] => ("127.0.0.1", *port, *host, *target_port),
             [bind, port, host, target_port] => (*bind, *port, *host, *target_port),
@@ -45,23 +113,39 @@ impl Spec {
         };
         let port: u16 = port.parse().map_err(|_| format!("bad port in {text}"))?;
         let target_port: u16 = target_port.parse().map_err(|_| format!("bad port in {text}"))?;
-        if host.is_empty() {
+        let raw_host = strip_brackets(host);
+        if raw_host.is_empty() {
             return Err(format!("bad host in {text}"));
         }
-        let bind = if bind.is_empty() || bind == "localhost" { "127.0.0.1" } else { bind };
+        let raw_bind = strip_brackets(bind);
+        let bind = if raw_bind.is_empty() || raw_bind == "localhost" { "127.0.0.1" } else { raw_bind };
+        let target = if raw_host.contains(':') {
+            format!("[{raw_host}]:{target_port}")
+        } else {
+            format!("{raw_host}:{target_port}")
+        };
         Ok(Self {
             bind: bind.to_string(),
             port,
-            target: format!("{host}:{target_port}"),
+            target,
         })
     }
 
     pub fn encode(&self) -> String {
-        format!("{}:{}:{}", self.bind, self.port, self.target)
+        if self.bind.contains(':') {
+            format!("[{}]:{}:{}", self.bind, self.port, self.target)
+        } else {
+            format!("{}:{}:{}", self.bind, self.port, self.target)
+        }
     }
 
     pub fn decode(text: &str) -> Option<Self> {
-        let (bind, rest) = text.split_once(':')?;
+        let (bind, rest) = if let Some(inner) = text.strip_prefix('[') {
+            let (addr, after) = inner.split_once("]:")?;
+            (addr, after)
+        } else {
+            text.split_once(':')?
+        };
         let (port, target) = rest.split_once(':')?;
         Some(Self {
             bind: bind.to_string(),
@@ -135,6 +219,7 @@ struct Channel {
     last_open: Instant,
     started: Instant,
     reply_due: bool,
+    backpressured: bool,
 }
 
 impl Channel {
@@ -155,6 +240,7 @@ impl Channel {
             last_open: now - OPEN_RETRY,
             started: now,
             reply_due: false,
+            backpressured: false,
         }
     }
 
@@ -192,6 +278,14 @@ impl Forwarder {
         }
     }
 
+    /// Rewinds every open channel's sender so unacked data goes out again
+    /// promptly after a transport reconnect or address change.
+    pub fn rewind(&mut self) {
+        for ch in self.channels.values_mut() {
+            ch.tx.rewind();
+        }
+    }
+
     /// The id the next locally opened channel gets; handed over in an
     /// upgrade so ids the peer still remembers are not reused.
     pub fn next_id(&self) -> u32 {
@@ -204,6 +298,20 @@ impl Forwarder {
 
     pub fn is_empty(&self) -> bool {
         self.listeners.is_empty() && self.channels.is_empty()
+    }
+
+    /// True when any channel has timer/background work even without a ready fd.
+    pub fn needs_service(&self) -> bool {
+        !self.resets.is_empty()
+            || self.channels.values().any(|ch| {
+                ch.connecting.is_some()
+                    || ch.reply_due
+                    || ch.state != State::Open
+                    || !ch.to_tcp.is_empty()
+                    || ch.tx.pending() > 0
+                    || ch.fin_out.is_some()
+                    || ch.fin_in.is_some()
+            })
     }
 
     pub fn channel_count(&self) -> usize {
@@ -242,11 +350,13 @@ impl Forwarder {
             if channel.fin_out.is_none() && channel.tx.pending() < CHANNEL_BUFFER {
                 events |= libc::POLLIN;
             }
-            fds.push(libc::pollfd {
-                fd: tcp.as_raw_fd(),
-                events,
-                revents: 0,
-            });
+            if events != 0 {
+                fds.push(libc::pollfd {
+                    fd: tcp.as_raw_fd(),
+                    events,
+                    revents: 0,
+                });
+            }
         }
     }
 
@@ -278,7 +388,8 @@ impl Forwarder {
             let _ = tcp.set_nodelay(true);
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(2);
-            self.channels.insert(id, Channel::new(Some(tcp), State::Opening, target, now));
+            let ch = Channel::new(Some(tcp), State::Opening, target, now);
+            self.channels.insert(id, ch);
         }
         if self.buf.is_empty() && !self.channels.is_empty() {
             self.buf = vec![0u8; 16384];
@@ -307,7 +418,10 @@ impl Forwarder {
             while !channel.to_tcp.is_empty() {
                 let (front, _) = channel.to_tcp.as_slices();
                 match tcp.write(front) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        channel.state = State::Closed;
+                        break;
+                    }
                     Ok(n) => {
                         channel.to_tcp.drain(..n);
                     }
@@ -319,6 +433,11 @@ impl Forwarder {
                     }
                 }
             }
+            if channel.backpressured && channel.to_tcp.len() <= CHANNEL_BUFFER / 2 {
+                // Re-open peer send window promptly once local TCP buffer drains.
+                channel.backpressured = false;
+                channel.reply_due = true;
+            }
             if channel.to_tcp.is_empty() && channel.fin_in.is_some_and(|fin| channel.rx.next >= fin) && !channel.fin_in_done {
                 let _ = tcp.shutdown(std::net::Shutdown::Write);
                 channel.fin_in_done = true;
@@ -327,14 +446,19 @@ impl Forwarder {
             if channel.state == State::Closed || channel.fin_out.is_some() {
                 continue;
             }
-            while channel.tx.pending() < CHANNEL_BUFFER {
-                match tcp.read(buf) {
+            let mut read_budget = 64 * 1024usize;
+            while channel.tx.pending() < CHANNEL_BUFFER && read_budget > 0 {
+                let cap = read_budget.min(buf.len());
+                match tcp.read(&mut buf[..cap]) {
                     Ok(0) => {
                         channel.fin_out = Some(channel.tx.end());
                         channel.reply_due = true;
                         break;
                     }
-                    Ok(n) => channel.tx.push(&buf[..n]),
+                    Ok(n) => {
+                        channel.tx.push(&buf[..n]);
+                        read_budget = read_budget.saturating_sub(n);
+                    }
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                     Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                     Err(_) => {
@@ -363,8 +487,10 @@ impl Forwarder {
                 let mut channel = Channel::new(None, State::Connecting, target.clone(), now);
                 if self.channels.len() >= MAX_CHANNELS || !allowed(&target) {
                     channel.state = State::Closed;
+                } else if let Some(rx) = connect_in_background(target) {
+                    channel.connecting = Some(rx);
                 } else {
-                    channel.connecting = Some(connect_in_background(target));
+                    channel.state = State::Closed;
                 }
                 channel.reply_due = true;
                 self.channels.insert(msg.channel, channel);
@@ -400,6 +526,9 @@ impl Forwarder {
                 let room = CHANNEL_BUFFER.saturating_sub(channel.to_tcp.len());
                 let data = channel.rx.accept(0, msg.offset, msg.data, room);
                 channel.to_tcp.extend(data);
+                if room < msg.data.len() || channel.to_tcp.len() >= CHANNEL_BUFFER {
+                    channel.backpressured = true;
+                }
                 if !msg.data.is_empty() || msg.fin != NO_FIN {
                     channel.reply_due = true;
                 }
@@ -514,10 +643,13 @@ fn message(id: u32, op: u8, flags: u8, channel: &Channel, offset: u64, data: &[u
 }
 
 /// Resolves and connects on a helper thread, so a slow DNS answer or SYN
-/// never stalls the poll loop that serves every session.
-fn connect_in_background(target: String) -> mpsc::Receiver<io::Result<TcpStream>> {
+/// never stalls the poll loop that serves every session. Bounded by
+/// `MAX_INFLIGHT_CONNECTS` to prevent thread exhaustion via OPEN+RESET loops.
+fn connect_in_background(target: String) -> Option<mpsc::Receiver<io::Result<TcpStream>>> {
+    let permit = ConnectPermit::acquire()?;
     let (done, result) = mpsc::channel();
     std::thread::spawn(move || {
+        let _permit = permit;
         let attempt = (|| {
             let mut last = io::Error::new(ErrorKind::NotFound, "no address");
             for addr in target.to_socket_addrs()? {
@@ -530,7 +662,7 @@ fn connect_in_background(target: String) -> mpsc::Receiver<io::Result<TcpStream>
         })();
         let _ = done.send(attempt);
     });
-    result
+    Some(result)
 }
 
 #[cfg(test)]
@@ -651,5 +783,40 @@ mod tests {
         assert!(seen);
         let mut buf = [0u8; 8];
         assert_eq!(conn.read(&mut buf).unwrap_or(0), 0, "local connection closed");
+    }
+
+    #[test]
+    fn pollfds_skips_zero_event_channels() {
+        let mut near = Forwarder::new(true);
+        let local = near
+            .listen(&Spec { bind: "127.0.0.1".into(), port: 0, target: "127.0.0.1:9".into() })
+            .unwrap();
+        let _conn = TcpStream::connect(local).unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while near.channel_count() == 0 && Instant::now() < end {
+            poll_ready(&mut near);
+            near.service(Instant::now());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(near.channel_count(), 1);
+        // Channel is still in Opening state (waiting for far READY): must not emit events == 0.
+        let mut fds = Vec::new();
+        near.pollfds(&mut fds);
+        assert!(fds.iter().all(|p| p.events != 0), "found pollfd with events == 0: {fds:?}");
+    }
+
+    #[test]
+    fn spec_parse_and_roundtrip_ipv6_brackets() {
+        let s1 = Spec::parse("[::1]:8080:[2001:db8::1]:443").unwrap();
+        assert_eq!(s1.bind, "::1");
+        assert_eq!(s1.port, 8080);
+        assert_eq!(s1.target, "[2001:db8::1]:443");
+        assert_eq!(Spec::decode(&s1.encode()), Some(s1));
+
+        let s2 = Spec::parse("9000:[::1]:80").unwrap();
+        assert_eq!(s2.bind, "127.0.0.1");
+        assert_eq!(s2.port, 9000);
+        assert_eq!(s2.target, "[::1]:80");
+        assert_eq!(Spec::decode(&s2.encode()), Some(s2));
     }
 }

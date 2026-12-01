@@ -125,6 +125,9 @@ pub struct PathModel {
     /// link faster than the rate measured, and the rate of the last span.
     delivered: (Instant, u64),
     delivery_rate: f64,
+    /// When the last feedback arrived, so a 32-bit microsecond clock wrap
+    /// after >30 min idle does not invert `unwrap()` and poison `owd`.
+    last_feedback: Option<Instant>,
 }
 
 impl PathModel {
@@ -155,6 +158,7 @@ impl PathModel {
             random_loss: 0.0,
             delivered: (now, 0),
             delivery_rate: 0.0,
+            last_feedback: None,
         }
     }
 
@@ -239,6 +243,17 @@ impl PathModel {
 
     /// Takes in a report the client sent.
     pub fn feedback(&mut self, report: &Feedback, now: Instant) {
+        // The client clock is u32 microseconds (wraps every ~71.58 min);
+        // signed wrapping_sub is only unambiguous within ±35.79 min. After
+        // 30 minutes of silence, re-anchor the clock and OWD floor cleanly.
+        if self.last_feedback.is_some_and(|prev| now.duration_since(prev) >= Duration::from_secs(1800)) {
+            self.clock = None;
+            self.owd.clear();
+            self.queues.clear();
+            self.last = None;
+            self.train = None;
+        }
+        self.last_feedback = Some(now);
         let Some(front) = self.sent.front().map(|s| s.pn) else {
             return;
         };
@@ -404,17 +419,24 @@ impl PathModel {
     /// The bottleneck's rate, bytes a second (wire), when datagrams lately
     /// waited on it; None when nothing did (a link faster than the output).
     pub fn rate(&self, now: Instant) -> Option<f64> {
-        let mut recent: Vec<f64> =
-            self.rates.iter().filter(|(when, _)| now.duration_since(*when) <= RATE_SPAN).map(|(_, r)| *r).collect();
+        let mut recent = [0.0f64; RATE_KEPT];
+        let mut len = 0usize;
+        for &(when, r) in &self.rates {
+            if now.duration_since(when) <= RATE_SPAN && len < RATE_KEPT {
+                recent[len] = r;
+                len += 1;
+            }
+        }
         // One sample is enough: samples come only from trains the
         // bottleneck was busy with, so a slow link shows from the first
         // burst (the first frames of an animation would queue otherwise).
         // (A train spread on a fast path makes one too: `rate_samples`.)
-        if recent.is_empty() {
+        if len == 0 {
             return None;
         }
-        recent.sort_by(f64::total_cmp);
-        let median = recent[recent.len() / 2];
+        let slice = &mut recent[..len];
+        slice.sort_by(f64::total_cmp);
+        let median = slice[len / 2];
         // Never below what the path delivered lately while a queue stood in
         // front of it (it was busy all along): a few low samples must not
         // pace output under what the link carries.
@@ -929,5 +951,18 @@ mod tests {
         assert!(model.fast(t + Duration::from_millis(400)));
         assert!(model.queue_ms() < 20.0, "phantom queue remained: {}", model.queue_ms());
         assert!(model.min_rtt().unwrap_or(0.0) > 250.0);
+    }
+
+    #[test]
+    fn idle_beyond_clock_wrap_resets_safely() {
+        let start = Instant::now();
+        let mut model = PathModel::new(start);
+        let now = run(&mut model, start, 20, 1000, 10, 125_000.0, 20);
+        // Simulate 40 minutes idle (beyond the 35.8 minute u32 microsecond wrap).
+        let after_idle = now + Duration::from_secs(40 * 60);
+        let after = run_from(&mut model, start, after_idle, 12, 1000, 10, 125_000.0, 20);
+        assert!(model.queue_ms() < 50.0, "clock wrap polluted queue: {}", model.queue_ms());
+        assert!(model.min_rtt().is_some_and(|r| r > 20.0 && r < 200.0), "bad rtt after wrap: {:?}", model.min_rtt());
+        let _ = after;
     }
 }

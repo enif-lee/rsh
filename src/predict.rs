@@ -66,13 +66,16 @@ pub struct Predictor {
     epoch: u64,
     confirmed: u64,
     blocked_until: Option<u64>,
-    drawn: Vec<(usize, usize)>,
+    drawn: Vec<(usize, usize, usize)>,
     utf8: Vec<u8>,
     esc: Esc,
+    csi: Vec<u8>,
     active: bool,
     /// A Backspace took back a guess: until the guesses run out, echoes of
     /// the deleted keys leave the cursor past them.
     popped: bool,
+    dirty: bool,
+    underlined: bool,
 }
 
 impl Predictor {
@@ -86,9 +89,24 @@ impl Predictor {
             drawn: Vec::new(),
             utf8: Vec::new(),
             esc: Esc::None,
+            csi: Vec::new(),
             active: mode == Mode::Always,
             popped: false,
+            dirty: false,
+            underlined: false,
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.guesses.clear();
+        self.drawn.clear();
+        self.utf8.clear();
+        self.esc = Esc::None;
+        self.csi.clear();
+        self.popped = false;
+        self.dirty = false;
+        self.underlined = false;
+        self.epoch += 1;
     }
 
     pub fn drawn(&self) -> bool {
@@ -97,6 +115,36 @@ impl Predictor {
 
     pub fn pending(&self) -> bool {
         !self.guesses.is_empty()
+    }
+
+    pub fn needs_redraw(&self, srtt: Option<Duration>, now: Instant) -> bool {
+        if self.mode == Mode::Never {
+            return !self.drawn.is_empty();
+        }
+        if self.dirty {
+            return true;
+        }
+        let has_confirmed = self.guesses.first().is_some_and(|g| g.epoch <= self.confirmed);
+        let glitch = has_confirmed && self.guesses.first().is_some_and(|g| now.duration_since(g.at) >= GLITCH);
+        let show = self.active || glitch;
+        let want_underline = glitch || srtt.is_some_and(|rtt| rtt > UNDERLINE_RTT);
+        if show && has_confirmed {
+            self.drawn.is_empty() || self.underlined != want_underline
+        } else {
+            !self.drawn.is_empty()
+        }
+    }
+
+    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.mode == Mode::Never {
+            return None;
+        }
+        let first = self.guesses.first()?;
+        if first.epoch > self.confirmed {
+            return None;
+        }
+        let at = first.at + GLITCH;
+        (!self.underlined && now < at).then_some(at)
     }
 
     /// Records keystrokes; `start` is the input-stream offset of `keys[0]`.
@@ -113,15 +161,40 @@ impl Predictor {
             match self.esc {
                 Esc::Start => {
                     self.esc = match byte {
-                        b'[' => Esc::Csi,
-                        b'O' => Esc::Ss3,
-                        _ => Esc::None,
+                        b'[' => {
+                            self.csi.clear();
+                            Esc::Csi
+                        }
+                        b'O' => {
+                            self.new_epoch(end);
+                            Esc::Ss3
+                        }
+                        _ => {
+                            self.new_epoch(end);
+                            Esc::None
+                        }
                     };
                     continue;
                 }
                 Esc::Csi => {
                     if (0x40..=0x7e).contains(&byte) {
                         self.esc = Esc::None;
+                        match decode_encoded_key(&self.csi, byte) {
+                            EncodedKey::Char(ch) => self.character(ch, end, mirror, now),
+                            EncodedKey::Backspace => {
+                                if self.guesses.pop().is_some() {
+                                    self.popped = true;
+                                    self.dirty = true;
+                                } else {
+                                    self.new_epoch(end);
+                                }
+                            }
+                            EncodedKey::Ignore => {}
+                            EncodedKey::Control => self.new_epoch(end),
+                        }
+                        self.csi.clear();
+                    } else if self.csi.len() < 32 {
+                        self.csi.push(byte);
                     }
                     continue;
                 }
@@ -152,13 +225,14 @@ impl Predictor {
                 0x7f | 0x08 => {
                     if self.guesses.pop().is_some() {
                         self.popped = true;
+                        self.dirty = true;
                     } else {
                         self.new_epoch(end);
                     }
                 }
                 0x1b => {
                     self.esc = Esc::Start;
-                    self.new_epoch(end);
+                    self.csi.clear();
                 }
                 _ => self.new_epoch(end),
             }
@@ -187,7 +261,7 @@ impl Predictor {
                 mirror.cursor()
             }
         };
-        if width == 0 || col + width >= usize::from(cols) || !mirror.blank_from(row, col) {
+        if width == 0 || !can_predict_at(mirror, row, col, width, usize::from(cols)) {
             self.new_epoch(end);
             return;
         }
@@ -200,6 +274,7 @@ impl Predictor {
             input_end: end,
             at: now,
         });
+        self.dirty = true;
     }
 
     /// Checks guesses against the screen after server output; `acked` is
@@ -208,6 +283,9 @@ impl Predictor {
         if self.mode == Mode::Never {
             return;
         }
+        let prev_active = self.active;
+        let prev_len = self.guesses.len();
+        let prev_confirmed = self.confirmed;
         if let Some(srtt) = srtt {
             if self.mode == Mode::Adaptive {
                 if srtt > SHOW_RTT {
@@ -248,6 +326,9 @@ impl Predictor {
         if self.blocked_until.is_some_and(|until| acked >= until) && self.guesses.is_empty() {
             self.blocked_until = None;
         }
+        if self.active != prev_active || self.guesses.len() != prev_len || self.confirmed != prev_confirmed {
+            self.dirty = true;
+        }
     }
 
     /// Bytes that put back what the program drew under the guesses.
@@ -255,9 +336,26 @@ impl Predictor {
         if self.drawn.is_empty() {
             return Vec::new();
         }
+        self.dirty = !self.guesses.is_empty();
+        self.underlined = false;
         let mut out = Vec::new();
-        for (row, col) in self.drawn.drain(..) {
+        if mirror.origin_mode() {
+            out.extend_from_slice(b"\x1b[?6l");
+        }
+        if mirror.insert_mode() {
+            out.extend_from_slice(b"\x1b[4l");
+        }
+        for (row, col, width) in self.drawn.drain(..) {
             out.extend_from_slice(&mirror.render_cell(row, col));
+            if width > 1 {
+                out.extend_from_slice(&mirror.render_cell(row, col + 1));
+            }
+        }
+        if mirror.insert_mode() {
+            out.extend_from_slice(b"\x1b[4h");
+        }
+        if mirror.origin_mode() {
+            out.extend_from_slice(b"\x1b[?6h");
         }
         out.extend_from_slice(&mirror.cursor_sequence());
         out
@@ -266,33 +364,165 @@ impl Predictor {
     /// Bytes that draw the guesses worth showing and park the cursor after
     /// them. Call after `undo`.
     pub fn draw(&mut self, mirror: &Terminal, srtt: Option<Duration>, now: Instant) -> Vec<u8> {
+        self.dirty = false;
         let glitch = self
             .guesses
             .first()
             .is_some_and(|guess| now.duration_since(guess.at) >= GLITCH);
-        if self.mode == Mode::Never || !(self.active || glitch) {
+        if self.mode == Mode::Never || mirror.origin_mode() || !(self.active || glitch) {
+            self.underlined = false;
             return Vec::new();
         }
         let mut pen = mirror.pen();
-        if glitch || srtt.is_some_and(|rtt| rtt > UNDERLINE_RTT) {
+        let underline = glitch || srtt.is_some_and(|rtt| rtt > UNDERLINE_RTT);
+        if underline {
             pen.flags = (pen.flags & !(0b111 << 8)) | (1 << 8);
         }
+        let sgr = sgr_string(&pen);
+        let sgr_prefix = if sgr.is_empty() { "\x1b[0m" } else { sgr.as_str() };
         let mut out = String::new();
+        if mirror.insert_mode() {
+            out.push_str("\x1b[4l");
+        }
         let mut cursor = None;
         for guess in &self.guesses {
             if guess.epoch > self.confirmed {
                 break;
             }
-            let _ = write!(out, "\x1b[{};{}H\x1b(B\x0f\x1b[0m{}{}", guess.row + 1, guess.col + 1, sgr_string(&pen), guess.ch);
-            self.drawn.push((guess.row, guess.col));
+            let _ = write!(out, "\x1b[{};{}H\x1b(B\x0f{}{}", guess.row + 1, guess.col + 1, sgr_prefix, guess.ch);
+            self.drawn.push((guess.row, guess.col, guess.width));
             cursor = Some((guess.row, guess.col + guess.width));
         }
         let Some((row, col)) = cursor else {
+            self.underlined = false;
             return Vec::new();
         };
+        self.underlined = underline;
+        if mirror.insert_mode() {
+            out.push_str("\x1b[4h");
+        }
         let _ = write!(out, "\x1b[0m\x1b[{};{}H", row + 1, col + 1);
         out.into_bytes()
     }
+}
+
+enum EncodedKey {
+    Char(char),
+    Backspace,
+    Ignore,
+    Control,
+}
+
+/// Decodes Kitty keyboard protocol (`CSI code[:shifted] [; mod[:event]] u`) and
+/// xterm `modifyOtherKeys` (`CSI 27 ; mod ; code ~`) into predictable edits.
+fn decode_encoded_key(params: &[u8], final_byte: u8) -> EncodedKey {
+    let Ok(text) = std::str::from_utf8(params) else {
+        return EncodedKey::Control;
+    };
+    let mut fields = text.split(';');
+    if final_byte == b'u' {
+        let Some(key_field) = fields.next() else {
+            return EncodedKey::Control;
+        };
+        let mut key_parts = key_field.split(':');
+        let Some(base_code) = key_parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            return EncodedKey::Control;
+        };
+        let shifted_code = key_parts.next().and_then(|s| s.parse::<u32>().ok());
+        let (mods, event) = match fields.next() {
+            None | Some("") => (0u32, 1u32),
+            Some(m) => {
+                let mut mp = m.split(':');
+                let Some(bits) = mp.next().and_then(|s| s.parse::<u32>().ok()).and_then(|v| v.checked_sub(1)) else {
+                    return EncodedKey::Control;
+                };
+                let ev = mp.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+                (bits & !(64 | 128), ev)
+            }
+        };
+        if event == 3 {
+            // Key release event: does not change screen state.
+            return EncodedKey::Ignore;
+        }
+        if mods == 0 && (base_code == 127 || base_code == 8) {
+            return EncodedKey::Backspace;
+        }
+        if mods & !1 != 0 {
+            return EncodedKey::Control;
+        }
+        let code = if mods == 1 {
+            if let Some(shifted) = shifted_code {
+                shifted
+            } else if (b'a' as u32..=b'z' as u32).contains(&base_code) {
+                base_code - 32
+            } else {
+                // Without a shifted codepoint, keyboard-layout-dependent symbols
+                // (e.g. Shift+1) cannot be predicted reliably.
+                return EncodedKey::Control;
+            }
+        } else {
+            base_code
+        };
+        // Reject Kitty's Unicode Private Use Area functional/modifier codepoints.
+        if (0xE000..=0xF8FF).contains(&code) {
+            return EncodedKey::Control;
+        }
+        if let Some(ch) = char::from_u32(code).filter(|c| !c.is_control() && char_width(*c) > 0) {
+            return EncodedKey::Char(ch);
+        }
+        return EncodedKey::Control;
+    }
+    if final_byte == b'~' {
+        if fields.next() != Some("27") {
+            return EncodedKey::Control;
+        }
+        let Some(mods) = fields.next().and_then(|s| s.parse::<u32>().ok()).and_then(|v| v.checked_sub(1)) else {
+            return EncodedKey::Control;
+        };
+        let Some(code) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            return EncodedKey::Control;
+        };
+        let mods = mods & !(64 | 128);
+        if mods == 0 && (code == 127 || code == 8) {
+            return EncodedKey::Backspace;
+        }
+        if mods & !1 == 0 {
+            if let Some(ch) = char::from_u32(code).filter(|c| !c.is_control() && char_width(*c) > 0) {
+                return EncodedKey::Char(ch);
+            }
+        }
+    }
+    EncodedKey::Control
+}
+
+fn is_tui_border(ch: char) -> bool {
+    matches!(ch, '│' | '┃' | '║' | '▏' | '▎' | '▍' | '▌' | '▋' | '▊' | '▉' | '█' | ']' | ')')
+}
+
+/// Returns true if `(row, col..col+width)` has blank space to predict into,
+/// either to the end of the line or up to a TUI right-hand border cell.
+fn can_predict_at(mirror: &Terminal, row: usize, col: usize, width: usize, cols: usize) -> bool {
+    if col + width >= cols {
+        return false;
+    }
+    if mirror.blank_from(row, col) {
+        return true;
+    }
+    // Allow predicting inside a bordered TUI input box while keeping at least
+    // one blank cell before the right border so the border is never overwritten.
+    for c in col..cols {
+        let Some(cell) = mirror.cell(row, c) else {
+            return false;
+        };
+        if cell.ch == ' ' {
+            continue;
+        }
+        if is_tui_border(cell.ch) {
+            return col + width < c;
+        }
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -399,5 +629,47 @@ mod tests {
         let mut never = Predictor::new(Mode::Never);
         never.typed(b"abc", 0, &mirror, start);
         assert!(never.guesses.is_empty());
+    }
+
+    #[test]
+    fn wide_prediction_undo_restores_both_columns_and_reset_clears() {
+        let start = Instant::now();
+        let mut mirror = Terminal::with_size(20, 4);
+        mirror.feed(b"$ ");
+        let mut tty = Terminal::with_size(20, 4);
+        tty.feed(&mirror.render(0));
+        let mut p = Predictor::new(Mode::Always);
+        p.confirmed = p.epoch;
+        p.typed("한".as_bytes(), 0, &mirror, start);
+        let drawn = p.draw(&mirror, Some(Duration::from_millis(100)), start + Duration::from_millis(50));
+        tty.feed(&drawn);
+        assert_eq!(tty.cell(0, 2).unwrap().ch, '한');
+        let undone = p.undo(&mirror);
+        tty.feed(&undone);
+        assert_eq!(tty.cell(0, 2).unwrap().ch, ' ');
+        assert_eq!(tty.cell(0, 3).unwrap().ch, ' ');
+        // Reset drops pending guesses on resize.
+        p.typed(b"abc", 1, &mirror, start);
+        assert!(!p.guesses.is_empty());
+        p.reset();
+        assert!(p.guesses.is_empty());
+    }
+
+    #[test]
+    fn predicts_kitty_modify_other_keys_and_bordered_tui_input() {
+        let start = Instant::now();
+        let mut mirror = Terminal::with_size(20, 4);
+        // A bordered TUI input box with 10 blank cells before the right border.
+        mirror.feed("│ >          │\x1b[1;5H".as_bytes());
+        let mut p = Predictor::new(Mode::Always);
+        p.confirmed = p.epoch;
+        // Kitty CSI u: 'a', Shift+'b', key-release ignored, Backspace, modifyOtherKeys 'Z'.
+        p.typed(b"\x1b[97u\x1b[98;2u\x1b[98;2:3u\x1b[127u\x1b[27;2;90~", 0, &mirror, start);
+        let chars: String = p.guesses.iter().map(|g| g.ch).collect();
+        assert_eq!(chars, "aZ", "kitty & modifyOtherKeys must predict inside TUI border");
+        // Kitty PUA modifier/functional keys (e.g. Shift=57441) and unshifted Shift+digit must not predict glyphs.
+        p.typed(b"\x1b[57441;2u\x1b[57358u\x1b[49;2u", 0, &mirror, start);
+        let chars_after: String = p.guesses.iter().map(|g| g.ch).collect();
+        assert_eq!(chars_after, "aZ", "PUA and layout-dependent Shift+digit must not append glyphs");
     }
 }

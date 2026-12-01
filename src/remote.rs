@@ -41,6 +41,83 @@ pub fn control_dir() -> Option<PathBuf> {
     (meta.is_dir() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0).then_some(dir)
 }
 
+/// Splits `--ssh` into program and arguments without running a shell,
+/// handling single quotes, double quotes, and backslash escapes.
+fn split_ssh_command(cmd: &str) -> io::Result<(String, Vec<String>)> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                let mut closed = false;
+                for ch in chars.by_ref() {
+                    if ch == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    current.push(ch);
+                }
+                if !closed {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "unclosed single quote in ssh command"));
+                }
+            }
+            '"' => {
+                in_word = true;
+                let mut closed = false;
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            if let Some(&next) = chars.peek() {
+                                if matches!(next, '"' | '\\' | '$' | '`') {
+                                    current.push(chars.next().unwrap());
+                                } else {
+                                    current.push('\\');
+                                }
+                            } else {
+                                return Err(io::Error::new(io::ErrorKind::InvalidInput, "trailing backslash in ssh command"));
+                            }
+                        }
+                        other => current.push(other),
+                    }
+                }
+                if !closed {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "unclosed double quote in ssh command"));
+                }
+            }
+            '\\' => {
+                in_word = true;
+                let Some(next) = chars.next() else {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "trailing backslash in ssh command"));
+                };
+                current.push(next);
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            other => {
+                in_word = true;
+                current.push(other);
+            }
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    let mut iter = words.into_iter();
+    let prog = iter.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty ssh command"))?;
+    Ok((prog, iter.collect()))
+}
+
 impl Ssh {
     /// `command` is the ssh to run, with any options (`--ssh`). Connections
     /// share one master, when a private socket directory exists, so a
@@ -65,6 +142,7 @@ impl Ssh {
                 "ControlPersist=60".into(),
             ]);
         }
+        args.push("--".into());
         args.push(self.host.clone());
         args.push(format!("sh -c {}", shell_quote(script)));
         args
@@ -77,11 +155,10 @@ impl Ssh {
     }
 
     pub fn hostname(&self) -> Option<String> {
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg(format!("{} -G \"$@\"", self.command))
-            .arg("sh")
-            .arg(&self.host)
+        let (prog, extra) = split_ssh_command(&self.command).ok()?;
+        let out = Command::new(prog)
+            .args(extra)
+            .args(["-G", "--", &self.host])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -95,10 +172,9 @@ impl Ssh {
     /// Runs `script` with the host's `sh`, feeding `input` on stdin. The
     /// user sees ssh's own prompts and errors on the terminal.
     pub fn run(&self, script: &str, input: Option<&[u8]>) -> io::Result<Output> {
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(format!("{} \"$@\"", self.command))
-            .arg("sh")
+        let (prog, extra) = split_ssh_command(&self.command)?;
+        let mut child = Command::new(prog)
+            .args(extra)
             .args(self.args(script))
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
@@ -187,12 +263,33 @@ pub fn dist_dirs(home: &Path) -> Vec<PathBuf> {
 }
 
 /// Owned by this user and not writable by anyone else, file and directory,
-/// after following symlinks to the file that would be read.
+/// after following symlinks to the file that would be read, with no
+/// non-sticky world-writable ancestor directory.
 pub fn trusted(path: &Path) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let uid = unsafe { libc::getuid() };
     let ok = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.uid() == uid && m.permissions().mode() & 0o022 == 0);
-    std::fs::canonicalize(path).is_ok_and(|real| ok(&real) && real.parent().is_some_and(ok))
+    let ancestor_ok = |p: &Path| {
+        std::fs::metadata(p).is_ok_and(|m| {
+            let mode = m.permissions().mode();
+            let sticky = mode & 0o1000 != 0;
+            let owner_ok = m.uid() == uid || m.uid() == 0;
+            owner_ok && (mode & 0o002 == 0 || sticky)
+        })
+    };
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    if !ok(&real) {
+        return false;
+    }
+    let Some(parent) = real.parent() else {
+        return false;
+    };
+    if !ok(parent) {
+        return false;
+    }
+    parent.ancestors().skip(1).all(ancestor_ok)
 }
 
 /// A platform name as `uname` gives it to us, before it names a file.
@@ -319,9 +416,9 @@ pub fn install_and_bootstrap(ssh: &Ssh, bin: &str, binary: Option<&Binary>, pres
     // arrived whole: an interrupted copy must never become the binary.
     let script = match binary {
         Some(binary) => format!(
-            "set -e; b={bin}; t=\"$b.new.$$\"; mkdir -p \"$(dirname \"$b\")\"; cat > \"$t\"; \
+            "set -e; b={bin}; t=\"$b.new.$$\"; trap 'rm -f \"$t\"' EXIT HUP INT TERM; mkdir -p \"$(dirname \"$b\")\"; cat > \"$t\"; \
              if [ \"$(wc -c < \"$t\" | tr -d ' ')\" != {size} ]; then rm -f \"$t\"; echo 'rsh: upload incomplete' >&2; exit 1; fi; \
-             chmod 755 \"$t\"; mv -f \"$t\" \"$b\"; exec \"$b\" bootstrap --client {client}{preserving}",
+             chmod 755 \"$t\"; mv -f \"$t\" \"$b\"; trap - EXIT HUP INT TERM; exec \"$b\" bootstrap --client {client}{preserving}",
             size = binary.bytes.len()
         ),
         None => format!("exec {bin} bootstrap --client {client}{preserving}"),
@@ -378,8 +475,13 @@ mod tests {
         assert_eq!(shell_quote(""), "''");
         let ssh = Ssh::new("ssh -p 22", "me@box", Some(PathBuf::from("/tmp/x")));
         let args = ssh.args("echo hi");
+        assert_eq!(args[args.len() - 3], "--");
         assert_eq!(args[args.len() - 2], "me@box");
         assert_eq!(args[args.len() - 1], "sh -c 'echo hi'");
+        assert_eq!(
+            split_ssh_command("ssh -p 2222 -i '/path/with space/key'").unwrap(),
+            ("ssh".into(), vec!["-p".into(), "2222".into(), "-i".into(), "/path/with space/key".into()])
+        );
         assert!(args.contains(&"ControlPath=/tmp/x/%C".to_string()));
         assert!(!Ssh::new("ssh", "h", None).args("x").iter().any(|a| a.contains("Control")));
         let dir = control_dir().expect("private socket dir");

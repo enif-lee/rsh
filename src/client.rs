@@ -33,6 +33,8 @@ const IDLE_AFTER: Duration = Duration::from_secs(10);
 pub const SHOW_SILENCE: Duration = Duration::from_secs(3);
 /// Silence after which the client moves to a new local port, as mosh does.
 pub const PORT_HOP: Duration = Duration::from_secs(10);
+/// Over TCP, detect a blackholed/roamed connection sooner and open a fresh socket.
+const TCP_HOP: Duration = Duration::from_secs(7);
 /// Silence after which the client asks whether its attachment still exists.
 pub const PING_SILENCE: Duration = Duration::from_secs(5);
 /// Typed input kept while the server is unreachable.
@@ -323,7 +325,7 @@ impl Escape {
         input.extend_from_slice(bytes);
         let mut rest = &input[..];
         while !rest.is_empty() {
-            let (len, unit) = next_unit(rest);
+            let (len, unit) = next_unit(rest, true);
             let raw = &rest[..len];
             rest = &rest[len..];
             if unit == Unit::Partial {
@@ -437,7 +439,7 @@ impl Escape {
         let mut reports = Vec::new();
         let mut rest = &input[..];
         while !rest.is_empty() {
-            let (len, unit) = next_unit(rest);
+            let (len, unit) = next_unit(rest, false);
             if unit == Unit::Partial {
                 self.partial = rest.to_vec();
                 self.partial_since = Some(since.unwrap_or_else(Instant::now));
@@ -455,7 +457,7 @@ impl Escape {
 }
 
 /// The first unit of `bytes` and its length.
-fn next_unit(bytes: &[u8]) -> (usize, Unit) {
+fn next_unit(bytes: &[u8], alt_meta: bool) -> (usize, Unit) {
     if bytes[0] >= 0xc2 {
         let len = match bytes[0] { 0xc2..=0xdf => 2, 0xe0..=0xef => 3, 0xf0..=0xf4 => 4, _ => 1 };
         if bytes.len() < len { return (bytes.len(), Unit::Partial); }
@@ -497,17 +499,29 @@ fn next_unit(bytes: &[u8]) -> (usize, Unit) {
                 _ => None,
             })
             .map_or((bytes.len(), Unit::Partial), |end| (end, Unit::Report)),
+        // Alt+<key>: ESC followed by a printable ASCII byte or Backspace/Enter.
+        // Only coalesced for session input (not modal windows where Esc+key is close-then-key).
+        b if alt_meta && ((0x20..=0x7f).contains(&b) || matches!(b, 0x08 | b'\r' | b'\n')) => (2, Unit::Key(None)),
         _ => (1, Unit::Key(Some('\x1b'))),
     }
 }
 
 fn command_comma(raw: &[u8]) -> bool {
     // Kitty keyboard protocol: Super/Command is modifier bit 8 (+1).
+    // Mask out CapsLock (64) and NumLock (128) lock bits.
     let Some(params) = raw.strip_prefix(b"\x1b[").and_then(|v| v.strip_suffix(b"u")) else { return false };
     let Ok(text) = std::str::from_utf8(params) else { return false };
     let mut fields = text.split(';');
-    fields.next().is_some_and(|key| key.split(':').next() == Some("44"))
-        && fields.next().is_some_and(|mods| matches!(mods, "9" | "9:1" | "9:2"))
+    let key_ok = fields.next().is_some_and(|key| key.split(':').next() == Some("44"));
+    let mods_ok = fields.next().is_some_and(|mods| {
+        let mut parts = mods.split(':');
+        let Some(bits) = parts.next().and_then(|m| m.parse::<u32>().ok()).and_then(|m| m.checked_sub(1)) else {
+            return false;
+        };
+        let event_ok = matches!(parts.next(), None | Some("1") | Some("2"));
+        event_ok && (bits & !(64 | 128)) == 8
+    });
+    key_ok && mods_ok
 }
 
 fn csi_unit(params: &[u8], last: u8) -> Unit {
@@ -635,7 +649,7 @@ impl Link {
     fn send(&mut self, stream: &ClientStream, now: Instant) {
         // A datagram's worth at most: few beside a chunk of input, the rest
         // with the next packet.
-        let base = ClientStream { feedback: &[], scroll: self.scroll, ..stream.clone() }.encode().len();
+        let base = ClientStream { feedback: &[], scroll: self.scroll, ..stream.clone() }.encoded_len();
         let budget = 1280usize - 48 - proto::SEAL_OVERHEAD; // IPv6 + UDP.
         let fixed = if self.scroll.is_some() { 0 } else { 8 }; // feedback length + clock.
         let most = budget.saturating_sub(base + fixed) / 8;
@@ -808,6 +822,9 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         if let Some((since, _)) = link.owed {
             wait = wait.min((since + ACK_DELAY).saturating_duration_since(now));
         }
+        if let Some(deadline) = predictor.next_deadline(now) {
+            wait = wait.min(deadline.saturating_duration_since(now));
+        }
         if decor.alert.is_some() || wake.silence(last_heard, now) >= wake.scaled(SHOW_SILENCE, now) / 2 {
             wait = wait.min(Duration::from_millis(250));
         }
@@ -863,6 +880,10 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     redraw_wanted = Some(rx.gen);
                 }
                 mirror.resize(size.0, size.1);
+                if predictor.drawn() {
+                    redraw_wanted = Some(rx.gen);
+                }
+                predictor.reset();
                 if let Some(viewport) = &mut out.viewport {
                     viewport.resize(size);
                     redraw_wanted = Some(rx.gen);
@@ -888,6 +909,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             // went into the old one goes again.
             force_send = true;
             tx.rewind();
+            forwarder.rewind();
         }
         while let Some((n, arrived)) = link.wire.recv(&mut buf) {
             link.traffic += n as u64;
@@ -1045,7 +1067,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                         held.extend_from_slice(&new);
                     }
                     if held.len() > HOLD_LIMIT {
-                        out.write_all(&strip_queries(&held, opts.clipboard_read))?;
+                        out.write_all(&strip_queries_clamped(&held, opts.clipboard_read))?;
                         out.remote_pending = true;
                         held.clear();
                         local_ground = mirror.at_ground();
@@ -1503,7 +1525,8 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             link.send_packet(&bytes);
             last_ping = now;
         }
-        if silence >= wake.scaled(PORT_HOP, now) && now.duration_since(last_hop) >= PORT_HOP {
+        let hop = if link.wire.is_tcp() { TCP_HOP } else { PORT_HOP };
+        if silence >= wake.scaled(hop, now) && now.duration_since(last_hop) >= hop {
             if link.wire.is_tcp() {
                 link.wire.reset(now);
             } else if let Ok(wire) = mux.rebind_for(&attached.host, attached.peer).and_then(|sock| Wire::udp(sock, attached.peer)) {
@@ -1511,21 +1534,25 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             }
             last_hop = now;
             tx.rewind();
+            forwarder.rewind();
         }
         if tty {
             if opts.show_stats { stats.sample(now, out.frames, link.traffic); }
-            let badge = Some(stats.badge(&label, host, opts.show_stats));
+            let badge = stats.badge(&label, host, opts.show_stats);
             if let Some(viewport) = &mut out.viewport {
-                if decor.alert.is_some() { viewport.live(); }
-                let badge = badge.unwrap();
-                if viewport.badge != badge || viewport.armed != decor.armed {
-                    viewport.badge = badge;
+                let alert = decor.alert.is_some();
+                if alert { viewport.live(); }
+                if viewport.badge != badge || viewport.armed != decor.armed || viewport.alert_active != alert {
+                    if viewport.badge != badge {
+                        viewport.badge = badge.to_string();
+                    }
                     viewport.armed = decor.armed;
+                    viewport.alert_active = alert;
                     viewport.dirty = true;
                 }
-            } else if decor.badge != badge && local_ground {
+            } else if decor.badge.as_deref() != Some(badge) && local_ground {
                 out.write_all(&decor.undo(&mirror))?;
-                decor.badge = badge;
+                decor.badge = Some(badge.to_string());
             }
         }
         predictor.reconcile(&mirror, tx.acked(), tx.srtt(), now);
@@ -1542,7 +1569,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                 wrote = true;
             }
         }
-        if frame && local_ground && decor.alert.is_none() && (repaint || predictor.drawn() || predictor.pending()) {
+        if frame && local_ground && decor.alert.is_none() && (repaint || predictor.needs_redraw(tx.srtt(), now)) {
             out.write_all(&predictor.undo(&mirror))?;
             out.write_all(&predictor.draw(&mirror, tx.srtt(), now))?;
             repaint = false;
@@ -1848,7 +1875,7 @@ impl<'a> Paced<'a> {
             let mut update = std::mem::take(&mut self.update);
             update.clear();
             update.extend_from_slice(SYNC_BEGIN);
-            update.extend(viewport.draw());
+            viewport.draw_into(&mut update);
             if !hold { update.extend_from_slice(SYNC_END); }
             self.inner.write_all(&update)?;
             self.sync_open = if hold { Some(self.sync_open.unwrap_or(now)) } else { None };
@@ -1954,58 +1981,257 @@ fn finish(out: &mut Paced, mirror: &Terminal, predictor: &mut Predictor, decor: 
 /// Drops requests that make the local terminal type its own data back to
 /// the remote program: window/icon title reports (CSI 20 t, 21 t) and,
 /// unless `clipboard_read`, OSC 52 clipboard reads (which hand the local
-/// clipboard to the host). Everything else, including clipboard writes,
-/// passes unchanged.
+/// clipboard to the host). Handles 7-bit ESC, 8-bit C1 (raw and UTF-8),
+/// leading zeros (`052`, `020`), and CAN/SUB/nested-ESC aborts without
+/// corrupting valid multibyte UTF-8. Everything else passes unchanged.
 pub fn strip_queries(bytes: &[u8], clipboard_read: bool) -> std::borrow::Cow<'_, [u8]> {
+    strip_queries_inner(bytes, clipboard_read, false)
+}
+
+fn strip_queries_clamped(bytes: &[u8], clipboard_read: bool) -> std::borrow::Cow<'_, [u8]> {
+    strip_queries_inner(bytes, clipboard_read, true)
+}
+
+fn is_osc52_read(body: &[u8]) -> bool {
+    let Some(first_semi) = body.iter().position(|&b| b == b';') else {
+        return false;
+    };
+    let cmd = &body[..first_semi];
+    if cmd.is_empty() || !cmd.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let trimmed = cmd.iter().position(|&b| b != b'0').map_or(&b"0"[..], |p| &cmd[p..]);
+    if trimmed != b"52" {
+        return false;
+    }
+    let rest = &body[first_semi + 1..];
+    let Some(second_semi) = rest.iter().position(|&b| b == b';') else {
+        return false;
+    };
+    let data = &rest[second_semi + 1..];
+    data.split(|&b| b == b';').next() == Some(b"?")
+}
+
+fn is_osc52_prefix_dangerous(body: &[u8]) -> bool {
+    let cmd = match body.iter().position(|&b| b == b';') {
+        Some(p) => &body[..p],
+        None => body,
+    };
+    if cmd.is_empty() || !cmd.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let trimmed = cmd.iter().position(|&b| b != b'0').map_or(&b"0"[..], |p| &cmd[p..]);
+    let Some(first_semi) = body.iter().position(|&b| b == b';') else {
+        // Without a semicolon yet, leading zeros ("000...") or "0005" can still
+        // continue into "52;c;?" in the next chunk once HOLD_LIMIT flushes.
+        return trimmed == b"0" || trimmed == b"5" || trimmed == b"52";
+    };
+    if trimmed != b"52" {
+        return false;
+    }
+    // If the data payload has already started with non-'?' base64, it is a write, not a read.
+    let rest = &body[first_semi + 1..];
+    match rest.iter().position(|&b| b == b';') {
+        None => true,
+        Some(second_semi) => {
+            let data = &rest[second_semi + 1..];
+            data.is_empty() || data.split(|&b| b == b';').next() == Some(b"?")
+        }
+    }
+}
+
+fn is_title_report_csi(params: &[u8], intermediates: &[u8], final_byte: u8) -> bool {
+    if final_byte != b't' || !intermediates.is_empty() {
+        return false;
+    }
+    if params.iter().any(|&b| (0x3c..=0x3f).contains(&b)) {
+        return false;
+    }
+    let first = params.split(|&b| b == b';').next().unwrap_or(b"");
+    if first.is_empty() || !first.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let trimmed = first.iter().position(|&b| b != b'0').map_or(&b"0"[..], |p| &first[p..]);
+    trimmed == b"20" || trimmed == b"21"
+}
+
+fn valid_utf8_len(bytes: &[u8]) -> Option<usize> {
+    let b0 = *bytes.first()?;
+    let len = match b0 {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    let slice = bytes.get(..len)?;
+    std::str::from_utf8(slice).ok().map(|_| len)
+}
+
+fn strip_queries_inner(bytes: &[u8], clipboard_read: bool, cancel_unterminated: bool) -> std::borrow::Cow<'_, [u8]> {
     let mut out: Option<Vec<u8>> = None;
     let mut copied = 0;
     let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] != 0x1b {
-            i += 1;
-            continue;
-        }
-        let (end, drop) = match bytes[i + 1] {
-            b']' => {
-                let mut j = i + 2;
-                let mut end = None;
-                while j < bytes.len() {
-                    if bytes[j] == 0x07 {
-                        end = Some((j, j + 1));
-                        break;
-                    }
-                    if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
-                        end = Some((j, j + 2));
-                        break;
-                    }
-                    j += 1;
+    while i < bytes.len() {
+        // Identify 7-bit ESC, UTF-8 C1 (U+009B/U+009D), or raw 8-bit C1 (0x9B/0x9D)
+        // while stepping atomically over valid multibyte UTF-8 characters.
+        let (is_osc, body_start) = match bytes[i] {
+            0x1b => match bytes.get(i + 1) {
+                Some(&b']') => (true, i + 2),
+                Some(&b'[') => (false, i + 2),
+                Some(_) => {
+                    // Step by 1 so nested ESC (`\x1b\x1b]52...`) or ESC + C1 (`\x1b\x9d...`)
+                    // is still parsed as a fresh introducer.
+                    i += 1;
+                    continue;
                 }
-                let Some((body_end, end)) = end else {
-                    break;
-                };
-                let body = &bytes[i + 2..body_end];
-                (end, !clipboard_read && body.starts_with(b"52;") && body.ends_with(b";?"))
+                None => break,
+            },
+            0xC2 if matches!(bytes.get(i + 1), Some(0x9b | 0x9d)) => (bytes[i + 1] == 0x9d, i + 2),
+            0xC2..=0xF4 => {
+                i += valid_utf8_len(&bytes[i..]).unwrap_or(1);
+                continue;
             }
-            b'[' => {
-                let mut j = i + 2;
-                while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
-                    j += 1;
-                }
-                if j >= bytes.len() {
-                    break;
-                }
-                let params = &bytes[i + 2..j];
-                let report = bytes[j] == b't' && (params == b"20" || params == b"21");
-                (j + 1, report)
+            0x9d => (true, i + 1),
+            0x9b => (false, i + 1),
+            _ => {
+                i += 1;
+                continue;
             }
-            _ => (i + 2, false),
         };
-        if drop {
-            let buf = out.get_or_insert_with(Vec::new);
-            buf.extend_from_slice(&bytes[copied..i]);
-            copied = end;
+
+        if is_osc {
+            let mut j = body_start;
+            let mut term = None;
+            let mut aborted_at = None;
+            while j < bytes.len() {
+                match bytes[j] {
+                    0x07 => {
+                        term = Some((j, j + 1));
+                        break;
+                    }
+                    0x1b if bytes.get(j + 1) == Some(&b'\\') => {
+                        term = Some((j, j + 2));
+                        break;
+                    }
+                    0x1b => {
+                        // Nested ESC aborts this OSC and starts a new sequence at j.
+                        aborted_at = Some(j);
+                        break;
+                    }
+                    0x18 | 0x1a => {
+                        // CAN/SUB aborts this OSC cleanly.
+                        aborted_at = Some(j + 1);
+                        break;
+                    }
+                    0xC2 if bytes.get(j + 1) == Some(&0x9c) => {
+                        term = Some((j, j + 2));
+                        break;
+                    }
+                    0xC2 if matches!(bytes.get(j + 1), Some(0x9b | 0x9d)) => {
+                        // UTF-8 C1 CSI/OSC aborts this OSC and starts a new sequence at j.
+                        aborted_at = Some(j);
+                        break;
+                    }
+                    0xC2..=0xF4 => {
+                        j += valid_utf8_len(&bytes[j..]).unwrap_or(1);
+                    }
+                    0x9c => {
+                        term = Some((j, j + 1));
+                        break;
+                    }
+                    0x9b | 0x9d => {
+                        // 8-bit C1 CSI/OSC aborts this OSC and starts a new sequence at j.
+                        aborted_at = Some(j);
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            if let Some(next_i) = aborted_at {
+                i = next_i;
+                continue;
+            }
+            let Some((body_end, end)) = term else {
+                if cancel_unterminated && !clipboard_read && is_osc52_prefix_dangerous(&bytes[body_start..]) {
+                    let buf = out.get_or_insert_with(Vec::new);
+                    buf.extend_from_slice(&bytes[copied..i]);
+                    buf.push(0x18);
+                    copied = bytes.len();
+                }
+                break;
+            };
+            let body = &bytes[body_start..body_end];
+            if !clipboard_read && is_osc52_read(body) {
+                let buf = out.get_or_insert_with(Vec::new);
+                buf.extend_from_slice(&bytes[copied..i]);
+                copied = end;
+            }
+            i = end;
+        } else {
+            // CSI: parameter bytes 0x30..=0x3f, intermediate bytes 0x20..=0x2f, final 0x40..=0x7e.
+            // VT500/VTE terminals execute C0 controls (except CAN/SUB/ESC) inside CSI without leaving CSI state.
+            let mut j = body_start;
+            let mut params = Vec::new();
+            let mut inters = Vec::new();
+            let mut in_inter = false;
+            let mut aborted_at = None;
+            let mut final_at = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if (0x30..=0x3f).contains(&b) {
+                    if in_inter {
+                        aborted_at = Some(j + 1);
+                        break;
+                    }
+                    if params.len() < 64 {
+                        params.push(b);
+                    }
+                    j += 1;
+                } else if (0x20..=0x2f).contains(&b) {
+                    in_inter = true;
+                    if inters.len() < 16 {
+                        inters.push(b);
+                    }
+                    j += 1;
+                } else if (0x40..=0x7e).contains(&b) {
+                    final_at = Some((b, j + 1));
+                    break;
+                } else if b == 0x1b || b == 0x9b || b == 0x9d
+                    || (b == 0xC2 && matches!(bytes.get(j + 1), Some(0x9b | 0x9d)))
+                {
+                    aborted_at = Some(j);
+                    break;
+                } else if b == 0x18 || b == 0x1a {
+                    aborted_at = Some(j + 1);
+                    break;
+                } else if b < 0x20 || b == 0x7f {
+                    // C0 / DEL executed in-place without leaving CSI state.
+                    j += 1;
+                } else {
+                    aborted_at = Some(j + 1);
+                    break;
+                }
+            }
+            if let Some(next_i) = aborted_at {
+                i = next_i;
+                continue;
+            }
+            let Some((final_byte, end)) = final_at else {
+                if cancel_unterminated {
+                    let buf = out.get_or_insert_with(Vec::new);
+                    buf.extend_from_slice(&bytes[copied..i]);
+                    buf.push(0x18);
+                    copied = bytes.len();
+                }
+                break;
+            };
+            if is_title_report_csi(&params, &inters, final_byte) {
+                let buf = out.get_or_insert_with(Vec::new);
+                buf.extend_from_slice(&bytes[copied..i]);
+                copied = end;
+            }
+            i = end;
         }
-        i = end;
     }
     match out {
         None => std::borrow::Cow::Borrowed(bytes),
@@ -2025,11 +2251,22 @@ struct HeaderStats {
     fps: u64,
     kbps: f64,
     latency: Option<Duration>,
+    cached_key: Option<(bool, u64, i64, Option<u128>, String, String)>,
+    cached_badge: String,
 }
 
 impl HeaderStats {
     fn new(now: Instant, frames: u64, traffic: u64) -> Self {
-        Self { since: now, frames, traffic, fps: 0, kbps: 0.0, latency: None }
+        Self {
+            since: now,
+            frames,
+            traffic,
+            fps: 0,
+            kbps: 0.0,
+            latency: None,
+            cached_key: None,
+            cached_badge: String::new(),
+        }
     }
 
     fn sample(&mut self, now: Instant, frames: u64, traffic: u64) {
@@ -2042,12 +2279,26 @@ impl HeaderStats {
         self.since = now;
     }
 
-    fn badge(&self, label: &str, host: &str, enabled: bool) -> String {
-        let prefix = if enabled {
-            let latency = self.latency.map_or_else(|| "--".into(), |rtt| rtt.as_millis().to_string());
-            format!("[{}fps, {latency}ms, {:.0}KB/s] ", self.fps, self.kbps)
-        } else { String::new() };
-        format!(" {prefix}{}:{} ", crate::cli::printable(label), crate::cli::printable(host))
+    fn badge(&mut self, label: &str, host: &str, enabled: bool) -> &str {
+        let kbps_i = self.kbps.round() as i64;
+        let lat_ms = self.latency.map(|rtt| rtt.as_millis());
+        let hit = self.cached_key.as_ref().is_some_and(|k| {
+            k.0 == enabled
+                && (!enabled || (k.1 == self.fps && k.2 == kbps_i && k.3 == lat_ms))
+                && k.4 == label
+                && k.5 == host
+        });
+        if !hit {
+            let prefix = if enabled {
+                let latency = lat_ms.map_or_else(|| "--".into(), |ms| ms.to_string());
+                format!("[{}fps, {latency}ms, {:.0}KB/s] ", self.fps, self.kbps)
+            } else {
+                String::new()
+            };
+            self.cached_badge = format!(" {prefix}{}:{} ", crate::cli::printable(label), crate::cli::printable(host));
+            self.cached_key = Some((enabled, self.fps, kbps_i, lat_ms, label.to_string(), host.to_string()));
+        }
+        &self.cached_badge
     }
 }
 
@@ -2390,6 +2641,25 @@ mod tests {
         assert_eq!(&*strip_queries(text, false), b"ab\x1b]52;c;aGk=\x07cd\x1b[8;1;1tef");
         assert_eq!(&*strip_queries(text, true), b"a\x1b]52;c;?\x07b\x1b]52;c;aGk=\x07cd\x1b[8;1;1te\x1b]52;p;?\x1b\\f");
         assert!(matches!(strip_queries(b"plain \x1b[31mred", false), std::borrow::Cow::Borrowed(_)));
+        // Bypass cases: leading zeros, nested ESC/CAN aborts, 8-bit/UTF-8 C1, and valid UTF-8 preservation.
+        assert_eq!(&*strip_queries(b"x\x1b]052;c;?\x07y\x1b[020tz\x1b[021;0t!", false), b"xyz!");
+        assert_eq!(&*strip_queries(b"a\x1b]0;foo\x1b]52;c;?\x07b", false), b"a\x1b]0;foob");
+        assert_eq!(&*strip_queries(b"a\x1b]0;foo\x18\x1b]52;c;?\x07b", false), b"a\x1b]0;foo\x18b");
+        assert_eq!(&*strip_queries(b"a\x9b20tb\x9d52;c;?\x9cc", false), b"abc");
+        assert_eq!(&*strip_queries(b"a\xc2\x9b21tb\xc2\x9d52;c;?\xc2\x9cc", false), b"abc");
+        // Valid UTF-8 containing 0x9b/0x9d continuation bytes (e.g. U+D55C '한', U+1F69B) must pass untouched.
+        let utf8 = "한글🚛\x1b[20t끝".as_bytes();
+        assert_eq!(&*strip_queries(utf8, false), "한글🚛끝".as_bytes());
+        // Clamped flush cancels an unterminated OSC 52 read prefix without touching normal writes.
+        assert_eq!(&*strip_queries_clamped(b"hi\x1b]52;c;", false), b"hi\x18");
+        assert_eq!(&*strip_queries_clamped(b"hi\x1b]52;c;aGk=", false), b"hi\x1b]52;c;aGk=");
+        // Additional bypass cases: nested ESC+ESC/C1, leading-zero clamped OSC, C0 in CSI, C1 in OSC, trailing OSC 52 fields.
+        assert_eq!(&*strip_queries(b"a\x1b\x1b]52;c;?\x07b\x1b\x1b[20tc\x1b\x9d52;c;?\x9cd", false), b"a\x1bb\x1bc\x1bd");
+        assert_eq!(&*strip_queries_clamped(b"hi\x1b]00000", false), b"hi\x18");
+        assert_eq!(&*strip_queries_clamped(b"hi\x1b]0005", false), b"hi\x18");
+        assert_eq!(&*strip_queries(b"a\x1b[2\x000tb\x1b[2\x071tc", false), b"abc");
+        assert_eq!(&*strip_queries(b"a\x1b]0;t\x9d52;c;?\x9cb\x1b]0;t\xc2\x9b20tc", false), b"a\x1b]0;tb\x1b]0;tc");
+        assert_eq!(&*strip_queries(b"a\x1b]52;c;?;extra\x07b", false), b"ab");
     }
 
     fn names(commands: Vec<Command>) -> String {
@@ -3021,6 +3291,17 @@ mod diff_cancel_interop_tests {
                 assert_eq!(term.cursor(), (24, if *expected == "[0m" { 97 } else { 94 }));
             }
         }
+    }
+
+    #[test]
+    fn step4_input_alt_and_kitty_lock_modifiers() {
+        assert_eq!(next_unit(b"\x1bd", true).0, 2, "Alt+d stays one unit");
+        assert_eq!(next_unit(b"\x1bm", false).0, 1, "Esc+m splits in modal windows");
+        assert_eq!(next_unit(b"\x1b\x1b[A", true).0, 1, "ESC before CSI splits cleanly");
+        assert!(command_comma(b"\x1b[44;9u"));
+        assert!(command_comma(b"\x1b[44;73u"), "Cmd+, with CapsLock active");
+        assert!(command_comma(b"\x1b[44;137:1u"), "Cmd+, with NumLock active");
+        assert!(!command_comma(b"\x1b[44;13u"), "Cmd+Shift+, is not plain Cmd+,");
     }
 
     #[test]

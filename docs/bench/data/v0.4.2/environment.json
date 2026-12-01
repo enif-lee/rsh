@@ -1,0 +1,138 @@
+{
+  "version": "0.4.1",
+  "source_build_id": "a3566107d473",
+  "runtime_version": "rsh 0.4.1 build a3566107d473 protocol 3 handoff 3 platform darwin-aarch64",
+  "platform": {
+    "host": "ProductName:\t\tmacOS\nProductVersion:\t\t27.0.1\nBuildVersion:\t\t26A434\n",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)"
+  },
+  "dist_files": {
+    "rsh-linux-x86_64": "b386de8fd122a27b4bfe92ecb1fddc6dd1fb933d7267a51f8bfba5776aa4294d",
+    "rsh-linux-aarch64": "41e91420a022cce1e648d69e119b5a9b87806c8f674ab05981dce9e14f2cab67",
+    "rsh-darwin-aarch64": "f86873d52c007cfbcc74be7df5de14bdf613820cc23fad20808974c7575628c6",
+    "rsh-darwin-x86_64": "a31e20de6efd4c585e52c6e31ec526d07d0447ca9bd9e4e1037f53e04acea08d"
+  },
+  "harness_files": {
+    "benchmark/lab/lab.py": "a51c7f3c5bd7d4ee06da9c1e096d46157ff1a7fd3ded6cd2faa1d24330c1edfd",
+    "benchmark/lab/agent.py": "306252b5e9ed9de87e6d647f533c1855162382dd63f18c99884a4f762d5efdec",
+    "benchmark/lab/scene.py": "ea495838750721c3b13ece87e6c63b855436e6291581179b44c178df433a05be",
+    "benchmark/lab/moving.py": "135041be66607bf14492079eea1efdb7eb488fc140df5ed5b28203961da7ee3a"
+  },
+  "endpoint_provenance": [
+    {
+      "container": "rl-0-srv",
+      "version": "rsh 0.4.1 build a3566107d473 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "41e91420a022cce1e648d69e119b5a9b87806c8f674ab05981dce9e14f2cab67",
+      "python": "Python 3.12.3",
+      "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
+      "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
+    },
+    {
+      "container": "rl-0-cli",
+      "version": "rsh 0.4.1 build a3566107d473 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "41e91420a022cce1e648d69e119b5a9b87806c8f674ab05981dce9e14f2cab67",
+      "python": "Python 3.12.3",
+      "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
+      "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
+    },
+    {
+      "container": "rl-1-srv",
+      "version": "rsh 0.4.1 build a3566107d473 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "41e91420a022cce1e648d69e119b5a9b87806c8f674ab05981dce9e14f2cab67",
+      "python": "Python 3.12.3",
+      "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
+      "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
+    },
+    {
+      "container": "rl-1-cli",
+      "version": "rsh 0.4.1 build a3566107d473 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "41e91420a022cce1e648d69e119b5a9b87806c8f674ab05981dce9e14f2cab67",
+      "python": "Python 3.12.3",
+      "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
+      "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
+    },
+    {
+      "container": "rl-2-srv",
+      "version": "rsh 0.4.1 build a3566107d473 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "41e91420a022cce1e648d69e119b5a9b87806c8f674ab05981dce9e14f2cab67",
+      "python": "Python 3.12.3",
+      "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
+      "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
+    },
+    {
+      "container": "rl-2-cli",
+      "version": "rsh 0.4.1 build a3566107d473 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "41e91420a022cce1e648d69e119b5a9b87806c8f674ab05981dce9e14f2cab67",
+      "python": "Python 3.12.3",
+      "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
+      "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
+    },
+    {
+      "container": "rl-3-srv",
+      "version": "rsh 0.4.1 build a3566107d473 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "41e91420a022cce1e648d69e119b5a9b87806c8f674ab05981dce9e14f2cab67",
+      "python": "Python 3.12.3",
+      "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
+      "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
+    },
+    {
+      "container": "rl-3-cli",
+      "version": "rsh 0.4.1 build a3566107d473 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "41e91420a022cce1e648d69e119b5a9b87806c8f674ab05981dce9e14f2cab67",
+      "python": "Python 3.12.3",
+      "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
+      "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
+    }
+  ],
+  "static_command": [
+    "/opt/homebrew/opt/python@3.15/bin/python3.15",
+    "/Users/ed/personal/rsh/benchmark/lab/lab.py",
+    "run",
+    "--rsh",
+    "/Users/ed/.rsh/dist/rsh-linux-aarch64",
+    "--keep",
+    "--tools",
+    "ssh,et,mosh,rsh,rsh-tcp",
+    "--tests",
+    "render,switch,echo,flood,outage,roam,reattach,udpblock,sessions",
+    "--nets",
+    "lan,wan,lowbw,mid5,verylow,slow64k,highlat,lossy,mobile,badmobile",
+    "--scenes",
+    "compress,bandwidth,agent",
+    "--switches",
+    "lan:highlat,lan:lowbw,lowbw:highlat,highlat:lossy,wan:verylow",
+    "--event-net",
+    "wan",
+    "--duration",
+    "8",
+    "--fps",
+    "60",
+    "--cols",
+    "100",
+    "--rows",
+    "30",
+    "--switch-at",
+    "2",
+    "--keys",
+    "10",
+    "--lines",
+    "100000",
+    "--down",
+    "5",
+    "--sessions",
+    "10",
+    "--iterations",
+    "2",
+    "--session-iterations",
+    "2",
+    "--parallel",
+    "4"
+  ],
+  "static_status": {
+    "state": "finished",
+    "jobs": 700,
+    "sha256": "5523ca5f8825d63c3f4aafe513610d5c32b1803168130a9346a5c11ddc1bffc3",
+    "errors": 4
+  }
+}

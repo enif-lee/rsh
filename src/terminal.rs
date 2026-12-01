@@ -562,6 +562,21 @@ impl Default for Terminal {
     }
 }
 
+/// Compact value key describing the physical display input modes emitted by
+/// `Terminal::display_modes`, allowing callers to skip formatting when unchanged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DisplayModesKey {
+    app_cursor: bool,
+    focus: bool,
+    paste: bool,
+    app_keypad: bool,
+    kitty: u8,
+    modify_other_keys: Option<u8>,
+    cursor_style: u8,
+    tracking: u16,
+    pixel_mouse: bool,
+}
+
 impl Terminal {
     pub fn new() -> Self {
         Self::with_size(80, 24)
@@ -638,57 +653,78 @@ impl Terminal {
         let mut pass = std::mem::take(&mut self.pass);
         pass.reserve(bytes.len());
         let mut cut = 0;
-        let mut skip_to = 0;
-        for (index, &byte) in bytes.iter().enumerate() {
-            if index < skip_to {
-                continue;
-            }
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
             match self.skip {
                 Skip::Off if byte == 0x1b && self.ground => {
                     self.skip = Skip::Esc;
                     self.ground = false;
+                    index += 1;
                     continue;
                 }
-                // Printable ASCII at ground leaves the probe at ground: no
-                // need to run it (most output is this).
-                Skip::Off if self.ground && (0x20..0x7f).contains(&byte) => {
-                    pass.push(byte);
+                // Printable ASCII and common ground C0 controls (\r, \n, \t, BS)
+                // leave the probe at ground: batch contiguous runs into one slice copy.
+                Skip::Off if self.ground && ((0x20..0x7f).contains(&byte) || matches!(byte, b'\r' | b'\n' | b'\t' | 0x08)) => {
+                    let start = index;
+                    index += 1;
+                    while index < bytes.len() {
+                        let b = bytes[index];
+                        if (0x20..0x7f).contains(&b) || matches!(b, b'\r' | b'\n' | b'\t' | 0x08) {
+                            index += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    pass.extend_from_slice(&bytes[start..index]);
                     self.run = 0;
-                    cut = index + 1;
+                    cut = index;
                     continue;
                 }
                 // So is a whole printable UTF-8 character.
-                Skip::Off if self.ground && byte >= 0xc2 && printable_char(&bytes[index..]).is_some() => {
-                    let end = index + printable_char(&bytes[index..]).expect("printable char");
-                    pass.extend_from_slice(&bytes[index..end]);
-                    self.run = 0;
-                    cut = end;
-                    skip_to = end;
-                    continue;
+                Skip::Off if self.ground && byte >= 0xc2 => {
+                    if let Some(len) = printable_char(&bytes[index..]) {
+                        let end = index + len;
+                        pass.extend_from_slice(&bytes[index..end]);
+                        self.run = 0;
+                        cut = end;
+                        index = end;
+                        continue;
+                    }
+                    self.step(byte, &mut pass);
                 }
                 Skip::Off => self.step(byte, &mut pass),
                 Skip::Esc if byte == b'k' => {
                     self.skip = Skip::In;
+                    index += 1;
                     continue;
                 }
                 // ESC ESC: the second restarts the sequence and the first
                 // does nothing, so only the second is held.
-                Skip::Esc if byte == 0x1b => continue,
+                Skip::Esc if byte == 0x1b => {
+                    index += 1;
+                    continue;
+                }
                 // A whole CSI of digits and separators (colours, cursor
                 // moves: most of a full-screen program's sequences) ends at
                 // ground with nothing the probe looks for (no `!`, `?`, C0):
                 // passed on without stepping the probe a byte at a time.
-                Skip::Esc if byte == b'[' && simple_csi(&bytes[index + 1..]).is_some() => {
-                    let end = index + 1 + simple_csi(&bytes[index + 1..]).expect("simple csi");
-                    pass.push(0x1b);
-                    pass.extend_from_slice(&bytes[index..end]);
+                Skip::Esc if byte == b'[' => {
+                    if let Some(len) = simple_csi(&bytes[index + 1..]) {
+                        let end = index + 1 + len;
+                        pass.push(0x1b);
+                        pass.extend_from_slice(&bytes[index..end]);
+                        self.skip = Skip::Off;
+                        self.ground = true;
+                        self.in_sequence = false;
+                        self.run = 0;
+                        cut = end;
+                        index = end;
+                        continue;
+                    }
                     self.skip = Skip::Off;
-                    self.ground = true;
-                    self.in_sequence = false;
-                    self.run = 0;
-                    cut = end;
-                    skip_to = end;
-                    continue;
+                    self.step(0x1b, &mut pass);
+                    self.step(byte, &mut pass);
                 }
                 Skip::Esc => {
                     self.skip = Skip::Off;
@@ -701,6 +737,7 @@ impl Terminal {
                 }
                 Skip::In | Skip::InEsc => {
                     self.skip = if byte == 0x1b { Skip::InEsc } else { Skip::In };
+                    index += 1;
                     continue;
                 }
             }
@@ -732,6 +769,7 @@ impl Terminal {
                 };
                 handler.soft_reset();
             }
+            index += 1;
         }
         observe(&pass, false);
         self.flush(&mut pass);
@@ -961,8 +999,30 @@ impl Terminal {
             out.push_str(&String::from_utf8_lossy(bytes));
         }
         self.render_modes(&mut out);
-        out.push_str("\x1b[r\x1b[?6l\x1b[?25l\x1b[?2026l");
+        out.push_str("\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?25l\x1b]2;\x07\x1b[?2026l");
         out.into_bytes()
+    }
+
+    pub(crate) fn display_modes_key(&self, pixel_mouse: bool) -> DisplayModesKey {
+        let mode = self.mode();
+        let tracking = if mode.contains(TermMode::MOUSE_MOTION) {
+            1003
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            1002
+        } else {
+            1000
+        };
+        DisplayModesKey {
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+            focus: mode.contains(TermMode::FOCUS_IN_OUT),
+            paste: mode.contains(TermMode::BRACKETED_PASTE),
+            app_keypad: mode.contains(TermMode::APP_KEYPAD),
+            kitty: self.kitty_flags(),
+            modify_other_keys: self.extra.modify_other_keys,
+            cursor_style: self.extra.cursor_style,
+            tracking,
+            pixel_mouse,
+        }
     }
 
     /// Input modes for a physical terminal owned by the client. Drawing is
@@ -1250,7 +1310,10 @@ impl Terminal {
                 let _ = write!(out, "\x1b[?{number}{}", if on { 'h' } else { 'l' });
             }
         };
-        for (flag, number) in [
+        // Emit disables before enables for mouse tracking/encoding modes so
+        // switching e.g. 1002 -> 1000 never turns off mouse reporting after
+        // enabling the new mode.
+        let tracked = [
             (TermMode::APP_CURSOR, 1),
             (TermMode::LINE_WRAP, 7),
             (TermMode::SHOW_CURSOR, 25),
@@ -1261,11 +1324,26 @@ impl Terminal {
             (TermMode::UTF8_MOUSE, 1005),
             (TermMode::SGR_MOUSE, 1006),
             (TermMode::BRACKETED_PASTE, 2004),
-        ] {
-            private(now.contains(flag), was.contains(flag), number);
+        ];
+        for (flag, number) in tracked {
+            if !now.contains(flag) && was.contains(flag) {
+                private(false, true, number);
+            }
         }
-        for number in self.extra.modes.iter().chain(&prev.extra.modes) {
-            private(self.extra.modes.contains(number), prev.extra.modes.contains(number), *number);
+        for number in &prev.extra.modes {
+            if !self.extra.modes.contains(number) {
+                private(false, true, *number);
+            }
+        }
+        for (flag, number) in tracked {
+            if now.contains(flag) && !was.contains(flag) {
+                private(true, false, number);
+            }
+        }
+        for number in &self.extra.modes {
+            if !prev.extra.modes.contains(number) {
+                private(true, false, *number);
+            }
         }
         private(self.extra.alternate_scroll, prev.extra.alternate_scroll, 1007);
         if now.contains(TermMode::LINE_FEED_NEW_LINE) != was.contains(TermMode::LINE_FEED_NEW_LINE) {
@@ -1302,6 +1380,124 @@ impl Terminal {
             && self.modes_text() == other.modes_text()
             && self.title().chars().take(1024).eq(other.title().chars().take(1024))
             && self.same_rows(other)
+    }
+
+    /// Whether `other` matches what `self` currently displays, including when
+    /// `self` is scrolled back into history (`display_offset() > 0`).
+    pub(crate) fn same_display_view(&self, other: &Terminal) -> bool {
+        let offset = self.display_offset();
+        if offset == 0 {
+            return self.same_view(other);
+        }
+        if self.size() != other.size() || other.alt_screen() || other.cursor_visible() || !other.title().is_empty() {
+            return false;
+        }
+        if other.mode().intersects(TermMode::LINE_WRAP | TermMode::ORIGIN | TermMode::INSERT | TermMode::SHOW_CURSOR) {
+            return false;
+        }
+        let (now, was) = (self.term.borrow(), other.term.borrow());
+        let cols = usize::from(self.size.0.max(2));
+        let off = offset as i32;
+        let rows_match = (0..now.screen_lines()).all(|row| {
+            same_row_cells(&now.grid()[Line(row as i32 - off)], &was.grid()[Line(row as i32)], cols)
+        });
+        drop((now, was));
+        rows_match && self.view_modes_match(other)
+    }
+
+    fn view_modes_match(&self, other: &Terminal) -> bool {
+        let (a, b) = (self.mode(), other.mode());
+        let mask = TermMode::APP_CURSOR
+            | TermMode::APP_KEYPAD
+            | TermMode::MOUSE_REPORT_CLICK
+            | TermMode::MOUSE_DRAG
+            | TermMode::MOUSE_MOTION
+            | TermMode::FOCUS_IN_OUT
+            | TermMode::UTF8_MOUSE
+            | TermMode::SGR_MOUSE
+            | TermMode::BRACKETED_PASTE
+            | TermMode::LINE_FEED_NEW_LINE;
+        (a & mask) == (b & mask)
+            && self.extra.modes == other.extra.modes
+            && self.extra.alternate_scroll == other.extra.alternate_scroll
+            && self.kitty_flags() == other.kitty_flags()
+            && self.extra.modify_other_keys == other.extra.modify_other_keys
+            && self.extra.cursor_style == other.extra.cursor_style
+    }
+
+    /// Like `diff_from`, but diffs the currently visible viewport directly when
+    /// `display_offset() > 0` without allocating a temporary projected Terminal.
+    pub(crate) fn diff_view_from(&self, prev: &Terminal) -> Option<Vec<u8>> {
+        let offset = self.display_offset();
+        if offset == 0 {
+            return self.diff_from(prev);
+        }
+        if self.size() != prev.size() || prev.alt_screen() {
+            return None;
+        }
+        let modes = self.mode_changes(prev)?;
+        let (now_term, was_term) = (self.term.borrow(), prev.term.borrow());
+        let (cols, rows) = (now_term.columns(), now_term.screen_lines());
+        let off = offset as i32;
+        let hc: Vec<u64> = (0..rows).map(|r| hash_row(&now_term.grid()[Line(r as i32 - off)], cols)).collect();
+        let ho: Vec<u64> = (0..rows).map(|r| hash_row(&was_term.grid()[Line(r as i32)], cols)).collect();
+        let diff_body = |old_rows: &[(&Row<GridCell>, u64)], mut pen: Attr| -> String {
+            let mut body = String::new();
+            for (row, &(old_line, old_hash)) in old_rows.iter().enumerate() {
+                let cur_line = &now_term.grid()[Line(row as i32 - off)];
+                if hc[row] == old_hash && same_row_cells(cur_line, old_line, cols) {
+                    continue;
+                }
+                if let Some(plan) = plan_row_diff(row, cur_line, Some(old_line), cols, pen) {
+                    body.push_str(&plan.bytes);
+                    pen = plan.pen;
+                }
+            }
+            body
+        };
+        let blank = Row::new(cols);
+        let blank_hash = hash_row(&blank, cols);
+        let plain_refs: Vec<(&Row<GridCell>, u64)> = (0..rows)
+            .map(|r| (&was_term.grid()[Line(r as i32)], ho[r]))
+            .collect();
+        let mut best_body = diff_body(&plain_refs, Attr::default());
+        if let Some((k, a, b)) = scroll_change_with_blank(&hc, &ho, Some(blank_hash)) {
+            let (top, bottom) = if k > 0 { (a, b - 1 + k as usize) } else { ((a as isize + k) as usize, b - 1) };
+            let n = k.unsigned_abs();
+            let mut candidate = String::new();
+            let _ = write!(
+                candidate,
+                "\x1b[{};{}r\x1b[{};1H\x1b[{}{}\x1b[r",
+                top + 1,
+                bottom + 1,
+                top + 1,
+                n,
+                if k > 0 { 'S' } else { 'T' }
+            );
+            let mut moved_refs = plain_refs;
+            let region = moved_refs[top..=bottom].to_vec();
+            for (i, slot) in moved_refs[top..=bottom].iter_mut().enumerate() {
+                let from = i as isize + k;
+                *slot = if from >= 0 && (from as usize) < region.len() {
+                    region[from as usize]
+                } else {
+                    (&blank, blank_hash)
+                };
+            }
+            candidate.push_str(&diff_body(&moved_refs, Attr::default()));
+            if candidate.len() < best_body.len() {
+                best_body = candidate;
+            }
+        }
+        drop((now_term, was_term));
+        let mut out = String::from("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[?6l\x1b[4l\x1b[?7l");
+        out.push_str(&best_body);
+        out.push_str(&modes);
+        if !prev.title().is_empty() {
+            out.push_str("\x1b]2;\x07");
+        }
+        out.push_str("\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?25l\x1b[?2026l");
+        Some(out.into_bytes())
     }
 
     fn same_rows(&self, other: &Terminal) -> bool {
@@ -1462,6 +1658,7 @@ impl Terminal {
         let mut out = String::from("\x1b(B\x0f");
         let _ = write!(out, "\x1b[{};{}H", row + 1, from + 1);
         let mut attr = None;
+        let mut link: Option<alacritty_terminal::term::cell::Hyperlink> = None;
         let mut col = from;
         let mut run = 0;
         while col < to {
@@ -1472,13 +1669,34 @@ impl Terminal {
             }
             if attr != Some(ours) {
                 match attr {
-                    Some(old) if delta => out.push_str(&sgr_from(&old, &ours)),
+                    Some(old) if delta => write_sgr_from(&mut out, &old, &ours),
                     _ => {
-                        out.push_str("\x1b[0m");
-                        out.push_str(&sgr_string(&ours));
+                        let sgr = format_sgr_full(&ours);
+                        if sgr.is_empty() {
+                            out.push_str("\x1b[0m");
+                        } else {
+                            out.push_str(sgr.as_str());
+                        }
                     }
                 }
                 attr = Some(ours);
+            }
+            if cell.extra.is_some() || link.is_some() {
+                let cell_link = cell.hyperlink();
+                let same_link = match (&cell_link, &link) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.id() == b.id() && a.uri() == b.uri(),
+                    _ => false,
+                };
+                if !same_link {
+                    match &cell_link {
+                        Some(hl) => {
+                            let _ = write!(out, "\x1b]8;id={};{}\x1b\\", hl.id(), hl.uri());
+                        }
+                        None => out.push_str("\x1b]8;;\x1b\\"),
+                    }
+                    link = cell_link;
+                }
             }
             push_cell(&mut out, cell);
             col += if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
@@ -1487,17 +1705,22 @@ impl Terminal {
             // another width puts what follows right, and strays at most
             // that many columns): after each, a bar of blocks was twice
             // its bytes in column moves.
-            if cell.c.is_ascii() {
+            if cell.c.is_ascii() && cell.zerowidth().is_none_or(<[char]>::is_empty) {
                 run = 0;
             } else {
                 run += 1;
                 // Near the span's end after each: what follows it is not
                 // redrawn, so a run drawn wider would leave its overlap.
-                if run >= wide_run || col + wide_run > to || line[Column(col)].c.is_ascii() {
+                if col < cols
+                    && (run >= wide_run || col + wide_run > to || (col < to && line[Column(col)].c.is_ascii()))
+                {
                     let _ = write!(out, "\x1b[{}G", col + 1);
                     run = 0;
                 }
             }
+        }
+        if link.is_some() {
+            out.push_str("\x1b]8;;\x1b\\");
         }
         out.push_str("\x1b[0m");
         out.into_bytes()
@@ -1580,7 +1803,7 @@ impl Terminal {
 }
 
 fn push_cell(out: &mut String, cell: &GridCell) {
-    let ch = Cell::of(cell).ch;
+    let ch = cell_char(cell);
     out.push(if ch == SPACER { ' ' } else { ch });
     for mark in cell.zerowidth().unwrap_or_default() {
         out.push(*mark);
@@ -1664,7 +1887,7 @@ fn render_row(out: &mut String, row: &Row<GridCell>, cols: usize) {
         end -= 1;
     }
     let mut attr = Attr::default();
-    let mut link: Option<(String, String)> = None;
+    let mut link: Option<alacritty_terminal::term::cell::Hyperlink> = None;
     out.push_str("\x1b[0m");
     let mut drift = false;
     for col in 0..end {
@@ -1676,11 +1899,16 @@ fn render_row(out: &mut String, row: &Row<GridCell>, cols: usize) {
             let _ = write!(out, "\x1b[{}G", col + 1);
             drift = false;
         }
-        let cell_link = cell.hyperlink().map(|l| (l.id().to_string(), l.uri().to_string()));
-        if cell_link != link {
+        let cell_link = cell.hyperlink();
+        let link_changed = match (&cell_link, &link) {
+            (None, None) => false,
+            (Some(a), Some(b)) => a.id() != b.id() || a.uri() != b.uri(),
+            _ => true,
+        };
+        if link_changed {
             match &cell_link {
-                Some((id, uri)) => {
-                    let _ = write!(out, "\x1b]8;id={id};{uri}\x1b\\");
+                Some(l) => {
+                    let _ = write!(out, "\x1b]8;id={};{}\x1b\\", l.id(), l.uri());
                 }
                 None => out.push_str("\x1b]8;;\x1b\\"),
             }
@@ -1688,12 +1916,16 @@ fn render_row(out: &mut String, row: &Row<GridCell>, cols: usize) {
         }
         let ours = Attr::of(cell);
         if ours != attr {
-            out.push_str("\x1b[0m");
-            out.push_str(&sgr_string(&ours));
+            let sgr = format_sgr_full(&ours);
+            if sgr.is_empty() {
+                out.push_str("\x1b[0m");
+            } else {
+                out.push_str(sgr.as_str());
+            }
             attr = ours;
         }
         push_cell(out, cell);
-        if !cell.c.is_ascii() {
+        if !cell.c.is_ascii() || cell.zerowidth().is_some_and(|z| !z.is_empty()) {
             drift = true;
         }
     }
@@ -1836,7 +2068,7 @@ fn emit_cells(
         }
         push_cell(out, cell);
         col += if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-        if cell.c.is_ascii() {
+        if cell.c.is_ascii() && cell.zerowidth().is_none_or(<[char]>::is_empty) {
             run = 0;
             exact = true;
         } else {
@@ -2102,6 +2334,11 @@ impl SgrBuf {
     #[inline]
     fn new() -> Self {
         Self { buf: [0; 96], len: 0 }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     #[inline]
@@ -2672,7 +2909,7 @@ mod tests {
                         break;
                     }
                 }
-                let num = |s: &str| s.trim_start_matches('[').trim_end_matches(|c: char| c.is_ascii_alphabetic()).split(';').last().and_then(|n| n.parse::<usize>().ok());
+                let num = |s: &str| s.trim_start_matches('[').trim_end_matches(|c: char| c.is_ascii_alphabetic()).split(';').next_back().and_then(|n| n.parse::<usize>().ok());
                 match seq.chars().last() {
                     Some('H') => {
                         col = num(&seq).map_or(0, |n| n - 1);
@@ -2941,6 +3178,42 @@ mod tests {
         local.feed(b"\x1b[1;1HQ");
         local.feed(&t.render_cell(0, 0));
         assert_eq!(local.screen_line(0), t.screen_line(0));
+    }
+
+    #[test]
+    fn span_restores_osc8_hyperlink_and_mode_changes_disables_mouse_first() {
+        let mut t = Terminal::with_size(20, 2);
+        t.feed(b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ text");
+        let span = t.render_span(0, 0, 10);
+        let text = String::from_utf8_lossy(&span);
+        assert!(text.contains("https://example.com"), "render_span must preserve OSC 8 link");
+        let mut a = Terminal::with_size(20, 2);
+        a.feed(b"\x1b[?1002h");
+        let mut b = Terminal::with_size(20, 2);
+        b.feed(b"\x1b[?1000h");
+        let changes = b.mode_changes(&a).unwrap();
+        let disable_pos = changes.find("?1002l").unwrap();
+        let enable_pos = changes.find("?1000h").unwrap();
+        assert!(disable_pos < enable_pos, "disable must precede enable: {changes:?}");
+    }
+
+    #[test]
+    fn diff_view_from_scrolls_history_without_temporary_terminal() {
+        let mut t = Terminal::with_history(40, 5, 100);
+        for i in 0..30 {
+            t.feed(format!("line-{i:02}\r\n").as_bytes());
+        }
+        let mut shadow = Terminal::with_history(40, 5, 0);
+        shadow.feed(&t.render_view());
+        t.scroll_display(3);
+        let diff1 = t.diff_view_from(&shadow).expect("history view diff");
+        shadow.feed(&diff1);
+        assert!(t.same_display_view(&shadow));
+        t.scroll_display(2);
+        let diff2 = t.diff_view_from(&shadow).expect("incremental history diff");
+        shadow.feed(&diff2);
+        assert!(t.same_display_view(&shadow));
+        assert_eq!(shadow.screen_line(0), "line-21");
     }
 
     #[test]

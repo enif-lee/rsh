@@ -15,6 +15,9 @@
 //! # (quoted, used at the start of a line), ctrl-<key> (used anywhere) or
 //! # none. RSH_ESCAPE_KEY takes precedence.
 //! escape_key: "~"
+//! # An installed client moves to a newer release once a day at most.
+//! # RSH_NO_UPDATE turns it off whatever this says.
+//! auto_update: true
 //! ```
 
 use std::path::Path;
@@ -31,6 +34,8 @@ pub struct Config {
     pub inspect: bool,
     /// The key before rsh's own commands; `None` turns them off.
     pub escape_key: Option<u8>,
+    /// The installed client (`~/.rsh/bin/rsh`) moves to a newer release.
+    pub auto_update: bool,
 }
 
 /// The keys that follow the escape key as commands: as the escape key
@@ -59,11 +64,12 @@ pub fn escape_key_value(key: Option<u8>) -> String {
 }
 
 /// `RSH_ESCAPE_KEY` when it sets the escape key: empty turns it off, one
-/// ASCII character is the key; any other value leaves `escape_key`.
+/// ASCII character is the key (if allowed by `check_escape_key`); any other
+/// value leaves `escape_key`.
 pub fn escape_key_from_env() -> Option<Option<u8>> {
     match std::env::var("RSH_ESCAPE_KEY") {
         Ok(value) if value.is_empty() => Some(None),
-        Ok(value) if value.len() == 1 && value.as_bytes()[0] < 0x80 => Some(Some(value.as_bytes()[0])),
+        Ok(value) if value.len() == 1 && check_escape_key(value.as_bytes()[0]).is_ok() => Some(Some(value.as_bytes()[0])),
         _ => None,
     }
 }
@@ -114,7 +120,7 @@ impl Compress {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { clipboard_read: true, compress: Compress::Always, show_stats: false, inspect: false, escape_key: Some(crate::client::DEFAULT_ESCAPE) }
+        Config { clipboard_read: true, compress: Compress::Always, show_stats: false, inspect: false, escape_key: Some(crate::client::DEFAULT_ESCAPE), auto_update: true }
     }
 }
 
@@ -145,7 +151,13 @@ impl Config {
         let mut lines: Vec<String> = text.lines().map(|line| {
             if line.split_once(':').is_some_and(|(name, _)| name.trim().trim_start_matches('\u{feff}') == key) {
                 found = true;
-                let comment = line.find(" #").map(|at| &line[at..]).unwrap_or("");
+                let comment = line
+                    .find(" #")
+                    .into_iter()
+                    .chain(line.find("\t#"))
+                    .min()
+                    .map(|at| &line[at..])
+                    .unwrap_or("");
                 format!("{key}: {value}{comment}")
             } else { line.to_string() }
         }).collect();
@@ -154,24 +166,38 @@ impl Config {
         Self::parse(&text)?;
         let save = || -> std::io::Result<()> {
             if let Some(parent) = path.parent() { crate::net::private_dir(parent)?; }
-            let tmp = path.with_extension(format!("yaml.{}-{}.tmp", std::process::id(), crate::server::now_ms()));
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            std::fs::rename(tmp, path)
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let tmp = path.with_extension(format!("yaml.{}-{nanos}.tmp", std::process::id()));
+            let res = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+                file.write_all(text.as_bytes())?;
+                file.sync_all()?;
+                std::fs::rename(&tmp, path)
+            })();
+            if res.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            res
         };
         save().map_err(|err| format!("{}: {err}", path.display()))
+    }
+
+    /// Whether `text`, which may not parse (a newer build's settings),
+    /// leaves auto update on: every `auto_update` line in it says `true`.
+    pub fn auto_update_in(text: &str) -> bool {
+        text.strip_prefix('\u{feff}').unwrap_or(text).lines().all(|line| match strip_comment(line).split_once(':') {
+            Some((key, value)) if key.trim() == "auto_update" => value.trim() == "true",
+            _ => true,
+        })
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut config = Self::default();
         let mut seen = Vec::new();
         for (number, line) in text.strip_prefix('\u{feff}').unwrap_or(text).lines().enumerate() {
-            // A comment starts with a `#` at the start or after a space, so
-            // `escape_key: "#" # note` keeps its quoted `#`.
-            let line = match line.match_indices('#').find(|(at, _)| *at == 0 || line[..*at].ends_with(char::is_whitespace)) {
-                Some((at, _)) => &line[..at],
-                None => line,
-            };
+            let line = strip_comment(line);
             if line.trim().is_empty() {
                 continue;
             }
@@ -192,6 +218,7 @@ impl Config {
                 "clipboard_read" => config.clipboard_read = flag()?,
                 "show_stats" => config.show_stats = flag()?,
                 "inspect" => config.inspect = flag()?,
+                "auto_update" => config.auto_update = flag()?,
                 "escape_key" => config.escape_key = parse_escape_key(value).map_err(at)?,
                 "compress" => {
                     config.compress = Compress::from_name(value).ok_or_else(|| at(format!("compress must be adaptive, always or none, not `{value}`")))?;
@@ -200,6 +227,15 @@ impl Config {
             }
         }
         Ok(config)
+    }
+}
+
+/// `line` before its comment: a `#` at the start or after a space, so
+/// `escape_key: "#" # note` keeps its quoted `#`.
+fn strip_comment(line: &str) -> &str {
+    match line.match_indices('#').find(|(at, _)| *at == 0 || line[..*at].ends_with(char::is_whitespace)) {
+        Some((at, _)) => &line[..at],
+        None => line,
     }
 }
 
@@ -254,6 +290,15 @@ mod tests {
         assert!(Config::parse("show_stats: yes").is_err());
         assert!(Config::parse("inspect: true").unwrap().inspect);
         assert!(Config::parse("inspect: yes").is_err());
+        assert!(Config::default().auto_update);
+        assert!(!Config::parse("auto_update: false").unwrap().auto_update);
+        assert!(Config::parse("auto_update: no").is_err());
+        // A config this build cannot parse updates unless it turns updates off.
+        assert!(Config::auto_update_in("newer_setting: 1\n# auto_update: false\n"));
+        assert!(Config::auto_update_in("newer_setting: 1\nauto_update: true # on\n"));
+        assert!(!Config::auto_update_in("newer_setting: 1\nauto_update: false\n"));
+        assert!(!Config::auto_update_in("\u{feff}auto_update: no\n"));
+        assert!(!Config::auto_update_in("auto_update: true\nauto_update: false\n"));
         let off = Config::parse("# mine\n\nclipboard_read: false   # no reads\n").unwrap();
         assert!(!off.clipboard_read);
         assert!(Config::parse("clipboard_read: true").unwrap().clipboard_read);

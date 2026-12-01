@@ -56,20 +56,36 @@ impl AuthStore {
     /// Reads a token file, refusing one that others may read or write: its
     /// tokens are shell access, as an ssh key is.
     pub fn load(path: &Path) -> io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)?.permissions().mode();
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let uid = unsafe { libc::getuid() };
+        if meta.uid() != uid {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("{} is not owned by this user", path.display()),
+            ));
+        }
+        let mode = meta.permissions().mode();
         if mode & 0o077 != 0 {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 format!("{} is accessible by others (mode {:o}); run chmod 600 on it", path.display(), mode & 0o777),
             ));
         }
-        Self::load_any(path)
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(Self::parse_text(&text))
     }
 
     /// Reads a token file whatever its permissions (only to migrate it).
     pub fn load_any(path: &Path) -> io::Result<Self> {
         let text = std::fs::read_to_string(path)?;
+        Ok(Self::parse_text(&text))
+    }
+
+    fn parse_text(text: &str) -> Self {
         let mut store = Self::new();
         for line in text.lines() {
             let line = line.trim();
@@ -84,7 +100,7 @@ impl AuthStore {
                 store.insert_with_port(host, token, port);
             }
         }
-        Ok(store)
+        store
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -99,20 +115,45 @@ impl AuthStore {
             text.push('\n');
         }
         use std::io::Write;
+        use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
         if let Some(parent) = path.parent() {
             private_dir(parent)?;
         }
-        let tmp = path.with_extension("tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut file = std::fs::OpenOptions::new()
+        let lock_path = path.with_extension("lock");
+        let lock = std::fs::OpenOptions::new()
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
+            .open(&lock_path)?;
+        loop {
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = path.with_extension(format!("tmp.{}-{nanos}", std::process::id()));
+        let res = (|| -> io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, path)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 }
 
@@ -146,7 +187,9 @@ impl HostMux {
     /// The host's socket, bound for the address family of `peer`.
     pub fn socket_for(&mut self, host: &str, peer: SocketAddr) -> io::Result<Arc<UdpSocket>> {
         if let Some(sock) = self.sockets.get(host) {
-            return Ok(Arc::clone(sock));
+            if sock.local_addr().is_ok_and(|a| a.is_ipv6() == peer.is_ipv6()) {
+                return Ok(Arc::clone(sock));
+            }
         }
         self.rebind_for(host, peer)
     }
@@ -273,7 +316,7 @@ fn wait_writable(sock: &UdpSocket, waited: &mut Duration) -> bool {
 
 /// How long a request waits for UDP before it tries TCP: half its time,
 /// at most this.
-const UDP_TRY: Duration = Duration::from_secs(3);
+const UDP_TRY: Duration = Duration::from_millis(1200);
 
 /// Over TCP for a server that answered only that way before (while it
 /// still takes TCP connections), else UDP.
@@ -338,7 +381,16 @@ fn request(
             };
             if let Some(packet) = proto::open(key, Dir::ToClient, &buf[..n]) {
                 if accept.contains(&packet.kind) {
-                    return Ok((packet, nonce));
+                    // Replies carrying the request nonce must match this request so
+                    // late replies to an earlier request on a shared socket are skipped.
+                    let nonce_ok = match packet.kind {
+                        KIND_READY | KIND_DENIED | KIND_LIST_REPLY => packet.payload.get(..24) == Some(&nonce[..]),
+                        KIND_ATTACHED => packet.session == id,
+                        _ => true,
+                    };
+                    if nonce_ok {
+                        return Ok((packet, nonce));
+                    }
                 }
             }
         }

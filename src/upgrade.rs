@@ -59,8 +59,24 @@ pub fn pidfile(auth: &Path, port: u16) -> PathBuf {
 /// Records this process, when it (re)started and the binary an upgrade
 /// will exec; an upgrade rewrites it.
 pub fn write_pidfile(path: &Path, exe: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     let started = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    std::fs::write(path, format!("{} {started} {}\n", std::process::id(), exe.display()))
+    let content = format!("{} {started} {}\n", std::process::id(), exe.display());
+    let tmp = path.with_extension(format!("pid.{}-{started}.tmp", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 pub struct Running {
@@ -124,24 +140,127 @@ pub fn own_pids() -> Vec<i32> {
         .unwrap_or_default()
 }
 
+fn is_system_bin_wrapper(token: &str) -> bool {
+    if Path::new(token).is_file() {
+        return true;
+    }
+    matches!(
+        Path::new(token).parent().and_then(|p| p.to_str()),
+        Some("/bin" | "/usr/bin" | "/sbin" | "/usr/sbin" | "/usr/local/bin")
+    )
+}
+
+fn split_single_serve_line(line: &str) -> Option<Vec<String>> {
+    // `ps -o args=` joins argv with spaces, so a binary path containing spaces
+    // like `/Users/foo bar/rsh serve --bind ...` would split wrong on plain
+    // whitespace. Scan every `" serve"` boundary so paths like
+    // `/Users/my server/rsh serve ...` still match at the real subcommand.
+    for (idx, _) in line.match_indices(" serve") {
+        let prefix = &line[..idx];
+        let rest = &line[idx + " serve".len()..];
+        if !rest.is_empty() && !rest.starts_with(' ') {
+            continue;
+        }
+        if rest.split_whitespace().next().is_some_and(|tok| !tok.starts_with('-')) {
+            continue;
+        }
+        let basename = Path::new(prefix).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !basename.starts_with("rsh") || basename.contains(' ') {
+            continue;
+        }
+        let valid_path = if !prefix.contains(' ') || Path::new(prefix).is_file() {
+            true
+        } else {
+            let first = prefix.split_whitespace().next().unwrap_or("");
+            (prefix.starts_with('/') || prefix.starts_with("./"))
+                && !prefix.contains(" -")
+                && !prefix.contains(" /")
+                && !prefix.contains(" ./")
+                && !prefix.contains(" ~")
+                && !prefix.contains(" .")
+                && !prefix.contains('=')
+                && !is_system_bin_wrapper(first)
+        };
+        if valid_path {
+            let mut out = vec![prefix.to_string(), "serve".to_string()];
+            out.extend(rest.split_whitespace().map(str::to_string));
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn split_cmdline(args: &[String]) -> Vec<String> {
+    if args.is_empty() {
+        return Vec::new();
+    }
+    if args.len() > 1 {
+        // On Linux `/proc/<pid>/cmdline`, argv is NUL-separated, so paths with
+        // spaces stay intact in `args[0]`. However, `exec -a "rsh serve ..."`
+        // packs the command and subcommand into `args[0]` itself.
+        if args[1] != "serve" {
+            if let Some(mut out) = split_single_serve_line(args[0].trim()) {
+                out.extend_from_slice(&args[1..]);
+                return out;
+            }
+        }
+        return args.to_vec();
+    }
+    let line = args[0].trim();
+    if line.is_empty() {
+        return Vec::new();
+    }
+    if let Some(out) = split_single_serve_line(line) {
+        return out;
+    }
+    line.split_whitespace().map(str::to_string).collect()
+}
+
+pub fn process_exe(args: &[String]) -> Option<PathBuf> {
+    split_cmdline(args).into_iter().next().map(PathBuf::from)
+}
+
+pub fn serve_authorized(args: &[String]) -> Option<PathBuf> {
+    let words = split_cmdline(args);
+    for (i, w) in words.iter().enumerate() {
+        if let Some(val) = w.strip_prefix("--authorized=") {
+            return Some(PathBuf::from(val));
+        }
+        if w == "--authorized" {
+            if let Some(val) = words.get(i + 1) {
+                return Some(PathBuf::from(val));
+            }
+        }
+    }
+    None
+}
+
 /// True for the command line of an `rsh serve` process itself (not of a
 /// shell or ssh that merely mentions it).
 pub fn is_rsh_serve(args: &[String]) -> bool {
-    let joined = args.join(" ");
-    let mut words = joined.split_whitespace();
-    let program = words.next().map(|w| Path::new(w).file_name().unwrap_or_default().to_string_lossy().into_owned());
-    program.is_some_and(|name| name.starts_with("rsh")) && words.next() == Some("serve")
+    let words = split_cmdline(args);
+    let program = words
+        .first()
+        .and_then(|w| Path::new(w).file_name())
+        .map(|name| name.to_string_lossy().into_owned());
+    program.is_some_and(|name| name.starts_with("rsh"))
+        && words.get(1).map(String::as_str) == Some("serve")
+        && words.get(2).is_none_or(|w| w.starts_with('-'))
 }
 
 /// The port an `rsh serve` command line listens on.
 pub fn serve_port(args: &[String], default: u16) -> u16 {
-    let joined = args.join(" ");
-    let words: Vec<&str> = joined.split_whitespace().collect();
-    words
-        .windows(2)
-        .find(|pair| pair[0] == "--bind")
-        .and_then(|pair| pair[1].rsplit(':').next()?.parse().ok())
-        .unwrap_or(default)
+    let words = split_cmdline(args);
+    let bind = words.iter().enumerate().find_map(|(i, w)| {
+        if let Some(val) = w.strip_prefix("--bind=") {
+            Some(val)
+        } else if w == "--bind" {
+            words.get(i + 1).map(String::as_str)
+        } else {
+            None
+        }
+    });
+    bind.and_then(|addr| addr.rsplit_once(':')?.1.parse().ok()).unwrap_or(default)
 }
 
 /// `--version` of the binary a process runs (on Linux the very file it was
@@ -152,7 +271,7 @@ pub fn process_version(pid: i32, args: &[String]) -> Option<String> {
     let exe = if proc_exe.exists() {
         proc_exe
     } else {
-        PathBuf::from(args.join(" ").split_whitespace().next()?)
+        process_exe(args)?
     };
     let (ok, text) = run_with_timeout(Command::new(exe).arg("--version"), 3)?;
     let line = text.lines().next()?.trim().to_string();
@@ -168,6 +287,15 @@ pub fn run_with_timeout(command: &mut Command, secs: u64) -> Option<(bool, Strin
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    // Drain stdout concurrently so a child that prints more than the OS pipe
+    // buffer cannot deadlock waiting for the parent to call wait().
+    let reader = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(64 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     let status = loop {
         if let Some(status) = child.try_wait().ok()? {
@@ -180,18 +308,17 @@ pub fn run_with_timeout(command: &mut Command, secs: u64) -> Option<(bool, Strin
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    let mut text = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut text);
-    }
+    let text = reader.and_then(|h| h.join().ok()).unwrap_or_default();
     Some((status.success(), text))
 }
 
 fn set_cloexec(fd: i32, on: bool) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
-        let flags = if on { flags | libc::FD_CLOEXEC } else { flags & !libc::FD_CLOEXEC };
-        libc::fcntl(fd, libc::F_SETFD, flags);
+        if flags >= 0 {
+            let flags = if on { flags | libc::FD_CLOEXEC } else { flags & !libc::FD_CLOEXEC };
+            libc::fcntl(fd, libc::F_SETFD, flags);
+        }
     }
 }
 
@@ -296,10 +423,40 @@ mod tests {
     #[test]
     fn serve_command_lines() {
         assert!(is_rsh_serve(&words("/home/dev/.rsh/bin/rsh serve --bind 0.0.0.0:2222")));
+        assert!(is_rsh_serve(&words("/Users/foo bar/rsh serve --bind=[::1]:47500 --authorized=/tmp/a")));
+        assert_eq!(
+            process_exe(&words("/Users/foo bar/rsh serve --bind 0.0.0.0:2222")).as_deref(),
+            Some(Path::new("/Users/foo bar/rsh"))
+        );
+        assert!(is_rsh_serve(&words("/Users/my server/rsh serve --bind 0.0.0.0:2222")));
+        assert_eq!(
+            process_exe(&words("/Users/my server/rsh serve --bind 0.0.0.0:2222")).as_deref(),
+            Some(Path::new("/Users/my server/rsh"))
+        );
+        assert!(is_rsh_serve(&["/opt/my server/rsh".into(), "serve".into(), "--bind".into(), "0.0.0.0:2222".into()]));
+        assert_eq!(
+            process_exe(&["/opt/my server/rsh".into(), "serve".into()]).as_deref(),
+            Some(Path::new("/opt/my server/rsh"))
+        );
         assert!(is_rsh_serve(&["./rsh".into(), "serve".into()]));
+        assert!(is_rsh_serve(&["./rsh serve --bind 0.0.0.0:2222".into(), "-u".into(), "UDP-RECV:2222".into()]));
+        assert_eq!(serve_port(&["./rsh serve --bind 0.0.0.0:47502".into(), "-u".into()], 2222), 47502);
         assert!(!is_rsh_serve(&words("sh -c ssh box rsh serve")), "a shell that mentions it");
+        assert!(!is_rsh_serve(&words("ssh prodbox /home/dev/.rsh/bin/rsh serve --bind 0.0.0.0:2222")), "ssh wrapper must not match");
+        assert!(!is_rsh_serve(&words("/usr/bin/ssh prodbox ~/.rsh/bin/rsh serve --bind 0.0.0.0:2222")), "ssh wrapper with ~/ must not match");
+        assert!(!is_rsh_serve(&words("/usr/bin/ssh prodbox .rsh/bin/rsh serve")), "ssh wrapper with dot-path must not match");
+        assert!(!is_rsh_serve(&words("/usr/bin/env PATH=/bin target/release/rsh serve")), "env wrapper with assignment must not match");
+        assert!(!is_rsh_serve(&words("/usr/bin/caffeinate bin/rsh serve")), "system bin wrapper must not match");
+        assert!(!is_rsh_serve(&words("time /usr/local/bin/rsh serve")), "wrapper command must not match");
+        assert!(!is_rsh_serve(&words("/usr/bin/env /home/dev/.rsh/bin/rsh serve")), "env wrapper must not match");
+        assert!(!is_rsh_serve(&["/opt/rsh serve tools/helper".into(), "--flag".into()]), "unrelated binary under 'rsh serve' dir");
+        assert!(!is_rsh_serve(&words("/opt/rsh serve tools/helper --flag")), "single-line unrelated binary under 'rsh serve' dir");
+        assert!(!is_rsh_serve(&words("/usr/bin/rsh serve upgrade --bind 0.0.0.0:2222")), "serve subcommand is not a daemon");
         assert!(!is_rsh_serve(&words("/usr/bin/rsh ls")));
         assert_eq!(serve_port(&words("rsh serve --bind 127.0.0.1:47500 --auth x"), 2222), 47500);
+        assert_eq!(serve_port(&words("/Users/foo bar/rsh serve --bind=[::1]:47501"), 2222), 47501);
+        assert_eq!(serve_authorized(&words("rsh serve --authorized=/tmp/a")).as_deref(), Some(Path::new("/tmp/a")));
+        assert_eq!(serve_authorized(&words("rsh serve --authorized /tmp/b")).as_deref(), Some(Path::new("/tmp/b")));
         assert_eq!(serve_port(&words("rsh serve"), 2222), 2222);
         let me = process_version(std::process::id() as i32, &[]);
         assert!(me.is_none(), "a test binary is not an rsh: {me:?}");
