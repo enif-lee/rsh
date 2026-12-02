@@ -16,7 +16,7 @@ use alacritty_terminal::grid::{Dimensions, Grid, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell as GridCell, Flags};
 use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{
     self, CharsetIndex, ClearMode, Color as AnsiColor, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
     KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedColor, NamedPrivateMode, PrivateMode, Processor, Rgb,
@@ -26,6 +26,7 @@ use alacritty_terminal::vte::{Params, Parser, Perform};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Lines of history a session keeps: as many as an attaching client gets
@@ -199,27 +200,60 @@ pub(crate) fn scroll_change(current: &[u64], previous: &[u64]) -> Option<(isize,
     scroll_change_with_blank(current, previous, None)
 }
 
-pub(crate) fn scroll_change_with_blank(
+/// Maximum non-overlapping scroll blocks detected per frame.
+pub(crate) const MAX_SCROLL_MOVES: usize = 3;
+
+/// A candidate scroll shift for rows `a..b` taking old rows `a+k..b+k`.
+/// `top..=bottom` is the inclusive DECSTBM region required to execute it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollMove {
+    pub k: isize,
+    pub a: usize,
+    pub b: usize,
+    pub top: usize,
+    pub bottom: usize,
+}
+
+impl ScrollMove {
+    #[inline]
+    pub fn from_shift(k: isize, a: usize, b: usize) -> Self {
+        let (top, bottom) = if k > 0 {
+            (a, b - 1 + k as usize)
+        } else {
+            ((a as isize + k) as usize, b - 1)
+        };
+        Self { k, a, b, top, bottom }
+    }
+}
+
+pub(crate) fn find_scroll_in_range(
     current: &[u64],
     previous: &[u64],
     blank: Option<u64>,
-) -> Option<(isize, usize, usize)> {
-    if current.len() != previous.len() { return None; }
-    let rows = current.len();
-    let mut best = None;
-    let mut best_changed = 0;
-    for k in (1..rows as isize).flat_map(|k| [k, -k]) {
+    lo: usize,
+    hi: usize,
+) -> Option<ScrollMove> {
+    if current.len() != previous.len() || hi > current.len() || hi.saturating_sub(lo) < 3 {
+        return None;
+    }
+    let span = (hi - lo) as isize;
+    let mut best: Option<ScrollMove> = None;
+    let mut best_changed = 0usize;
+    for k in (1..span).flat_map(|k| [k, -k]) {
         let mut start = None;
-        let mut changed = 0;
-        for i in 0..=rows {
+        let mut changed = 0usize;
+        for i in lo..=hi {
             let j = i as isize + k;
-            let same = i < rows && j >= 0 && (j as usize) < rows && current[i] == previous[j as usize];
+            let same = i < hi
+                && j >= lo as isize
+                && (j as usize) < hi
+                && current[i] == previous[j as usize];
             if same {
                 start.get_or_insert(i);
                 changed += usize::from(current[i] != previous[i] && Some(current[i]) != blank);
             } else if let Some(a) = start.take() {
                 if changed >= 2 && changed > best_changed {
-                    best = Some((k, a, i));
+                    best = Some(ScrollMove::from_shift(k, a, i));
                     best_changed = changed;
                 }
                 changed = 0;
@@ -227,6 +261,181 @@ pub(crate) fn scroll_change_with_blank(
         }
     }
     best
+}
+
+#[cfg(test)]
+pub(crate) fn scroll_change_with_blank(
+    current: &[u64],
+    previous: &[u64],
+    blank: Option<u64>,
+) -> Option<(isize, usize, usize)> {
+    find_scroll_in_range(current, previous, blank, 0, current.len()).map(|m| (m.k, m.a, m.b))
+}
+
+struct PartialProfile {
+    left: usize,
+    right: usize,
+    cache: Option<(Vec<u64>, Vec<u64>, u64)>,
+}
+
+/// Detects up to `MAX_SCROLL_MOVES` non-overlapping scroll blocks in `0..rows`.
+/// First tries exact whole-row hashes; in any sub-range where exact matching
+/// finds no scroll (e.g. a moving scrollbar on the right or relative line
+/// numbers on the left), falls back to interior-column hashes so the caller
+/// can scroll the region and patch only the changed edge columns.
+pub(crate) fn find_scroll_moves<'a, FCur, FPrev>(
+    cur_hashes: &[u64],
+    prev_hashes: &[u64],
+    blank_row: &Row<GridCell>,
+    blank_hash: u64,
+    cols: usize,
+    mut cur_row: FCur,
+    mut prev_row: FPrev,
+) -> Vec<ScrollMove>
+where
+    FCur: FnMut(usize) -> &'a Row<GridCell>,
+    FPrev: FnMut(usize) -> &'a Row<GridCell>,
+{
+    let rows = cur_hashes.len();
+    if rows != prev_hashes.len() || rows < 3 {
+        return Vec::new();
+    }
+    // Margin profiles (left_skip, right_skip) for partial-match fallback:
+    // (0, 2) covers right-edge scrollbars/borders; (6, 2) covers left gutter
+    // / relative line numbers plus a right border.
+    let mut profiles = [
+        PartialProfile {
+            left: 0,
+            right: 2,
+            cache: None,
+        },
+        PartialProfile {
+            left: 6,
+            right: 2,
+            cache: None,
+        },
+    ];
+
+    let mut moves = Vec::with_capacity(MAX_SCROLL_MOVES);
+    let mut ranges = vec![(0usize, rows)];
+    while moves.len() < MAX_SCROLL_MOVES {
+        let mut chosen: Option<(usize, ScrollMove)> = None;
+        for (idx, &(lo, hi)) in ranges.iter().enumerate() {
+            if hi.saturating_sub(lo) < 3 {
+                continue;
+            }
+            let mut diff_rows = 0usize;
+            let mut non_blank_diff = 0usize;
+            let mut diff_lo = hi;
+            let mut diff_hi = lo;
+            for r in lo..hi {
+                if cur_hashes[r] != prev_hashes[r] {
+                    diff_rows += 1;
+                    if diff_lo == hi {
+                        diff_lo = r;
+                    }
+                    diff_hi = r + 1;
+                    if cur_hashes[r] != blank_hash {
+                        non_blank_diff += 1;
+                    }
+                }
+            }
+            if diff_rows < 2 {
+                continue;
+            }
+            let exact = find_scroll_in_range(cur_hashes, prev_hashes, Some(blank_hash), lo, hi);
+            let mut best = exact;
+            // Fallback to interior-column hashes only when >= 3 non-blank rows
+            // changed and exact whole-row hashing either missed or only caught
+            // a tiny <=3-row fragment (e.g. a moving scrollbar thumb splitting
+            // a larger scrolled block).
+            let exact_matched = exact.map_or(0, |m| m.b - m.a);
+            if non_blank_diff >= 3
+                && (exact.is_none() || (exact_matched <= 3 && exact_matched + 2 < diff_rows))
+            {
+                for profile in &mut profiles {
+                    let min_cols = profile.left + profile.right + 8;
+                    if cols < min_cols {
+                        continue;
+                    }
+                    // If the excluded margin columns are identical across every
+                    // row in both `cur` and `prev` within `diff_lo..diff_hi`,
+                    // interior hashing cannot discover any match that exact
+                    // hashing missed on those changed rows.
+                    let right_start = cols - profile.right;
+                    let ref_row = cur_row(diff_lo);
+                    let margins_uniform = (diff_lo..diff_hi).all(|r| {
+                        let cr = cur_row(r);
+                        let pr = prev_row(r);
+                        (0..profile.left).all(|c| {
+                            same_cell(&cr[Column(c)], &ref_row[Column(c)])
+                                && same_cell(&pr[Column(c)], &ref_row[Column(c)])
+                        }) && (right_start..cols).all(|c| {
+                            same_cell(&cr[Column(c)], &ref_row[Column(c)])
+                                && same_cell(&pr[Column(c)], &ref_row[Column(c)])
+                        })
+                    });
+                    if margins_uniform {
+                        continue;
+                    }
+                    let (ic, ip, ib) = profile.cache.get_or_insert_with(|| {
+                        let from = profile.left;
+                        let to = cols - profile.right;
+                        let ib = hash_row_range(blank_row, from, to);
+                        let mut ic = vec![ib; rows];
+                        let mut ip = vec![ib; rows];
+                        for r in 0..rows {
+                            if cur_hashes[r] == prev_hashes[r] {
+                                if cur_hashes[r] != blank_hash {
+                                    let h = hash_row_range(cur_row(r), from, to);
+                                    ic[r] = h;
+                                    ip[r] = h;
+                                }
+                            } else {
+                                if cur_hashes[r] != blank_hash {
+                                    ic[r] = hash_row_range(cur_row(r), from, to);
+                                }
+                                if prev_hashes[r] != blank_hash {
+                                    ip[r] = hash_row_range(prev_row(r), from, to);
+                                }
+                            }
+                        }
+                        (ic, ip, ib)
+                    });
+                    if let Some(m) = find_scroll_in_range(ic, ip, Some(*ib), lo, hi) {
+                        let m_len = m.b - m.a;
+                        let best_len = best.map_or(0, |b| b.b - b.a);
+                        let min_gain = if exact.is_some() { 2 } else { 1 };
+                        if m_len >= best_len + min_gain {
+                            best = Some(m);
+                            // Stop hashing further margin profiles once this
+                            // profile already explains almost all changed rows.
+                            if m_len + 4 >= diff_rows {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(m) = best {
+                chosen = Some((idx, m));
+                break;
+            }
+        }
+        let Some((idx, m)) = chosen else {
+            break;
+        };
+        let (lo, hi) = ranges.swap_remove(idx);
+        if m.top.saturating_sub(lo) >= 3 {
+            ranges.push((lo, m.top));
+        }
+        if hi.saturating_sub(m.bottom + 1) >= 3 {
+            ranges.push((m.bottom + 1, hi));
+        }
+        moves.push(m);
+    }
+    moves.sort_by_key(|m| m.top);
+    moves
 }
 
 impl std::hash::Hasher for RowHasher {
@@ -266,12 +475,15 @@ pub(crate) struct RowSnapshot {
     pub line: Arc<Row<GridCell>>,
     pub cols: usize,
     pub hash: u64,
+    /// `(term_id, row_index, row_gen)` when created directly from a `Terminal`'s
+    /// damage-tracked hash cache; lets `snapshot_rows_from` skip cell checks in O(1).
+    pub origin: Option<(u64, usize, u64)>,
 }
 
 impl RowSnapshot {
     pub fn of(line: Row<GridCell>, cols: usize) -> Self {
         let hash = hash_row(&line, cols);
-        Self { line: Arc::new(line), cols, hash }
+        Self { line: Arc::new(line), cols, hash, origin: None }
     }
 
     pub fn blank(cols: usize) -> Self {
@@ -345,11 +557,15 @@ pub(crate) fn same_row_cells(a: &Row<GridCell>, b: &Row<GridCell>, cols: usize) 
     (0..cols).all(|col| same_cell(&a[Column(col)], &b[Column(col)]))
 }
 
-pub(crate) fn hash_row(row: &Row<GridCell>, cols: usize) -> u64 {
+pub(crate) fn hash_row_range(row: &Row<GridCell>, from: usize, to: usize) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = RowHasher(0);
-    for col in 0..cols {
+    for col in from..to {
         let cell = &row[Column(col)];
+        if is_default_blank(cell) {
+            h.write_u64(u64::from(' ' as u32));
+            continue;
+        }
         let ch = cell_char(cell);
         let attr = Attr::of(cell);
         h.write_u64(u64::from(ch) | u64::from(attr.flags) << 32);
@@ -368,6 +584,10 @@ pub(crate) fn hash_row(row: &Row<GridCell>, cols: usize) -> u64 {
         }
     }
     h.finish()
+}
+
+pub(crate) fn hash_row(row: &Row<GridCell>, cols: usize) -> u64 {
+    hash_row_range(row, 0, cols)
 }
 
 impl Cell {
@@ -525,10 +745,34 @@ impl Perform for Probe {
     }
 }
 
+static NEXT_TERM_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct RowHashCache {
+    cols: usize,
+    rows: usize,
+    offset: usize,
+    alt_screen: bool,
+    next_gen: u64,
+    hashes: Vec<u64>,
+    gens: Vec<u64>,
+    dirty: Vec<usize>,
+}
+
+impl RowHashCache {
+    fn invalidate(&mut self) {
+        self.hashes.clear();
+        self.gens.clear();
+        self.dirty.clear();
+    }
+}
+
 pub struct Terminal {
+    id: u64,
     /// In a cell because rendering an alternate screen briefly swaps to the
     /// primary one, which alacritty offers no other way to read.
     term: RefCell<Term<Events>>,
+    hash_cache: RefCell<RowHashCache>,
     parser: Processor,
     events: Events,
     extra: Extra,
@@ -598,7 +842,9 @@ impl Terminal {
         };
         let term = Term::new(config, &TermSize::new(cols, rows), events.clone());
         Terminal {
+            id: NEXT_TERM_ID.fetch_add(1, Ordering::Relaxed),
             term: RefCell::new(term),
+            hash_cache: RefCell::new(RowHashCache::default()),
             parser: Processor::new(),
             events,
             extra: Extra::new(rows),
@@ -627,6 +873,7 @@ impl Terminal {
         }
         self.size = (cols, rows);
         self.term.get_mut().resize(TermSize::new(usize::from(cols.max(2)), usize::from(rows)));
+        self.hash_cache.get_mut().invalidate();
         self.extra.region = (0, usize::from(rows));
         self.extra.kept_alt = None;
     }
@@ -923,21 +1170,131 @@ impl Terminal {
         }).collect()
     }
 
+    /// Synchronizes the per-row hash cache against alacritty's line damage,
+    /// rehashing only damaged rows when geometry, scroll offset and screen
+    /// mode are unchanged.
+    fn sync_row_hashes(&self, term: &mut Term<Events>) {
+        let cols = term.columns();
+        let rows = term.screen_lines();
+        let offset = term.grid().display_offset();
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        let mut cache = self.hash_cache.borrow_mut();
+        let geometry_changed = cache.cols != cols
+            || cache.rows != rows
+            || cache.offset != offset
+            || cache.alt_screen != alt_screen
+            || cache.hashes.len() != rows
+            || cache.gens.len() != rows;
+        let off = offset as i32;
+        if geometry_changed {
+            cache.next_gen = cache.next_gen.wrapping_add(1).max(1);
+            let gen = cache.next_gen;
+            cache.cols = cols;
+            cache.rows = rows;
+            cache.offset = offset;
+            cache.alt_screen = alt_screen;
+            cache.hashes.resize(rows, 0);
+            cache.gens.resize(rows, gen);
+            {
+                let grid = term.grid();
+                for r in 0..rows {
+                    cache.hashes[r] = hash_row(&grid[Line(r as i32 - off)], cols);
+                    cache.gens[r] = gen;
+                }
+            }
+            term.reset_damage();
+            return;
+        }
+        let mut full = false;
+        cache.dirty.clear();
+        match term.damage() {
+            TermDamage::Full => full = true,
+            TermDamage::Partial(iter) => {
+                for bounds in iter {
+                    if bounds.line < rows {
+                        cache.dirty.push(bounds.line);
+                    }
+                }
+            }
+        }
+        if full {
+            cache.next_gen = cache.next_gen.wrapping_add(1).max(1);
+            let gen = cache.next_gen;
+            let grid = term.grid();
+            for r in 0..rows {
+                cache.hashes[r] = hash_row(&grid[Line(r as i32 - off)], cols);
+                cache.gens[r] = gen;
+            }
+        } else if !cache.dirty.is_empty() {
+            cache.next_gen = cache.next_gen.wrapping_add(1).max(1);
+            let gen = cache.next_gen;
+            let grid = term.grid();
+            for idx in 0..cache.dirty.len() {
+                let r = cache.dirty[idx];
+                cache.hashes[r] = hash_row(&grid[Line(r as i32 - off)], cols);
+                cache.gens[r] = gen;
+            }
+        }
+        term.reset_damage();
+    }
+
     pub(crate) fn snapshot_rows_from(&self, previous: &[RowSnapshot]) -> Vec<RowSnapshot> {
-        let term = self.term.borrow();
+        let mut term = self.term.borrow_mut();
+        self.sync_row_hashes(&mut term);
+        let cache = self.hash_cache.borrow();
         let grid = term.grid();
         let cols = term.columns();
         let offset = grid.display_offset() as i32;
         (0..grid.screen_lines())
             .map(|row| {
+                let hash = cache.hashes[row];
+                let origin = Some((self.id, row, cache.gens[row]));
+                if let Some(prev) = previous.get(row) {
+                    if prev.cols == cols && prev.origin == origin {
+                        return prev.clone();
+                    }
+                    let line = &grid[Line(row as i32 - offset)];
+                    if prev.cols == cols && prev.hash == hash && same_row_cells(line, &prev.line, cols) {
+                        return RowSnapshot { line: Arc::clone(&prev.line), cols, hash, origin };
+                    }
+                    return RowSnapshot { line: Arc::new(line.clone()), cols, hash, origin };
+                }
                 let line = &grid[Line(row as i32 - offset)];
+                RowSnapshot { line: Arc::new(line.clone()), cols, hash, origin }
+            })
+            .collect()
+    }
+
+    /// Snapshot of the live screen (`Line(0..rows)`, ignoring any history
+    /// `display_offset()`). Reuses `hash_cache` and `origin` in O(1) when
+    /// `display_offset() == 0`.
+    fn snapshot_live_rows_from(&self, previous: &[RowSnapshot]) -> Vec<RowSnapshot> {
+        if self.display_offset() == 0 {
+            return self.snapshot_rows_from(previous);
+        }
+        let term = self.term.borrow();
+        let grid = term.grid();
+        let cols = term.columns();
+        (0..grid.screen_lines())
+            .map(|row| {
+                let line = &grid[Line(row as i32)];
                 let hash = hash_row(line, cols);
                 if let Some(prev) = previous.get(row) {
                     if prev.cols == cols && prev.hash == hash && same_row_cells(line, &prev.line, cols) {
-                        return prev.clone();
+                        return RowSnapshot {
+                            line: Arc::clone(&prev.line),
+                            cols,
+                            hash,
+                            origin: None,
+                        };
                     }
                 }
-                RowSnapshot { line: Arc::new(line.clone()), cols, hash }
+                RowSnapshot {
+                    line: Arc::new(line.clone()),
+                    cols,
+                    hash,
+                    origin: None,
+                }
             })
             .collect()
     }
@@ -1109,6 +1466,7 @@ impl Terminal {
     /// screen is in use: the history is the primary's).
     pub fn trim(&mut self) -> bool {
         self.pass = Vec::new();
+        self.hash_cache.get_mut().invalidate();
         let term = self.term.get_mut();
         if term.mode().contains(TermMode::ALT_SCREEN) || term.grid().display_offset() > 0 {
             return false;
@@ -1296,14 +1654,19 @@ impl Terminal {
         out
     }
 
-    /// What sets the modes of `prev` to these, other than origin and insert
-    /// mode; None for a change only a repaint makes (the kitty keyboard
-    /// stack, modifyOtherKeys).
-    fn mode_changes(&self, prev: &Terminal) -> Option<String> {
-        if self.kitty_flags() != prev.kitty_flags() || self.extra.modify_other_keys != prev.extra.modify_other_keys {
+    fn mode_changes_from(
+        &self,
+        was: TermMode,
+        prev_extra_modes: &[u16],
+        prev_alt_scroll: bool,
+        prev_kitty_flags: u8,
+        prev_modify_other_keys: Option<u8>,
+        prev_cursor_style: u8,
+    ) -> Option<String> {
+        if self.kitty_flags() != prev_kitty_flags || self.extra.modify_other_keys != prev_modify_other_keys {
             return None;
         }
-        let (now, was) = (self.mode(), prev.mode());
+        let now = self.mode();
         let mut out = String::new();
         let mut private = |on: bool, before: bool, number: u16| {
             if on != before {
@@ -1330,7 +1693,7 @@ impl Terminal {
                 private(false, true, number);
             }
         }
-        for number in &prev.extra.modes {
+        for number in prev_extra_modes {
             if !self.extra.modes.contains(number) {
                 private(false, true, *number);
             }
@@ -1341,21 +1704,35 @@ impl Terminal {
             }
         }
         for number in &self.extra.modes {
-            if !prev.extra.modes.contains(number) {
+            if !prev_extra_modes.contains(number) {
                 private(true, false, *number);
             }
         }
-        private(self.extra.alternate_scroll, prev.extra.alternate_scroll, 1007);
+        private(self.extra.alternate_scroll, prev_alt_scroll, 1007);
         if now.contains(TermMode::LINE_FEED_NEW_LINE) != was.contains(TermMode::LINE_FEED_NEW_LINE) {
             out.push_str(if now.contains(TermMode::LINE_FEED_NEW_LINE) { "\x1b[20h" } else { "\x1b[20l" });
         }
         if now.contains(TermMode::APP_KEYPAD) != was.contains(TermMode::APP_KEYPAD) {
             out.push_str(if now.contains(TermMode::APP_KEYPAD) { "\x1b=" } else { "\x1b>" });
         }
-        if self.extra.cursor_style != prev.extra.cursor_style {
+        if self.extra.cursor_style != prev_cursor_style {
             let _ = write!(out, "\x1b[{} q", self.extra.cursor_style);
         }
         Some(out)
+    }
+
+    /// What sets the modes of `prev` to these, other than origin and insert
+    /// mode; None for a change only a repaint makes (the kitty keyboard
+    /// stack, modifyOtherKeys).
+    fn mode_changes(&self, prev: &Terminal) -> Option<String> {
+        self.mode_changes_from(
+            prev.mode(),
+            &prev.extra.modes,
+            prev.extra.alternate_scroll,
+            prev.kitty_flags(),
+            prev.extra.modify_other_keys,
+            prev.extra.cursor_style,
+        )
     }
 
     /// Whether `other` shows the same screen: cells, cursor, region, modes.
@@ -1373,6 +1750,7 @@ impl Terminal {
     /// The state a managed viewer needs. Hidden cursor/pen/region changes
     /// stay on the server; the next visible update restores their latest
     /// values before any later text is drawn.
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn same_view(&self, other: &Terminal) -> bool {
         self.size() == other.size()
             && self.alt_screen() == other.alt_screen()
@@ -1384,6 +1762,7 @@ impl Terminal {
 
     /// Whether `other` matches what `self` currently displays, including when
     /// `self` is scrolled back into history (`display_offset() > 0`).
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn same_display_view(&self, other: &Terminal) -> bool {
         let offset = self.display_offset();
         if offset == 0 {
@@ -1405,6 +1784,7 @@ impl Terminal {
         rows_match && self.view_modes_match(other)
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn view_modes_match(&self, other: &Terminal) -> bool {
         let (a, b) = (self.mode(), other.mode());
         let mask = TermMode::APP_CURSOR
@@ -1427,69 +1807,52 @@ impl Terminal {
 
     /// Like `diff_from`, but diffs the currently visible viewport directly when
     /// `display_offset() > 0` without allocating a temporary projected Terminal.
+    #[cfg(test)]
     pub(crate) fn diff_view_from(&self, prev: &Terminal) -> Option<Vec<u8>> {
+        let mut scratch = DiffScratch::default();
+        self.diff_view_from_parts(prev, &mut scratch)
+    }
+
+    #[cfg(test)]
+    fn diff_view_from_parts(&self, prev: &Terminal, scratch: &mut DiffScratch) -> Option<Vec<u8>> {
         let offset = self.display_offset();
         if offset == 0 {
-            return self.diff_from(prev);
+            return self.diff_from_with(prev, scratch);
         }
         if self.size() != prev.size() || prev.alt_screen() {
             return None;
         }
         let modes = self.mode_changes(prev)?;
-        let (now_term, was_term) = (self.term.borrow(), prev.term.borrow());
-        let (cols, rows) = (now_term.columns(), now_term.screen_lines());
-        let off = offset as i32;
-        let hc: Vec<u64> = (0..rows).map(|r| hash_row(&now_term.grid()[Line(r as i32 - off)], cols)).collect();
-        let ho: Vec<u64> = (0..rows).map(|r| hash_row(&was_term.grid()[Line(r as i32)], cols)).collect();
-        let diff_body = |old_rows: &[(&Row<GridCell>, u64)], mut pen: Attr| -> String {
-            let mut body = String::new();
-            for (row, &(old_line, old_hash)) in old_rows.iter().enumerate() {
-                let cur_line = &now_term.grid()[Line(row as i32 - off)];
-                if hc[row] == old_hash && same_row_cells(cur_line, old_line, cols) {
-                    continue;
-                }
-                if let Some(plan) = plan_row_diff(row, cur_line, Some(old_line), cols, pen) {
-                    body.push_str(&plan.bytes);
-                    pen = plan.pen;
-                }
-            }
-            body
-        };
-        let blank = Row::new(cols);
-        let blank_hash = hash_row(&blank, cols);
-        let plain_refs: Vec<(&Row<GridCell>, u64)> = (0..rows)
-            .map(|r| (&was_term.grid()[Line(r as i32)], ho[r]))
-            .collect();
-        let mut best_body = diff_body(&plain_refs, Attr::default());
-        if let Some((k, a, b)) = scroll_change_with_blank(&hc, &ho, Some(blank_hash)) {
-            let (top, bottom) = if k > 0 { (a, b - 1 + k as usize) } else { ((a as isize + k) as usize, b - 1) };
-            let n = k.unsigned_abs();
-            let mut candidate = String::new();
-            let _ = write!(
-                candidate,
-                "\x1b[{};{}r\x1b[{};1H\x1b[{}{}\x1b[r",
-                top + 1,
-                bottom + 1,
-                top + 1,
-                n,
-                if k > 0 { 'S' } else { 'T' }
+        let (cols, rows, best_body, _scroll_used) = if std::ptr::eq(self, prev) {
+            let term = self.term.borrow();
+            (term.columns(), term.screen_lines(), String::new(), false)
+        } else {
+            let mut now_term = self.term.borrow_mut();
+            let mut was_term = prev.term.borrow_mut();
+            self.sync_row_hashes(&mut now_term);
+            let hc_cache = self.hash_cache.borrow();
+            let (cols, rows) = (now_term.columns(), now_term.screen_lines());
+            let off = offset as i32;
+            let ho_owned: Option<Vec<u64>> = if was_term.grid().display_offset() == 0 {
+                prev.sync_row_hashes(&mut was_term);
+                None
+            } else {
+                Some((0..rows).map(|r| hash_row(&was_term.grid()[Line(r as i32)], cols)).collect())
+            };
+            let ho_cache = prev.hash_cache.borrow();
+            let ho: &[u64] = ho_owned.as_deref().unwrap_or(&ho_cache.hashes);
+            let (body, scroll_used) = diff_body_rows(
+                rows,
+                cols,
+                &hc_cache.hashes,
+                ho,
+                |r| &now_term.grid()[Line(r as i32 - off)],
+                |r| &was_term.grid()[Line(r as i32)],
+                scratch,
             );
-            let mut moved_refs = plain_refs;
-            let region = moved_refs[top..=bottom].to_vec();
-            for (i, slot) in moved_refs[top..=bottom].iter_mut().enumerate() {
-                let from = i as isize + k;
-                *slot = if from >= 0 && (from as usize) < region.len() {
-                    region[from as usize]
-                } else {
-                    (&blank, blank_hash)
-                };
-            }
-            candidate.push_str(&diff_body(&moved_refs, Attr::default()));
-            if candidate.len() < best_body.len() {
-                best_body = candidate;
-            }
-        }
-        drop((now_term, was_term));
+            (cols, rows, body, scroll_used)
+        };
+        let _ = (cols, rows);
         let mut out = String::from("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[?6l\x1b[4l\x1b[?7l");
         out.push_str(&best_body);
         out.push_str(&modes);
@@ -1509,100 +1872,189 @@ impl Terminal {
     }
 
     /// Bytes that turn `prev` (the screen a terminal shows) into this one:
-    /// a block of rows scrolled where that saves wire bytes, changed cell
-    /// runs or whole-row/EL updates per modified row, then region, title and
-    /// cursor. None when only a repaint will do (a size, alternate screen or
-    /// mode-stack change).
+    /// non-overlapping scrolled blocks (including partial-match scrollbars /
+    /// gutters) where that saves wire bytes, changed cell runs or whole-row/EL
+    /// /ICH/DCH/ECH updates per modified row, optional ED clear, then region,
+    /// title and cursor. None when only a repaint will do (a size, alternate
+    /// screen or mode-stack change).
     pub fn diff_from(&self, prev: &Terminal) -> Option<Vec<u8>> {
+        let mut scratch = DiffScratch::default();
+        self.diff_from_with(prev, &mut scratch)
+    }
+
+    fn diff_from_with(&self, prev: &Terminal, scratch: &mut DiffScratch) -> Option<Vec<u8>> {
         if self.size() != prev.size() || self.alt_screen() != prev.alt_screen() {
             return None;
         }
         let modes = self.mode_changes(prev)?;
-        let (now_term, was_term) = (self.term.borrow(), prev.term.borrow());
-        let (cols, rows) = (now_term.columns(), now_term.screen_lines());
-        // Row hashes filter unchanged rows up front and feed scroll detection
-        // without allocating per-cell vectors across the whole screen.
-        let hc: Vec<u64> = (0..rows).map(|r| hash_row(&now_term.grid()[Line(r as i32)], cols)).collect();
-        let ho: Vec<u64> = (0..rows).map(|r| hash_row(&was_term.grid()[Line(r as i32)], cols)).collect();
-        let diff_body = |old_rows: &[(&Row<GridCell>, u64)], mut pen: Attr| -> String {
-            let mut body = String::new();
-            for (row, &(old_line, old_hash)) in old_rows.iter().enumerate() {
-                let cur_line = &now_term.grid()[Line(row as i32)];
-                if hc[row] == old_hash && same_row_cells(cur_line, old_line, cols) {
-                    continue;
-                }
-                if let Some(plan) = plan_row_diff(row, cur_line, Some(old_line), cols, pen) {
-                    body.push_str(&plan.bytes);
-                    pen = plan.pen;
-                }
+        let (rows, best_body, scroll_used) = if std::ptr::eq(self, prev) {
+            (self.term.borrow().screen_lines(), String::new(), false)
+        } else {
+            let mut now_term = self.term.borrow_mut();
+            let mut was_term = prev.term.borrow_mut();
+            let (cols, rows) = (now_term.columns(), now_term.screen_lines());
+            let hc_owned: Option<Vec<u64>> = if now_term.grid().display_offset() == 0 {
+                self.sync_row_hashes(&mut now_term);
+                None
+            } else {
+                Some((0..rows).map(|r| hash_row(&now_term.grid()[Line(r as i32)], cols)).collect())
+            };
+            let ho_owned: Option<Vec<u64>> = if was_term.grid().display_offset() == 0 {
+                prev.sync_row_hashes(&mut was_term);
+                None
+            } else {
+                Some((0..rows).map(|r| hash_row(&was_term.grid()[Line(r as i32)], cols)).collect())
+            };
+            let hc_cache = self.hash_cache.borrow();
+            let ho_cache = prev.hash_cache.borrow();
+            let hc: &[u64] = hc_owned.as_deref().unwrap_or(&hc_cache.hashes);
+            let ho: &[u64] = ho_owned.as_deref().unwrap_or(&ho_cache.hashes);
+            let (body, scroll_used) = diff_body_rows(
+                rows,
+                cols,
+                hc,
+                ho,
+                |r| &now_term.grid()[Line(r as i32)],
+                |r| &was_term.grid()[Line(r as i32)],
+                scratch,
+            );
+            (rows, body, scroll_used)
+        };
+        let prev_region = prev.extra.region;
+        let prev_ground = prev.at_ground();
+        let prev_title = prev.title();
+        Some(self.wrap_live_diff(
+            &best_body,
+            scroll_used,
+            rows,
+            &modes,
+            PrevLiveMeta {
+                region: prev_region,
+                at_ground: prev_ground,
+                title: &prev_title,
+            },
+        ))
+    }
+
+    /// Diffs the live screen (`display_offset() == 0`) against a lightweight
+    /// `ScreenSnapshot` without maintaining or re-parsing a shadow `Terminal`.
+    pub(crate) fn diff_from_snapshot(&self, prev: &ScreenSnapshot, scratch: &mut DiffScratch) -> Option<Vec<u8>> {
+        if self.size() != prev.size || self.alt_screen() != prev.alt_screen {
+            return None;
+        }
+        let modes = self.mode_changes_from(
+            prev.mode,
+            &prev.extra_modes,
+            prev.alternate_scroll,
+            prev.kitty_flags,
+            prev.modify_other_keys,
+            prev.cursor_style,
+        )?;
+        let (rows, best_body, scroll_used) = {
+            let mut now_term = self.term.borrow_mut();
+            let (cols, rows) = (now_term.columns(), now_term.screen_lines());
+            if prev.rows.len() != rows || prev.cols != cols {
+                return None;
             }
+            let hc_owned: Option<Vec<u64>> = if now_term.grid().display_offset() == 0 {
+                self.sync_row_hashes(&mut now_term);
+                None
+            } else {
+                Some((0..rows).map(|r| hash_row(&now_term.grid()[Line(r as i32)], cols)).collect())
+            };
+            let hc_cache = self.hash_cache.borrow();
+            let hc: &[u64] = hc_owned.as_deref().unwrap_or(&hc_cache.hashes);
+            let ho: Vec<u64> = prev.rows.iter().map(|r| r.hash).collect();
+            let (body, scroll_used) = diff_body_rows(
+                rows,
+                cols,
+                hc,
+                &ho,
+                |r| &now_term.grid()[Line(r as i32)],
+                |r| &prev.rows[r].line,
+                scratch,
+            );
+            (rows, body, scroll_used)
+        };
+        Some(self.wrap_live_diff(
+            &best_body,
+            scroll_used,
+            rows,
+            &modes,
+            PrevLiveMeta {
+                region: prev.region,
+                at_ground: prev.at_ground,
+                title: &prev.title,
+            },
+        ))
+    }
+
+    /// Diffs the currently displayed view (live or scrolled back into history)
+    /// against a lightweight `ScreenSnapshot`.
+    pub(crate) fn diff_view_from_snapshot(&self, prev: &ScreenSnapshot, scratch: &mut DiffScratch) -> Option<Vec<u8>> {
+        let offset = self.display_offset();
+        if offset == 0 {
+            return self.diff_from_snapshot(prev, scratch);
+        }
+        if self.size() != prev.size || prev.alt_screen {
+            return None;
+        }
+        let modes = self.mode_changes_from(
+            prev.mode,
+            &prev.extra_modes,
+            prev.alternate_scroll,
+            prev.kitty_flags,
+            prev.modify_other_keys,
+            prev.cursor_style,
+        )?;
+        let best_body = {
+            let mut now_term = self.term.borrow_mut();
+            self.sync_row_hashes(&mut now_term);
+            let hc_cache = self.hash_cache.borrow();
+            let (cols, rows) = (now_term.columns(), now_term.screen_lines());
+            if prev.rows.len() != rows || prev.cols != cols {
+                return None;
+            }
+            let off = offset as i32;
+            let ho: Vec<u64> = prev.rows.iter().map(|r| r.hash).collect();
+            let (body, _scroll_used) = diff_body_rows(
+                rows,
+                cols,
+                &hc_cache.hashes,
+                &ho,
+                |r| &now_term.grid()[Line(r as i32 - off)],
+                |r| &prev.rows[r].line,
+                scratch,
+            );
             body
         };
-        let blank = Row::new(cols);
-        let blank_hash = hash_row(&blank, cols);
-        let plain_refs: Vec<(&Row<GridCell>, u64)> = (0..rows)
-            .map(|r| (&was_term.grid()[Line(r as i32)], ho[r]))
-            .collect();
-        let mut best_body = diff_body(&plain_refs, Attr::default());
-        let mut scroll_used = false;
-        if let Some((k, a, b)) = scroll_change_with_blank(&hc, &ho, Some(blank_hash)) {
-            // Rows a..b take old rows a+k..b+k: scroll the region only when
-            // the control sequence + remaining cell diffs beat in-place diffs.
-            let (top, bottom) = if k > 0 { (a, b - 1 + k as usize) } else { ((a as isize + k) as usize, b - 1) };
-            let n = k.unsigned_abs();
-            let mut candidate = String::new();
-            let _ = write!(
-                candidate,
-                "\x1b[{};{}r\x1b[{};1H\x1b[{}{}\x1b[r",
-                top + 1,
-                bottom + 1,
-                top + 1,
-                n,
-                if k > 0 { 'S' } else { 'T' }
-            );
-            let mut moved_refs = plain_refs;
-            let region = moved_refs[top..=bottom].to_vec();
-            for (offset, slot) in moved_refs[top..=bottom].iter_mut().enumerate() {
-                let from = offset as isize + k;
-                *slot = if from >= 0 && (from as usize) < region.len() {
-                    region[from as usize]
-                } else {
-                    (&blank, blank_hash)
-                };
-            }
-            candidate.push_str(&diff_body(&moved_refs, Attr::default()));
-            if candidate.len() < best_body.len() {
-                best_body = candidate;
-                scroll_used = true;
-            }
+        let mut out = String::from("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[?6l\x1b[4l\x1b[?7l");
+        out.push_str(&best_body);
+        out.push_str(&modes);
+        if !prev.title.is_empty() {
+            out.push_str("\x1b]2;\x07");
         }
-        let newly_blank = (0..rows)
-            .filter(|&r| {
-                hc[r] == blank_hash
-                    && ho[r] != blank_hash
-                    && row_content_end(&now_term.grid()[Line(r as i32)], cols) == 0
-            })
-            .count();
-        let total_blank = hc.iter().filter(|&&h| h == blank_hash).count();
-        if best_body.len() > 6 && newly_blank >= 2 && total_blank * 2 >= rows {
-            let blank_refs = vec![(&blank, blank_hash); rows];
-            let mut cleared = String::from("\x1b[H\x1b[J");
-            cleared.push_str(&diff_body(&blank_refs, Attr::default()));
-            if cleared.len() < best_body.len() {
-                best_body = cleared;
-                scroll_used = false;
-            }
-        }
-        drop((now_term, was_term));
+        out.push_str("\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?25l\x1b[?2026l");
+        Some(out.into_bytes())
+    }
+
+    fn wrap_live_diff(
+        &self,
+        best_body: &str,
+        scroll_used: bool,
+        rows: usize,
+        modes: &str,
+        prev: PrevLiveMeta<'_>,
+    ) -> Vec<u8> {
         // Autowrap off too while drawing: a terminal that draws a run of
         // non-ASCII cells wider than here (`WIDE_RUN`) must not wrap or
         // scroll with it at the right edge.
         let mut out = String::from("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[?6l\x1b[4l\x1b[?7l");
-        out.push_str(&best_body);
+        out.push_str(best_body);
         let (top, bottom) = self.extra.region;
         if top != 0 || bottom != rows {
             let _ = write!(out, "\x1b[{};{}r", top + 1, bottom);
-        } else if !scroll_used && (prev.extra.region != (0, rows) || !prev.at_ground()) {
+        } else if !scroll_used && (prev.region != (0, rows) || !prev.at_ground) {
             out.push_str("\x1b[r");
         }
         // Origin, insert mode and autowrap were turned off to draw; the
@@ -1618,14 +2070,14 @@ impl Terminal {
         if mode.contains(TermMode::INSERT) {
             out.push_str("\x1b[4h");
         }
-        out.push_str(&modes);
+        out.push_str(modes);
         let title: String = self.title().chars().take(1024).collect();
-        if !title.chars().eq(prev.title().chars().take(1024)) {
+        if !title.chars().eq(prev.title.chars().take(1024)) {
             let _ = write!(out, "\x1b]2;{title}\x07");
         }
         out.push_str(&String::from_utf8_lossy(&self.cursor_sequence()));
         out.push_str("\x1b[?2026l");
-        Some(out.into_bytes())
+        out.into_bytes()
     }
 
     /// Repaints columns `from..to` of one row as the program left them,
@@ -1802,6 +2254,592 @@ impl Terminal {
     }
 }
 
+/// Lightweight server-side shadow of what the client currently displays.
+/// Replaces keeping and re-parsing a full shadow `Terminal` on every frame in
+/// release builds while retaining an exact `Terminal` oracle under
+/// `#[cfg(debug_assertions)]` to self-check every generated diff.
+pub(crate) struct ScreenSnapshot {
+    size: (u16, u16),
+    cols: usize,
+    rows: Vec<RowSnapshot>,
+    alt_screen: bool,
+    cursor: (usize, usize),
+    cursor_visible: bool,
+    pending_wrap: bool,
+    region: (usize, usize),
+    mode: TermMode,
+    extra_modes: Vec<u16>,
+    alternate_scroll: bool,
+    kitty_flags: u8,
+    kitty_used: bool,
+    modify_other_keys: Option<u8>,
+    cursor_style: u8,
+    title: String,
+    at_ground: bool,
+    #[cfg(debug_assertions)]
+    oracle: Option<Terminal>,
+}
+
+impl ScreenSnapshot {
+    /// Empty snapshot of a blank terminal of `(cols, rows)` (for tests).
+    #[cfg(test)]
+    pub(crate) fn empty(cols: u16, rows: u16) -> Self {
+        let term = Terminal::with_history(cols, rows, 0);
+        Self::from_live(&term)
+    }
+
+    /// Snapshot of `term`'s live screen (`display_offset() == 0`).
+    pub(crate) fn from_live(term: &Terminal) -> Self {
+        #[cfg(debug_assertions)]
+        let oracle = {
+            let mut o = Terminal::with_history(term.size().0, term.size().1, 0);
+            o.feed(&term.render(0));
+            Some(o)
+        };
+        Self::from_live_with_oracle(
+            term,
+            #[cfg(debug_assertions)]
+            oracle,
+        )
+    }
+
+    fn from_live_with_oracle(
+        term: &Terminal,
+        #[cfg(debug_assertions)] oracle: Option<Terminal>,
+    ) -> Self {
+        let rows = term.snapshot_live_rows_from(&[]);
+        let cols = usize::from(term.size().0.max(2));
+        let pending_wrap = term.term.borrow().grid().cursor.input_needs_wrap;
+        Self {
+            size: term.size(),
+            cols,
+            rows,
+            alt_screen: term.alt_screen(),
+            cursor: term.cursor(),
+            cursor_visible: term.cursor_visible(),
+            pending_wrap,
+            region: term.scroll_region(),
+            mode: term.mode(),
+            extra_modes: term.extra.modes.clone(),
+            alternate_scroll: term.extra.alternate_scroll,
+            kitty_flags: term.kitty_flags(),
+            kitty_used: term.extra.kitty_used,
+            modify_other_keys: term.extra.modify_other_keys,
+            cursor_style: term.extra.cursor_style,
+            title: term.title().chars().take(1024).collect(),
+            at_ground: term.at_ground(),
+            #[cfg(debug_assertions)]
+            oracle,
+        }
+    }
+
+    /// Snapshot matching what `term.render_view()` (when `display_offset() > 0`)
+    /// or `term.render(0)` (when `display_offset() == 0`) shows on the client.
+    pub(crate) fn from_display_view(term: &Terminal) -> Self {
+        if term.display_offset() == 0 {
+            return Self::from_live(term);
+        }
+        let rows = term.snapshot_rows_from(&[]);
+        let cols = usize::from(term.size().0.max(2));
+        let screen_rows = rows.len();
+        let masked_mode = term.mode()
+            & !(TermMode::LINE_WRAP | TermMode::ORIGIN | TermMode::INSERT | TermMode::SHOW_CURSOR | TermMode::ALT_SCREEN);
+        #[cfg(debug_assertions)]
+        let oracle = {
+            let mut o = Terminal::with_history(term.size().0, term.size().1, 0);
+            o.feed(&term.render_view());
+            Some(o)
+        };
+        Self {
+            size: term.size(),
+            cols,
+            rows,
+            alt_screen: false,
+            cursor: (0, 0),
+            cursor_visible: false,
+            pending_wrap: false,
+            region: (0, screen_rows),
+            mode: masked_mode,
+            extra_modes: term.extra.modes.clone(),
+            alternate_scroll: term.extra.alternate_scroll,
+            kitty_flags: term.kitty_flags(),
+            kitty_used: term.extra.kitty_used,
+            modify_other_keys: term.extra.modify_other_keys,
+            cursor_style: term.extra.cursor_style,
+            title: String::new(),
+            at_ground: true,
+            #[cfg(debug_assertions)]
+            oracle,
+        }
+    }
+
+    /// Restores a snapshot from previously rendered state (live handoff only).
+    pub(crate) fn from_rendered(cols: u16, rows: u16, bytes: &[u8]) -> Self {
+        let mut tmp = Terminal::with_history(cols, rows, 0);
+        tmp.feed(bytes);
+        #[cfg(debug_assertions)]
+        let mut snap = Self::from_live_with_oracle(&tmp, None);
+        #[cfg(not(debug_assertions))]
+        let snap = Self::from_live_with_oracle(&tmp);
+        #[cfg(debug_assertions)]
+        {
+            snap.oracle = Some(tmp);
+        }
+        snap
+    }
+
+    /// Updates this snapshot in place from `term`'s live screen, reusing
+    /// unchanged `RowSnapshot` arcs in O(1) without VTE parsing.
+    pub(crate) fn update_live(&mut self, term: &Terminal) {
+        self.rows = term.snapshot_live_rows_from(&self.rows);
+        self.size = term.size();
+        self.cols = usize::from(self.size.0.max(2));
+        self.alt_screen = term.alt_screen();
+        self.cursor = term.cursor();
+        self.cursor_visible = term.cursor_visible();
+        self.pending_wrap = term.term.borrow().grid().cursor.input_needs_wrap;
+        self.region = term.scroll_region();
+        self.mode = term.mode();
+        self.extra_modes.clone_from(&term.extra.modes);
+        self.alternate_scroll = term.extra.alternate_scroll;
+        self.kitty_flags = term.kitty_flags();
+        self.kitty_used = term.extra.kitty_used;
+        self.modify_other_keys = term.extra.modify_other_keys;
+        self.cursor_style = term.extra.cursor_style;
+        self.title.clear();
+        self.title.extend(term.title().chars().take(1024));
+        self.at_ground = term.at_ground();
+    }
+
+    /// Updates this snapshot in place from `term`'s current display view
+    /// (live or scrolled back into history) without VTE parsing.
+    pub(crate) fn update_display_view(&mut self, term: &Terminal) {
+        if term.display_offset() == 0 {
+            self.update_live(term);
+            return;
+        }
+        self.rows = term.snapshot_rows_from(&self.rows);
+        self.size = term.size();
+        self.cols = usize::from(self.size.0.max(2));
+        self.alt_screen = false;
+        self.cursor = (0, 0);
+        self.cursor_visible = false;
+        self.pending_wrap = false;
+        self.region = (0, self.rows.len());
+        self.mode = term.mode()
+            & !(TermMode::LINE_WRAP | TermMode::ORIGIN | TermMode::INSERT | TermMode::SHOW_CURSOR | TermMode::ALT_SCREEN);
+        self.extra_modes.clone_from(&term.extra.modes);
+        self.alternate_scroll = term.extra.alternate_scroll;
+        self.kitty_flags = term.kitty_flags();
+        self.kitty_used = term.extra.kitty_used;
+        self.modify_other_keys = term.extra.modify_other_keys;
+        self.cursor_style = term.extra.cursor_style;
+        self.title.clear();
+        self.at_ground = true;
+    }
+
+    /// In debug/test builds, feeds `diff` into the shadow `Terminal` oracle
+    /// and verifies the resulting screen matches `term` cell-for-cell. In
+    /// release builds, succeeds immediately without re-parsing.
+    pub(crate) fn verify_diff_live(&mut self, term: &Terminal, diff: &[u8]) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            if let Some(oracle) = self.oracle.as_mut() {
+                oracle.feed(diff);
+                return term.same_screen(oracle);
+            }
+        }
+        let _ = (term, diff);
+        true
+    }
+
+    /// Debug/test oracle check for `diff_view_from_snapshot`.
+    pub(crate) fn verify_diff_view(&mut self, term: &Terminal, diff: &[u8]) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            if let Some(oracle) = self.oracle.as_mut() {
+                oracle.feed(diff);
+                return if term.display_offset() == 0 {
+                    term.same_screen(oracle)
+                } else {
+                    term.same_display_view(oracle)
+                };
+            }
+        }
+        let _ = (term, diff);
+        true
+    }
+
+    /// Whether `self` already matches what `term` currently displays (live or
+    /// scrolled back into history), avoiding any diff work on unchanged frames.
+    pub(crate) fn same_display_view_of(&self, term: &Terminal) -> bool {
+        let offset = term.display_offset();
+        if term.size() != self.size {
+            return false;
+        }
+        let mode_mask = TermMode::APP_CURSOR
+            | TermMode::APP_KEYPAD
+            | TermMode::MOUSE_REPORT_CLICK
+            | TermMode::MOUSE_DRAG
+            | TermMode::MOUSE_MOTION
+            | TermMode::FOCUS_IN_OUT
+            | TermMode::UTF8_MOUSE
+            | TermMode::SGR_MOUSE
+            | TermMode::BRACKETED_PASTE
+            | TermMode::LINE_FEED_NEW_LINE;
+        let common_modes = (term.mode() & mode_mask) == (self.mode & mode_mask)
+            && term.extra.modes == self.extra_modes
+            && term.extra.alternate_scroll == self.alternate_scroll
+            && term.kitty_flags() == self.kitty_flags
+            && term.extra.modify_other_keys == self.modify_other_keys
+            && term.extra.cursor_style == self.cursor_style;
+        if !common_modes {
+            return false;
+        }
+        if offset == 0 {
+            let live_mask = TermMode::LINE_WRAP | TermMode::ORIGIN | TermMode::INSERT | TermMode::SHOW_CURSOR;
+            if term.alt_screen() != self.alt_screen
+                || (term.mode() & live_mask) != (self.mode & live_mask)
+                || (term.cursor_visible() && term.cursor() != self.cursor)
+                || !term.title().chars().take(1024).eq(self.title.chars().take(1024))
+            {
+                return false;
+            }
+        } else {
+            if self.alt_screen
+                || self.cursor_visible
+                || !self.title.is_empty()
+                || self.mode.intersects(TermMode::LINE_WRAP | TermMode::ORIGIN | TermMode::INSERT | TermMode::SHOW_CURSOR)
+            {
+                return false;
+            }
+        }
+        let mut t = term.term.borrow_mut();
+        term.sync_row_hashes(&mut t);
+        let cache = term.hash_cache.borrow();
+        let grid = t.grid();
+        let cols = t.columns();
+        let rows = t.screen_lines();
+        if self.rows.len() != rows || self.cols != cols {
+            return false;
+        }
+        let off = offset as i32;
+        for row in 0..rows {
+            let prev = &self.rows[row];
+            let origin = Some((term.id, row, cache.gens[row]));
+            if prev.origin == origin {
+                continue;
+            }
+            if prev.hash != cache.hashes[row]
+                || !same_row_cells(&grid[Line(row as i32 - off)], &prev.line, cols)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn reset_sequence(&self) -> Vec<u8> {
+        let mut out = String::from("\x1b[?2026l\x1b[0m\x1b[r");
+        let kitty = if self.kitty_used { "\x1b[<99u" } else { "" };
+        out.push_str(kitty);
+        if self.mode.contains(TermMode::ALT_SCREEN) {
+            out.push_str("\x1b[?1049l");
+            out.push_str(kitty);
+        }
+        out.push_str("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l");
+        out.push_str("\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[?25h\x1b(B\x0f");
+        if self.alternate_scroll {
+            out.push_str("\x1b[?1007l");
+        }
+        if self.modify_other_keys.is_some() {
+            out.push_str("\x1b[>4m");
+        }
+        if self.cursor_style != 0 {
+            out.push_str("\x1b[0 q");
+        }
+        for number in &self.extra_modes {
+            if !matches!(number, 1015 | 1016) {
+                let _ = write!(out, "\x1b[?{number}l");
+            }
+        }
+        if !self.mode.contains(TermMode::LINE_WRAP) {
+            out.push_str("\x1b[?7h");
+        }
+        out.into_bytes()
+    }
+
+    /// Serializes the snapshot as a full screen repaint (used only during live
+    /// server handoff `SCRL` export).
+    pub(crate) fn render_0(&self) -> Vec<u8> {
+        let mut out = String::from("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[r\x1b[?6l\x1b[?7h\x1b[4l\x1b[?1049l\x1b[H\x1b[2J");
+        if self.alt_screen {
+            out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
+        }
+        out.push_str("\x1b[?7l");
+        for (i, snap) in self.rows.iter().enumerate() {
+            let _ = write!(out, "\x1b[{};1H", i + 1);
+            render_row(&mut out, &snap.line, self.cols);
+        }
+        let (top, bottom) = self.region;
+        if top != 0 || bottom != self.rows.len() {
+            let _ = write!(out, "\x1b[{};{}r", top + 1, bottom);
+        }
+        for (flag, number) in [
+            (TermMode::APP_CURSOR, 1),
+            (TermMode::MOUSE_REPORT_CLICK, 1000),
+            (TermMode::MOUSE_DRAG, 1002),
+            (TermMode::MOUSE_MOTION, 1003),
+            (TermMode::FOCUS_IN_OUT, 1004),
+            (TermMode::UTF8_MOUSE, 1005),
+            (TermMode::SGR_MOUSE, 1006),
+            (TermMode::BRACKETED_PASTE, 2004),
+        ] {
+            if self.mode.contains(flag) {
+                let _ = write!(out, "\x1b[?{number}h");
+            }
+        }
+        for number in &self.extra_modes {
+            let _ = write!(out, "\x1b[?{number}h");
+        }
+        if self.alternate_scroll {
+            out.push_str("\x1b[?1007h");
+        }
+        if self.mode.contains(TermMode::LINE_WRAP) {
+            out.push_str("\x1b[?7h");
+        }
+        if self.mode.contains(TermMode::INSERT) {
+            out.push_str("\x1b[4h");
+        }
+        if self.mode.contains(TermMode::LINE_FEED_NEW_LINE) {
+            out.push_str("\x1b[20h");
+        }
+        if self.mode.contains(TermMode::APP_KEYPAD) {
+            out.push_str("\x1b=");
+        }
+        if self.mode.contains(TermMode::ORIGIN) {
+            out.push_str("\x1b[?6h");
+        }
+        if !self.cursor_visible {
+            out.push_str("\x1b[?25l");
+        }
+        if self.cursor_style != 0 {
+            let _ = write!(out, "\x1b[{} q", self.cursor_style);
+        }
+        if self.kitty_flags != 0 {
+            let _ = write!(out, "\x1b[>{}u", self.kitty_flags);
+        }
+        if let Some(level) = self.modify_other_keys {
+            let _ = write!(out, "\x1b[>4;{level}m");
+        }
+        if !self.title.is_empty() {
+            let _ = write!(out, "\x1b]2;{}\x07", self.title);
+        }
+        let cursor_row = if self.mode.contains(TermMode::ORIGIN) {
+            self.cursor.0.saturating_sub(top)
+        } else {
+            self.cursor.0
+        };
+        if self.pending_wrap && self.mode.contains(TermMode::LINE_WRAP) && self.cols > 0 {
+            if let Some(snap) = self.rows.get(self.cursor.0) {
+                let mut col = self.cols - 1;
+                if col > 0 && snap.line[Column(col)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    col -= 1;
+                }
+                let cell = &snap.line[Column(col)];
+                let _ = write!(
+                    out,
+                    "\x1b[{};{}H\x1b[0m{}",
+                    cursor_row + 1,
+                    col + 1,
+                    sgr_string(&Attr::of(cell))
+                );
+                push_cell(&mut out, cell);
+                out.push_str("\x1b[0m\x1b[?2026l");
+                return out.into_bytes();
+            }
+        }
+        let _ = write!(out, "\x1b[{};{}H\x1b[?2026l", cursor_row + 1, self.cursor.1 + 1);
+        out.into_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn screen_line(&self, row: usize) -> String {
+        self.rows
+            .get(row)
+            .map(|r| row_text(&r.line, self.cols))
+            .unwrap_or_default()
+    }
+}
+
+/// Shared body diff engine used by `diff_from`, `diff_view_from`, and their
+/// `ScreenSnapshot` counterparts:
+/// 1. Finds up to `MAX_SCROLL_MOVES` non-overlapping scroll blocks (including
+///    partial-match fallback for scrollbars and line-number gutters).
+/// 2. Compares scroll vs in-place cost ONLY within each block's `top..=bottom`
+///    range and reuses the winning (or rejected in-place) bytes directly so no
+///    row outside a block is diffed twice.
+/// 3. Evaluates an `ED` (`\x1b[H\x1b[J`) screen clear when half or more rows
+///    are blank and at least two rows newly became blank.
+struct PrevLiveMeta<'a> {
+    region: (usize, usize),
+    at_ground: bool,
+    title: &'a str,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_body_rows<'a, FCur, FPrev>(
+    rows: usize,
+    cols: usize,
+    hc: &[u64],
+    ho: &[u64],
+    mut cur_row: FCur,
+    mut prev_row: FPrev,
+    scratch: &mut DiffScratch,
+) -> (String, bool)
+where
+    FCur: FnMut(usize) -> &'a Row<GridCell>,
+    FPrev: FnMut(usize) -> &'a Row<GridCell>,
+{
+    let blank = Row::new(cols);
+    let blank_hash = hash_row(&blank, cols);
+    let moves = find_scroll_moves(hc, ho, &blank, blank_hash, cols, &mut cur_row, &mut prev_row);
+
+    struct BlockResult {
+        top: usize,
+        bottom: usize,
+        bytes: String,
+        end_pen: Attr,
+        scrolled: bool,
+    }
+    let mut blocks: Vec<BlockResult> = Vec::with_capacity(moves.len());
+    for m in moves {
+        let n = m.k.unsigned_abs();
+        let mut after_bytes = String::new();
+        let _ = write!(
+            after_bytes,
+            "\x1b[{};{}r\x1b[{};1H\x1b[{}{}\x1b[r",
+            m.top + 1,
+            m.bottom + 1,
+            m.top + 1,
+            n,
+            if m.k > 0 { 'S' } else { 'T' }
+        );
+        let mut after_pen = Attr::default();
+        for (row, &cur_hash) in hc.iter().enumerate().take(m.bottom + 1).skip(m.top) {
+            let from = row as isize + m.k;
+            let (old, old_hash) = if from >= m.top as isize && from <= m.bottom as isize {
+                let src = from as usize;
+                (prev_row(src), ho[src])
+            } else {
+                (&blank, blank_hash)
+            };
+            let cur = cur_row(row);
+            if cur_hash == old_hash && same_row_cells(cur, old, cols) {
+                continue;
+            }
+            if let Some(plan) = plan_row_diff_with(row, cur, Some(old), cols, after_pen, false, scratch) {
+                after_bytes.push_str(&plan.bytes);
+                after_pen = plan.pen;
+            }
+        }
+        // Compute in-place cost with early bailout: once `before_bytes` exceeds
+        // `after_bytes`, scrolling is guaranteed to win so the remaining rows
+        // do not need to be diffed in place.
+        let mut before_bytes = String::new();
+        let mut before_pen = Attr::default();
+        let mut scroll_wins = false;
+        for row in m.top..=m.bottom {
+            let cur = cur_row(row);
+            let old = prev_row(row);
+            if hc[row] == ho[row] && same_row_cells(cur, old, cols) {
+                continue;
+            }
+            if let Some(plan) = plan_row_diff_with(row, cur, Some(old), cols, before_pen, false, scratch) {
+                before_bytes.push_str(&plan.bytes);
+                before_pen = plan.pen;
+                if before_bytes.len() > after_bytes.len() {
+                    scroll_wins = true;
+                    break;
+                }
+            }
+        }
+        if scroll_wins || after_bytes.len() < before_bytes.len() {
+            blocks.push(BlockResult {
+                top: m.top,
+                bottom: m.bottom,
+                bytes: after_bytes,
+                end_pen: after_pen,
+                scrolled: true,
+            });
+        } else {
+            blocks.push(BlockResult {
+                top: m.top,
+                bottom: m.bottom,
+                bytes: before_bytes,
+                end_pen: before_pen,
+                scrolled: false,
+            });
+        }
+    }
+
+    let mut best_body = String::new();
+    let mut pen = Attr::default();
+    let mut scroll_used = false;
+    let mut block_idx = 0usize;
+    let mut row = 0usize;
+    while row < rows {
+        if let Some(b) = blocks.get(block_idx) {
+            if row == b.top {
+                if !b.bytes.is_empty() {
+                    if pen != Attr::default() {
+                        best_body.push_str("\x1b[0m");
+                    }
+                    best_body.push_str(&b.bytes);
+                    pen = b.end_pen;
+                }
+                scroll_used |= b.scrolled;
+                row = b.bottom + 1;
+                block_idx += 1;
+                continue;
+            }
+        }
+        let cur = cur_row(row);
+        let old = prev_row(row);
+        if hc[row] != ho[row] || !same_row_cells(cur, old, cols) {
+            if let Some(plan) = plan_row_diff_with(row, cur, Some(old), cols, pen, false, scratch) {
+                best_body.push_str(&plan.bytes);
+                pen = plan.pen;
+            }
+        }
+        row += 1;
+    }
+
+    let newly_blank = (0..rows)
+        .filter(|&r| hc[r] == blank_hash && ho[r] != blank_hash && row_content_end(cur_row(r), cols) == 0)
+        .count();
+    let total_blank = hc.iter().filter(|&&h| h == blank_hash).count();
+    if best_body.len() > 6 && newly_blank >= 2 && total_blank * 2 >= rows {
+        let mut cleared = String::from("\x1b[H\x1b[J");
+        let mut clear_pen = Attr::default();
+        for (r, &cur_hash) in hc.iter().enumerate().take(rows) {
+            let cur = cur_row(r);
+            if cur_hash == blank_hash && same_row_cells(cur, &blank, cols) {
+                continue;
+            }
+            if let Some(plan) = plan_row_diff_with(r, cur, Some(&blank), cols, clear_pen, false, scratch) {
+                cleared.push_str(&plan.bytes);
+                clear_pen = plan.pen;
+            }
+        }
+        if cleared.len() < best_body.len() {
+            best_body = cleared;
+            scroll_used = false;
+        }
+    }
+    (best_body, scroll_used)
+}
+
 fn push_cell(out: &mut String, cell: &GridCell) {
     let ch = cell_char(cell);
     out.push(if ch == SPACER { ' ' } else { ch });
@@ -1972,10 +3010,37 @@ fn push_cup(out: &mut String, row_1: usize, col_1: usize) {
 }
 
 #[inline]
+fn decimal_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+#[inline]
 fn push_cha(out: &mut String, col_1: usize) {
     out.push_str("\x1b[");
     push_usize(out, col_1);
     out.push('G');
+}
+
+/// Reusable scratch buffers for row-level diff planning so hot diff loops
+/// avoid per-row Vec/String heap allocations.
+#[derive(Default)]
+pub(crate) struct DiffScratch {
+    atomic_1: Vec<(usize, usize)>,
+    atomic_2: Vec<(usize, usize)>,
+    runs_1: Vec<(usize, usize)>,
+    runs_2: Vec<(usize, usize)>,
+    shift_atomic: Vec<(usize, usize)>,
+    shift_runs: Vec<(usize, usize)>,
+    merge_buf: String,
+    cand_1: String,
+    cand_2: String,
+    cand_3: String,
+    cand_shift: String,
 }
 
 fn row_content_end(line: &Row<GridCell>, cols: usize) -> usize {
@@ -1986,8 +3051,14 @@ fn row_content_end(line: &Row<GridCell>, cols: usize) -> usize {
     end
 }
 
-fn atomic_runs(cur: &Row<GridCell>, old: &Row<GridCell>, cols: usize, limit: usize) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+fn atomic_runs_into(
+    cur: &Row<GridCell>,
+    old: &Row<GridCell>,
+    cols: usize,
+    limit: usize,
+    runs: &mut Vec<(usize, usize)>,
+) {
+    runs.clear();
     let mut col = 0;
     while col < limit {
         if same_cell(&cur[Column(col)], &old[Column(col)]) {
@@ -2015,7 +3086,6 @@ fn atomic_runs(cur: &Row<GridCell>, old: &Row<GridCell>, cols: usize, limit: usi
         }
         runs.push((start, end));
     }
-    runs
 }
 
 /// Emits `from..to` of `line` with cursor already at `(row, from)` and no
@@ -2039,6 +3109,55 @@ fn emit_cells(
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             col += 1;
             continue;
+        }
+        // Long interior runs of default blanks can be cleared with ECH
+        // (`CSI n X`) instead of emitting n literal spaces.
+        if is_default_blank(cell) {
+            let mut blank_end = col + 1;
+            while blank_end < to && is_default_blank(&line[Column(blank_end)]) {
+                blank_end += 1;
+            }
+            let blank_len = blank_end - col;
+            if blank_len >= 6 {
+                let need_reset = pen.bg != Color::Default || (pen.flags & REVERSE) != 0;
+                // If ECH preserves a non-default fg/attrs but the following cell
+                // has Attr::default(), that cell will still pay 4 bytes for SGR 0.
+                let trailing_reset = !need_reset
+                    && *pen != Attr::default()
+                    && blank_end < to
+                    && Attr::of(&line[Column(blank_end)]) == Attr::default();
+                let ech_cost =
+                    usize::from(need_reset || trailing_reset) * 4 + 3 + decimal_len(blank_len);
+                let move_cost = if blank_end < to {
+                    3 + decimal_len(blank_end + 1)
+                } else {
+                    0
+                };
+                let plain_cost = usize::from(*pen != Attr::default()) * 4 + blank_len;
+                if ech_cost + move_cost < plain_cost {
+                    if link.is_some() {
+                        out.push_str("\x1b]8;;\x1b\\");
+                        link = None;
+                    }
+                    if need_reset {
+                        out.push_str("\x1b[0m");
+                        *pen = Attr::default();
+                    }
+                    out.push_str("\x1b[");
+                    push_usize(out, blank_len);
+                    out.push('X');
+                    if blank_end < to {
+                        push_cha(out, blank_end + 1);
+                        exact = true;
+                    } else {
+                        // ECH does not advance the cursor.
+                        exact = false;
+                    }
+                    run = 0;
+                    col = blank_end;
+                    continue;
+                }
+            }
         }
         if cell.extra.is_some() || link.is_some() {
             let cell_link = cell.hyperlink();
@@ -2102,22 +3221,24 @@ fn advance_pen(line: &Row<GridCell>, from: usize, to: usize, pen: &mut Attr) {
     }
 }
 
-fn merge_runs(
+fn merge_runs_into(
     line: &Row<GridCell>,
     cols: usize,
     atomic: &[(usize, usize)],
     erase_from: Option<usize>,
     pen: Attr,
-) -> Vec<(usize, usize)> {
+    buf: &mut String,
+    merged: &mut Vec<(usize, usize)>,
+) {
+    merged.clear();
     if atomic.len() <= 1 {
-        return atomic.to_vec();
+        merged.extend_from_slice(atomic);
+        return;
     }
     let first = atomic[0];
-    let mut merged = Vec::with_capacity(atomic.len());
     merged.push(first);
     let mut scanned_to = first.0;
     let mut pen_at_scanned = pen;
-    let mut buf = String::with_capacity(128);
     for (idx, &(a2, b2)) in atomic.iter().enumerate().skip(1) {
         let (a1, b1) = *merged.last().unwrap();
         let tail_start = a1.max(b1.saturating_sub(WIDE_RUN));
@@ -2131,15 +3252,15 @@ fn merge_runs(
 
         buf.clear();
         let mut pen_sep = pen_at_scanned;
-        emit_cells(&mut buf, line, cols, tail_start, b1, &mut pen_sep, b1 < cols);
+        emit_cells(buf, line, cols, tail_start, b1, &mut pen_sep, b1 < cols);
         let pen_after_1 = pen_sep;
-        push_cha(&mut buf, a2 + 1);
-        emit_cells(&mut buf, line, cols, a2, head_end, &mut pen_sep, guard_2);
+        push_cha(buf, a2 + 1);
+        emit_cells(buf, line, cols, a2, head_end, &mut pen_sep, guard_2);
         let separate_bytes = buf.len();
 
         buf.clear();
         let mut pen_bridge = pen_at_scanned;
-        emit_cells(&mut buf, line, cols, tail_start, head_end, &mut pen_bridge, guard_2);
+        emit_cells(buf, line, cols, tail_start, head_end, &mut pen_bridge, guard_2);
         let bridged_bytes = buf.len();
 
         if bridged_bytes <= separate_bytes + MERGE_MARGIN {
@@ -2150,34 +3271,36 @@ fn merge_runs(
             merged.push((a2, b2));
         }
     }
-    merged
 }
 
-fn emit_runs(
+#[allow(clippy::too_many_arguments)]
+fn emit_runs_into(
+    out: &mut String,
     row_idx: usize,
     line: &Row<GridCell>,
     cols: usize,
     runs: &[(usize, usize)],
     erase_from: Option<usize>,
     mut pen: Attr,
-) -> (String, Attr) {
-    let mut out = String::with_capacity(cols + 32);
-    let mut cursor_col: Option<(usize, bool)> = None;
-    for (index, &(from, to)) in runs.iter().enumerate() {
-        if index == 0 {
-            push_cup(&mut out, row_idx + 1, from + 1);
-        } else {
-            push_cha(&mut out, from + 1);
+    initial_cursor: Option<(usize, bool)>,
+) -> Attr {
+    let mut cursor_col = initial_cursor;
+    for &(from, to) in runs {
+        match cursor_col {
+            None => push_cup(out, row_idx + 1, from + 1),
+            Some((col, exact)) if col == from && exact => {}
+            Some(_) => push_cha(out, from + 1),
         }
-        let cleared_after = index + 1 == runs.len() && erase_from == Some(to);
+        let cleared_after = runs.last().is_some_and(|&(_, last_to)| last_to == to)
+            && erase_from == Some(to);
         let guard_right = to < cols && !cleared_after;
-        let exact = emit_cells(&mut out, line, cols, from, to, &mut pen, guard_right);
+        let exact = emit_cells(out, line, cols, from, to, &mut pen, guard_right);
         cursor_col = Some((to, exact));
     }
     if let Some(erase_col) = erase_from {
         match cursor_col {
-            None => push_cup(&mut out, row_idx + 1, erase_col + 1),
-            Some((col, exact)) if col != erase_col || !exact => push_cha(&mut out, erase_col + 1),
+            None => push_cup(out, row_idx + 1, erase_col + 1),
+            Some((col, exact)) if col != erase_col || !exact => push_cha(out, erase_col + 1),
             Some(_) => {}
         }
         if pen.bg != Color::Default || (pen.flags & REVERSE) != 0 {
@@ -2186,7 +3309,20 @@ fn emit_runs(
         }
         out.push_str("\x1b[K");
     }
-    (out, pen)
+    pen
+}
+
+fn emit_runs(
+    row_idx: usize,
+    line: &Row<GridCell>,
+    cols: usize,
+    runs: &[(usize, usize)],
+    erase_from: Option<usize>,
+    pen: Attr,
+) -> (String, Attr) {
+    let mut out = String::with_capacity(cols + 32);
+    let next_pen = emit_runs_into(&mut out, row_idx, line, cols, runs, erase_from, pen, None);
+    (out, next_pen)
 }
 
 fn is_full_row_plan(runs: &[(usize, usize)], erase_from: Option<usize>, content_end: usize) -> bool {
@@ -2197,14 +3333,198 @@ fn is_full_row_plan(runs: &[(usize, usize)], erase_from: Option<usize>, content_
     }
 }
 
+/// Tries an intra-row horizontal shift (`ICH` `CSI n @` for insertion or `DCH`
+/// `CSI n P` for deletion) at `first_start` when a suffix of `old` shifted
+/// intact across at least 6 non-blank cells and no wide characters sit in the
+/// shifted tail. Writes into `scratch.cand_shift` and returns `Some(next_pen)`
+/// when a candidate was built.
+#[allow(clippy::too_many_arguments)]
+fn try_horizontal_shift_plan(
+    row_idx: usize,
+    cur: &Row<GridCell>,
+    old: &Row<GridCell>,
+    cols: usize,
+    first_start: usize,
+    last_end: usize,
+    content_end: usize,
+    mut pen: Attr,
+    scratch: &mut DiffScratch,
+) -> Option<Attr> {
+    if content_end <= first_start + 6
+        || last_end.saturating_sub(first_start) < 12
+        || first_start + 1 >= cols
+    {
+        return None;
+    }
+    let max_k = 8.min(cols - first_start - 1);
+    // O(1) anchor pre-filter: sample up to 3 non-blank positions across the
+    // changed span to build candidate shift masks for k in 1..=8 before doing
+    // any full-row scans.
+    let span = content_end - first_start;
+    let probes = [
+        first_start,
+        first_start + span / 3,
+        first_start + (span * 2) / 3,
+    ];
+    let mut ins_mask = 0u8;
+    let mut del_mask = 0u8;
+    for &start in &probes {
+        let end = (start + 4).min(content_end);
+        if let Some(a) = (start..end).find(|&c| !is_default_blank(&old[Column(c)])) {
+            let oc = old[Column(a)].c;
+            for k in 1..=max_k {
+                if a + k < cols && cur[Column(a + k)].c == oc {
+                    ins_mask |= 1u8 << (k - 1);
+                }
+            }
+        }
+        if let Some(a) = (start..end).find(|&c| !is_default_blank(&cur[Column(c)])) {
+            let cc = cur[Column(a)].c;
+            for k in 1..=max_k {
+                if a + k < cols && old[Column(a + k)].c == cc {
+                    del_mask |= 1u8 << (k - 1);
+                }
+            }
+        }
+    }
+    if ins_mask == 0 && del_mask == 0 {
+        return None;
+    }
+    let wide_mask = Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
+    for c in first_start..cols {
+        if !(old[Column(c)].flags & wide_mask).is_empty()
+            || !(cur[Column(c)].flags & wide_mask).is_empty()
+            || old[Column(c)].hyperlink().is_some()
+            || cur[Column(c)].hyperlink().is_some()
+        {
+            return None;
+        }
+    }
+    let mut best_match = 0usize;
+    let mut best_op: Option<(bool, usize)> = None;
+    for k in 1..=max_k {
+        let bit = 1u8 << (k - 1);
+        if (ins_mask & bit) != 0 {
+            let mut ins_matches = 0usize;
+            for c in first_start..(cols - k) {
+                let cell = &old[Column(c)];
+                if !is_default_blank(cell) && same_cell(&cur[Column(c + k)], cell) {
+                    ins_matches += 1;
+                }
+            }
+            if ins_matches > best_match {
+                best_match = ins_matches;
+                best_op = Some((true, k));
+            }
+        }
+        if (del_mask & bit) != 0 {
+            let mut del_matches = 0usize;
+            for c in first_start..(cols - k) {
+                let cell = &old[Column(c + k)];
+                if !is_default_blank(cell) && same_cell(&cur[Column(c)], cell) {
+                    del_matches += 1;
+                }
+            }
+            if del_matches > best_match {
+                best_match = del_matches;
+                best_op = Some((false, k));
+            }
+        }
+    }
+    let (is_insert, k) = best_op.filter(|_| best_match >= 6)?;
+
+    // Build the exact post-ICH/DCH row state so residual edits (inserted chars
+    // or a displaced right-hand border) are patched accurately.
+    let mut shifted = old.clone();
+    if is_insert {
+        for c in (first_start + k..cols).rev() {
+            shifted[Column(c)] = old[Column(c - k)].clone();
+        }
+        for c in first_start..(first_start + k) {
+            shifted[Column(c)] = GridCell::default();
+        }
+    } else {
+        for c in first_start..(cols - k) {
+            shifted[Column(c)] = old[Column(c + k)].clone();
+        }
+        for c in (cols - k)..cols {
+            shifted[Column(c)] = GridCell::default();
+        }
+    }
+
+    let out = &mut scratch.cand_shift;
+    out.clear();
+    push_cup(out, row_idx + 1, first_start + 1);
+    if pen.bg != Color::Default || (pen.flags & REVERSE) != 0 {
+        out.push_str("\x1b[0m");
+        pen = Attr::default();
+    }
+    out.push_str("\x1b[");
+    if k > 1 {
+        push_usize(out, k);
+    }
+    out.push(if is_insert { '@' } else { 'P' });
+
+    let mut rem_last = 0usize;
+    for c in first_start..cols {
+        if !same_cell(&cur[Column(c)], &shifted[Column(c)]) {
+            rem_last = c + 1;
+        }
+    }
+    if rem_last == 0 {
+        return Some(pen);
+    }
+    let (limit, erase_from) = if rem_last > content_end {
+        let mut first_rem = content_end;
+        for c in first_start..rem_last {
+            if !same_cell(&cur[Column(c)], &shifted[Column(c)]) {
+                first_rem = c;
+                break;
+            }
+        }
+        if first_rem >= content_end {
+            (content_end, Some(first_rem))
+        } else {
+            (content_end, Some(content_end))
+        }
+    } else {
+        (rem_last, None)
+    };
+    atomic_runs_into(cur, &shifted, cols, limit, &mut scratch.shift_atomic);
+    merge_runs_into(
+        cur,
+        cols,
+        &scratch.shift_atomic,
+        erase_from,
+        pen,
+        &mut scratch.merge_buf,
+        &mut scratch.shift_runs,
+    );
+    let next_pen = emit_runs_into(
+        &mut scratch.cand_shift,
+        row_idx,
+        cur,
+        cols,
+        &scratch.shift_runs,
+        erase_from,
+        pen,
+        Some((first_start, true)),
+    );
+    Some(next_pen)
+}
+
 /// Chooses the byte-minimal encoding for row `row_idx` among sparse cell runs,
-/// merged spans, trailing line erase (`EL`), and single-span row rewrite.
-pub(crate) fn plan_row_diff(
+/// merged spans, trailing line erase (`EL`), intra-row `ICH`/`DCH` shifts, and
+/// single-span row rewrite. Reuses `scratch` buffers and skips `touched`
+/// range allocation when `need_touched` is false.
+pub(crate) fn plan_row_diff_with(
     row_idx: usize,
     cur: &Row<GridCell>,
     old: Option<&Row<GridCell>>,
     cols: usize,
     pen: Attr,
+    need_touched: bool,
+    scratch: &mut DiffScratch,
 ) -> Option<RowDiffPlan> {
     let content_end = row_content_end(cur, cols);
     let Some(old) = old else {
@@ -2214,7 +3534,11 @@ pub(crate) fn plan_row_diff(
         return Some(RowDiffPlan {
             bytes,
             pen: next_pen,
-            touched: std::iter::once(0..cols).collect(),
+            touched: if need_touched {
+                std::iter::once(0..cols).collect()
+            } else {
+                Vec::new()
+            },
             full_row: true,
         });
     };
@@ -2239,63 +3563,210 @@ pub(crate) fn plan_row_diff(
         last_diff
     };
 
-    let atomic_1 = atomic_runs(cur, old, cols, last_end);
-    let runs_1 = merge_runs(cur, cols, &atomic_1, None, pen);
-    let (bytes_1, pen_1) = emit_runs(row_idx, cur, cols, &runs_1, None, pen);
-    let mut chosen_multi = runs_1.len() > 1;
-    let mut best = RowDiffPlan {
-        bytes: bytes_1,
-        pen: pen_1,
-        touched: runs_1.iter().map(|&(a, b)| a..b).collect(),
-        full_row: is_full_row_plan(&runs_1, None, content_end),
-    };
+    // Fast path for rows cleared to completely blank across >= 6 columns:
+    // CUP + EL (`\x1b[K`) always beats printing spaces, ECH, or ICH/DCH.
+    if content_end == 0 && last_end.saturating_sub(first_start) >= 6 {
+        scratch.cand_2.clear();
+        let pen_el = emit_runs_into(
+            &mut scratch.cand_2,
+            row_idx,
+            cur,
+            cols,
+            &[],
+            Some(first_start),
+            pen,
+            None,
+        );
+        return Some(RowDiffPlan {
+            bytes: scratch.cand_2.clone(),
+            pen: pen_el,
+            touched: if need_touched {
+                std::iter::once(first_start..last_end).collect()
+            } else {
+                Vec::new()
+            },
+            full_row: first_start == 0,
+        });
+    }
+
+    atomic_runs_into(cur, old, cols, last_end, &mut scratch.atomic_1);
+    merge_runs_into(
+        cur,
+        cols,
+        &scratch.atomic_1,
+        None,
+        pen,
+        &mut scratch.merge_buf,
+        &mut scratch.runs_1,
+    );
+    scratch.cand_1.clear();
+    let pen_1 = emit_runs_into(
+        &mut scratch.cand_1,
+        row_idx,
+        cur,
+        cols,
+        &scratch.runs_1,
+        None,
+        pen,
+        None,
+    );
+
+    #[derive(Clone, Copy)]
+    enum Winner {
+        Plain,
+        Erase(usize),
+        Sweep(Option<usize>),
+        Shift,
+    }
+    let mut winner = Winner::Plain;
+    let mut best_len = scratch.cand_1.len();
+    let mut best_pen = pen_1;
+    let mut chosen_multi = scratch.runs_1.len() > 1;
 
     if last_end > content_end {
-        let atomic_2 = atomic_runs(cur, old, cols, content_end);
-        let erase_col = if atomic_2.is_empty() { first_start } else { content_end };
-        let runs_2 = merge_runs(cur, cols, &atomic_2, Some(erase_col), pen);
-        let (bytes_2, pen_2) = emit_runs(row_idx, cur, cols, &runs_2, Some(erase_col), pen);
-        if bytes_2.len() <= best.bytes.len() {
-            let mut touched: Vec<_> = runs_2.iter().map(|&(a, b)| a..b).collect();
-            if erase_col < last_end {
-                touched.push(erase_col..last_end);
-            }
-            chosen_multi = runs_2.len() > 1;
-            best = RowDiffPlan {
-                bytes: bytes_2,
-                pen: pen_2,
-                touched,
-                full_row: is_full_row_plan(&runs_2, Some(erase_col), content_end),
-            };
+        atomic_runs_into(cur, old, cols, content_end, &mut scratch.atomic_2);
+        let erase_col = if scratch.atomic_2.is_empty() { first_start } else { content_end };
+        merge_runs_into(
+            cur,
+            cols,
+            &scratch.atomic_2,
+            Some(erase_col),
+            pen,
+            &mut scratch.merge_buf,
+            &mut scratch.runs_2,
+        );
+        scratch.cand_2.clear();
+        let pen_2 = emit_runs_into(
+            &mut scratch.cand_2,
+            row_idx,
+            cur,
+            cols,
+            &scratch.runs_2,
+            Some(erase_col),
+            pen,
+            None,
+        );
+        if scratch.cand_2.len() <= best_len {
+            winner = Winner::Erase(erase_col);
+            best_len = scratch.cand_2.len();
+            best_pen = pen_2;
+            chosen_multi = scratch.runs_2.len() > 1;
         }
     }
 
     // Upper-bound guard against multi-run fragmentation: only needed when
     // the best plan so far splits into multiple runs.
+    let mut sweep_runs_buf = [(0usize, 0usize); 1];
+    let mut sweep_runs_len = 0usize;
     if chosen_multi {
-        let (sweep_runs, sweep_erase): (&[(usize, usize)], Option<usize>) = if last_end <= content_end {
-            (&[(first_start, last_end)], None)
+        let sweep_erase = if last_end <= content_end {
+            sweep_runs_buf[0] = (first_start, last_end);
+            sweep_runs_len = 1;
+            None
         } else if first_start < content_end {
-            (&[(first_start, content_end)], Some(content_end))
+            sweep_runs_buf[0] = (first_start, content_end);
+            sweep_runs_len = 1;
+            Some(content_end)
         } else {
-            (&[], Some(first_start))
+            Some(first_start)
         };
-        let (bytes_3, pen_3) = emit_runs(row_idx, cur, cols, sweep_runs, sweep_erase, pen);
-        if bytes_3.len() < best.bytes.len() {
-            let mut touched: Vec<_> = sweep_runs.iter().map(|&(a, b)| a..b).collect();
-            if let Some(erase_col) = sweep_erase.filter(|&col| col < last_end) {
-                touched.push(erase_col..last_end);
-            }
-            best = RowDiffPlan {
-                bytes: bytes_3,
-                pen: pen_3,
-                touched,
-                full_row: is_full_row_plan(sweep_runs, sweep_erase, content_end),
-            };
+        scratch.cand_3.clear();
+        let pen_3 = emit_runs_into(
+            &mut scratch.cand_3,
+            row_idx,
+            cur,
+            cols,
+            &sweep_runs_buf[..sweep_runs_len],
+            sweep_erase,
+            pen,
+            None,
+        );
+        if scratch.cand_3.len() < best_len {
+            winner = Winner::Sweep(sweep_erase);
+            best_len = scratch.cand_3.len();
+            best_pen = pen_3;
         }
     }
 
-    Some(best)
+    if best_len > 16 {
+        if let Some(pen_shift) = try_horizontal_shift_plan(
+            row_idx,
+            cur,
+            old,
+            cols,
+            first_start,
+            last_end,
+            content_end,
+            pen,
+            scratch,
+        ) {
+            if scratch.cand_shift.len() < best_len {
+                winner = Winner::Shift;
+                best_pen = pen_shift;
+            }
+        }
+    }
+
+    let (bytes, touched, full_row) = match winner {
+        Winner::Plain => (
+            scratch.cand_1.clone(),
+            if need_touched {
+                scratch.runs_1.iter().map(|&(a, b)| a..b).collect()
+            } else {
+                Vec::new()
+            },
+            is_full_row_plan(&scratch.runs_1, None, content_end),
+        ),
+        Winner::Erase(erase_col) => {
+            let mut touched = if need_touched {
+                scratch.runs_2.iter().map(|&(a, b)| a..b).collect()
+            } else {
+                Vec::new()
+            };
+            if need_touched && erase_col < last_end {
+                touched.push(erase_col..last_end);
+            }
+            (
+                scratch.cand_2.clone(),
+                touched,
+                is_full_row_plan(&scratch.runs_2, Some(erase_col), content_end),
+            )
+        }
+        Winner::Sweep(sweep_erase) => {
+            let runs = &sweep_runs_buf[..sweep_runs_len];
+            let mut touched = if need_touched {
+                runs.iter().map(|&(a, b)| a..b).collect()
+            } else {
+                Vec::new()
+            };
+            if need_touched {
+                if let Some(erase_col) = sweep_erase.filter(|&col| col < last_end) {
+                    touched.push(erase_col..last_end);
+                }
+            }
+            (
+                scratch.cand_3.clone(),
+                touched,
+                is_full_row_plan(runs, sweep_erase, content_end),
+            )
+        }
+        Winner::Shift => (
+            scratch.cand_shift.clone(),
+            if need_touched {
+                std::iter::once(first_start..last_end).collect()
+            } else {
+                Vec::new()
+            },
+            first_start == 0 && last_end >= content_end,
+        ),
+    };
+
+    Some(RowDiffPlan {
+        bytes,
+        pen: best_pen,
+        touched,
+        full_row,
+    })
 }
 
 pub(crate) fn restore_row_tail(
@@ -3544,6 +5015,354 @@ mod tests {
             shadow.feed(&diff);
             assert!(server.same_screen(&shadow), "mismatch at step {step}");
         }
+    }
+
+    #[test]
+    fn partial_match_scroll_detects_changing_scrollbar_and_line_gutter() {
+        // Distinct per-line payloads so in-place patching cannot beat scrolling.
+        let sample_line = |id: usize| -> String {
+            let words = [
+                "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+                "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+            ];
+            let a = words[id % words.len()];
+            let b = words[(id * 5 + 3) % words.len()];
+            let c = words[(id * 7 + 11) % words.len()];
+            format!("{id:03}:{a}-{b}/{c}_payload_{:04x}", id * 0x1357 + 0x42)
+        };
+
+        // Case A: right-edge scrollbar at col 59 moves while interior text scrolls up 2 rows.
+        let mut prev = Terminal::with_size(60, 12);
+        let mut cur = Terminal::with_size(60, 12);
+        let draw_scrollbar = |term: &mut Terminal, offset: usize, thumb_start: usize| {
+            let mut buf = String::from("\x1b[H\x1b[2J");
+            let _ = write!(buf, "\x1b[1;1H=== HEADER BAR ===");
+            for r in 1..11 {
+                let bar = if (thumb_start..thumb_start + 3).contains(&r) { '█' } else { '│' };
+                let body = sample_line(r + offset);
+                let _ = write!(buf, "\x1b[{};1H{:<59}{bar}", r + 1, body);
+            }
+            let _ = write!(buf, "\x1b[12;1H=== FOOTER BAR ===");
+            term.feed(buf.as_bytes());
+        };
+        draw_scrollbar(&mut prev, 0, 2);
+        draw_scrollbar(&mut cur, 2, 4);
+
+        let diff = cur.diff_from(&prev).expect("same size diff");
+        let text = String::from_utf8_lossy(&diff);
+        assert!(
+            text.contains("\x1b[2;11r") && text.contains("\x1b[2S"),
+            "expected partial-match scroll-up for scrollbar pane, got: {text:?}"
+        );
+        assert!(diff.len() < 320, "expected compact scrollbar scroll diff, got {} bytes", diff.len());
+        prev.feed(&diff);
+        assert!(cur.same_screen(&prev));
+
+        // Case B: left relative line-number gutter (cols 0..6) changes while content scrolls down 1 row.
+        let mut prev_g = Terminal::with_size(60, 12);
+        let mut cur_g = Terminal::with_size(60, 12);
+        let draw_gutter = |term: &mut Terminal, shift: usize| {
+            let mut buf = String::from("\x1b[H\x1b[2J");
+            for r in 0..12 {
+                let rel = (r as isize - 5).unsigned_abs();
+                let body = sample_line(r + shift + 20);
+                let _ = write!(buf, "\x1b[{};1H{:>3} │ {body}", r + 1, rel + shift);
+            }
+            term.feed(buf.as_bytes());
+        };
+        draw_gutter(&mut prev_g, 1);
+        draw_gutter(&mut cur_g, 0);
+
+        let diff_g = cur_g.diff_from(&prev_g).expect("same size diff");
+        let text_g = String::from_utf8_lossy(&diff_g);
+        assert!(
+            text_g.contains("\x1b[1T"),
+            "expected partial-match scroll-down for line-number gutter, got: {text_g:?}"
+        );
+        prev_g.feed(&diff_g);
+        assert!(cur_g.same_screen(&prev_g));
+    }
+
+    #[test]
+    fn multi_region_scroll_emits_independent_scroll_moves_in_one_frame() {
+        let mut prev = Terminal::with_size(60, 24);
+        let mut cur = Terminal::with_size(60, 24);
+        let payload = |prefix: &str, id: usize| -> String {
+            let tags = [
+                "accept", "bind", "connect", "decode", "encode", "flush", "grant", "hash",
+                "index", "join", "keep", "listen", "merge", "notify", "open", "probe",
+            ];
+            format!(
+                "{prefix}[{id:03}] {} -> {} ({:#06x})",
+                tags[id % tags.len()],
+                tags[(id * 3 + 5) % tags.len()],
+                id * 0x2468 + 0x11
+            )
+        };
+        let render = |term: &mut Terminal, top_off: usize, bot_off: usize| {
+            let mut buf = String::from("\x1b[H\x1b[2J");
+            let _ = write!(buf, "\x1b[1;1H--- TOP PANE HEADER ---");
+            for r in 1..=9 {
+                let _ = write!(buf, "\x1b[{};1H{}", r + 1, payload("top", r + top_off));
+            }
+            let _ = write!(buf, "\x1b[11;1H=== MIDDLE DIVIDER ===");
+            let _ = write!(buf, "\x1b[12;1H--- BOTTOM PANE HEADER ---");
+            for r in 12..=21 {
+                let _ = write!(buf, "\x1b[{};1H{}", r + 1, payload("bot", r + bot_off));
+            }
+            let _ = write!(buf, "\x1b[23;1H=== STATUS ===");
+            let _ = write!(buf, "\x1b[24;1H> prompt");
+            term.feed(buf.as_bytes());
+        };
+        render(&mut prev, 0, 2);
+        render(&mut cur, 2, 1);
+
+        let diff = cur.diff_from(&prev).expect("same size diff");
+        let text = String::from_utf8_lossy(&diff);
+        assert!(
+            text.contains("\x1b[2;10r") && text.contains("\x1b[2S"),
+            "expected top panel scroll-up, got: {text:?}"
+        );
+        assert!(
+            text.contains("\x1b[13;22r") && text.contains("\x1b[1T"),
+            "expected bottom panel scroll-down, got: {text:?}"
+        );
+        assert!(diff.len() < 320, "expected compact multi-region diff, got {} bytes", diff.len());
+        prev.feed(&diff);
+        assert!(cur.same_screen(&prev));
+    }
+
+    #[test]
+    fn intra_row_ech_erases_long_interior_blank_run_safely() {
+        let mut prev = Terminal::with_size(80, 4);
+        let mut cur = Terminal::with_size(80, 4);
+        // Row 0: OSC 8 link on LEFT ends before the 24-cell interior default-blank gap,
+        // and the cell immediately before the gap changed so the active link must be
+        // closed before emitting ECH.
+        prev.feed(
+            b"\x1b[1;1H\x1b]8;;https://example.com\x1b\\\x1b[32;44mLEFA\x1b[0m\x1b]8;;\x1b\\\x1b[31mXXXXXXXXXXXXXXXXXXXXXXXX\x1b[0mRIGHT",
+        );
+        cur.feed(
+            b"\x1b[1;1H\x1b]8;;https://example.com\x1b\\\x1b[32;44mLEFT\x1b[0m\x1b]8;;\x1b\\                        RIGHT",
+        );
+        // Row 1: active colored background immediately precedes a 20-cell interior blank gap.
+        prev.feed(b"\x1b[2;1H\x1b[41mAAAA\x1b[0mYYYYYYYYYYYYYYYYYYYYBBBB");
+        cur.feed(b"\x1b[2;1H\x1b[41mAAAB\x1b[0m                    BBBB");
+
+        let diff = cur.diff_from(&prev).expect("same size diff");
+        let text = String::from_utf8_lossy(&diff);
+        assert!(
+            text.contains("\x1b[24X") && text.contains("\x1b[20X"),
+            "expected ECH sequences for interior blank runs, got: {text:?}"
+        );
+        prev.feed(&diff);
+        assert!(cur.same_screen(&prev));
+    }
+
+    #[test]
+    fn intra_row_ich_and_dch_encode_insert_and_delete_shifts_safely() {
+        // Case A: insertion near start of a long line -> ICH (`CSI n @`).
+        let mut prev = Terminal::with_size(80, 4);
+        let mut cur = Terminal::with_size(80, 4);
+        let tail = "the_quick_brown_fox_jumps_over_the_lazy_dog_12345";
+        prev.feed(format!("\x1b[1;1H$ {tail}").as_bytes());
+        cur.feed(format!("\x1b[1;1H$ XY{tail}").as_bytes());
+        let diff_ins = cur.diff_from(&prev).expect("same size diff");
+        let text_ins = String::from_utf8_lossy(&diff_ins);
+        assert!(
+            text_ins.contains("\x1b[2@"),
+            "expected ICH for intra-row insertion, got: {text_ins:?}"
+        );
+        assert!(diff_ins.len() < 90, "expected compact ICH diff, got {} bytes", diff_ins.len());
+        prev.feed(&diff_ins);
+        assert!(cur.same_screen(&prev));
+
+        // Case B: deletion near start of a long line with a fixed right border -> DCH (`CSI n P`) + border patch.
+        let mut prev_d = Terminal::with_size(70, 4);
+        let mut cur_d = Terminal::with_size(70, 4);
+        prev_d.feed(format!("\x1b[1;1H│ XY{tail}             │").as_bytes());
+        cur_d.feed(format!("\x1b[1;1H│ {tail}               │").as_bytes());
+        let diff_del = cur_d.diff_from(&prev_d).expect("same size diff");
+        let text_del = String::from_utf8_lossy(&diff_del);
+        assert!(
+            text_del.contains("\x1b[2P"),
+            "expected DCH for intra-row deletion, got: {text_del:?}"
+        );
+        prev_d.feed(&diff_del);
+        assert!(cur_d.same_screen(&prev_d));
+
+        // Case C: wide character in shifted tail must NOT emit ICH/DCH and must still round-trip.
+        let mut prev_w = Terminal::with_size(80, 4);
+        let mut cur_w = Terminal::with_size(80, 4);
+        prev_w.feed(format!("\x1b[1;1H$ {tail}한글").as_bytes());
+        cur_w.feed(format!("\x1b[1;1H$ XY{tail}한글").as_bytes());
+        let diff_w = cur_w.diff_from(&prev_w).expect("same size diff");
+        let text_w = String::from_utf8_lossy(&diff_w);
+        assert!(
+            !text_w.contains('@') && !text_w.contains('P'),
+            "wide-char tail must skip ICH/DCH, got: {text_w:?}"
+        );
+        prev_w.feed(&diff_w);
+        assert!(cur_w.same_screen(&prev_w));
+
+        // Case D: OSC 8 hyperlink in shifted tail must NOT emit ICH/DCH and must still round-trip.
+        let mut prev_h = Terminal::with_size(80, 4);
+        let mut cur_h = Terminal::with_size(80, 4);
+        prev_h.feed(format!("\x1b[1;1H$ {tail}\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\").as_bytes());
+        cur_h.feed(format!("\x1b[1;1H$ XY{tail}\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\").as_bytes());
+        let diff_h = cur_h.diff_from(&prev_h).expect("same size diff");
+        let text_h = String::from_utf8_lossy(&diff_h);
+        assert!(
+            !text_h.contains('@') && !text_h.contains('P'),
+            "OSC 8 hyperlink tail must skip ICH/DCH, got: {text_h:?}"
+        );
+        prev_h.feed(&diff_h);
+        assert!(cur_h.same_screen(&prev_h));
+    }
+
+    #[test]
+    fn screen_snapshot_render_0_preserves_origin_cursor_and_pending_wrap() {
+        // Case A: DECOM (ORIGIN) inside a non-zero scroll region must not double-offset cursor row.
+        let mut origin_term = Terminal::with_size(40, 10);
+        origin_term.feed(b"\x1b[3;8r\x1b[?6h\x1b[2;5Hhello");
+        let snap = ScreenSnapshot::from_live(&origin_term);
+        let mut restored = Terminal::with_size(40, 10);
+        restored.feed(&snap.render_0());
+        assert_eq!(restored.cursor(), origin_term.cursor());
+        assert!(origin_term.same_screen(&restored));
+
+        // Case B: pending_wrap at the right edge is preserved across render_0 handoff.
+        let mut wrap_term = Terminal::with_size(10, 4);
+        wrap_term.feed(b"0123456789");
+        assert!(wrap_term.term.borrow().grid().cursor.input_needs_wrap);
+        let wrap_snap = ScreenSnapshot::from_live(&wrap_term);
+        let mut wrap_restored = Terminal::with_size(10, 4);
+        wrap_restored.feed(&wrap_snap.render_0());
+        assert!(wrap_restored.term.borrow().grid().cursor.input_needs_wrap);
+        assert_eq!(wrap_restored.cursor(), wrap_term.cursor());
+        assert!(wrap_term.same_screen(&wrap_restored));
+    }
+
+    #[test]
+    fn row_hash_cache_matches_full_hash_across_edits_scrolls_alt_screen_and_resize() {
+        let mut term = Terminal::with_history(40, 8, 50);
+        let assert_cache_matches = |t: &Terminal, label: &str| {
+            let mut inner = t.term.borrow_mut();
+            t.sync_row_hashes(&mut inner);
+            let cache = t.hash_cache.borrow();
+            let off = inner.grid().display_offset() as i32;
+            let rows = inner.screen_lines();
+            let cols = inner.columns();
+            assert_eq!(cache.hashes.len(), rows, "{label}: len mismatch");
+            for r in 0..rows {
+                let expected = hash_row(&inner.grid()[Line(r as i32 - off)], cols);
+                assert_eq!(cache.hashes[r], expected, "{label}: row {r} hash mismatch");
+            }
+        };
+
+        for i in 0..16 {
+            term.feed(format!("line {i:02} payload\r\n").as_bytes());
+        }
+        assert_cache_matches(&term, "after history fill");
+
+        // Partial single-row edit
+        term.feed(b"\x1b[3;5HPATCH");
+        assert_cache_matches(&term, "after partial edit");
+
+        // Scroll back into history
+        term.scroll_display(4);
+        assert_cache_matches(&term, "after scroll_display(4)");
+
+        // Scroll back to live
+        term.scroll_display(-4);
+        assert_cache_matches(&term, "after scroll back to bottom");
+
+        // Enter alt screen, draw, leave alt screen
+        term.feed(b"\x1b[?1049h\x1b[2;2HALT CONTENT");
+        assert_cache_matches(&term, "in alt screen");
+        term.feed(b"\x1b[?1049l");
+        assert_cache_matches(&term, "after leaving alt screen");
+
+        // Resize + trim
+        term.resize(50, 10);
+        assert_cache_matches(&term, "after resize");
+        term.trim();
+        assert_cache_matches(&term, "after trim");
+    }
+
+    #[test]
+    fn screen_snapshot_diff_matches_terminal_shadow_across_live_and_scrolled_views() {
+        let mut server = Terminal::with_history(60, 10, 100);
+        let mut tty = Terminal::with_size(60, 10);
+        let mut scratch = DiffScratch::default();
+
+        for i in 0..25 {
+            server.feed(format!("entry {i:02}: steady line content\r\n").as_bytes());
+        }
+        let initial = server.render(0);
+        tty.feed(&initial);
+        let mut snap = ScreenSnapshot::from_live(&server);
+        assert!(server.same_screen(&tty));
+
+        // Live incremental update with scroll
+        server.feed(b"entry 25: new line\r\nentry 26: another\r\n");
+        let diff = server
+            .diff_from_snapshot(&snap, &mut scratch)
+            .expect("live snapshot diff");
+        assert!(snap.verify_diff_live(&server, &diff));
+        tty.feed(&diff);
+        snap.update_live(&server);
+        assert!(server.same_screen(&tty));
+
+        // Scrolled-back view diff
+        server.scroll_display(8);
+        let diff_scroll = server
+            .diff_view_from_snapshot(&snap, &mut scratch)
+            .expect("scrolled snapshot diff");
+        assert!(snap.verify_diff_view(&server, &diff_scroll));
+        tty.feed(&diff_scroll);
+        snap.update_display_view(&server);
+        assert!(server.same_display_view(&tty));
+        assert!(snap.same_display_view_of(&server));
+
+        // Scroll back to bottom + clear to single prompt (exercises ED candidate)
+        server.scroll_display(-8);
+        server.feed(b"\x1b[H\x1b[2J$ ");
+        let diff_clear = server
+            .diff_from_snapshot(&snap, &mut scratch)
+            .expect("clear snapshot diff");
+        assert!(
+            String::from_utf8_lossy(&diff_clear).contains("\x1b[H\x1b[J"),
+            "expected ED clear in snapshot diff"
+        );
+        assert!(snap.verify_diff_live(&server, &diff_clear));
+        tty.feed(&diff_clear);
+        snap.update_live(&server);
+        assert!(server.same_screen(&tty));
+
+        // Also verify ED clear works inside scrolled `diff_view_from_snapshot`.
+        let mut s2 = Terminal::with_history(60, 10, 50);
+        for _ in 0..25 {
+            s2.feed(b"\r\n");
+        }
+        for i in 0..10 {
+            s2.feed(format!("\x1b[{};1Hbusy row {i:02} full of content", i + 1).as_bytes());
+        }
+        let mut tty2 = Terminal::with_size(60, 10);
+        tty2.feed(&s2.render(0));
+        let mut snap2 = ScreenSnapshot::from_live(&s2);
+        s2.scroll_display(10);
+        let diff_view_clear = s2
+            .diff_view_from_snapshot(&snap2, &mut scratch)
+            .expect("view clear diff");
+        assert!(
+            String::from_utf8_lossy(&diff_view_clear).contains("\x1b[H\x1b[J"),
+            "expected ED clear in diff_view_from_snapshot"
+        );
+        assert!(snap2.verify_diff_view(&s2, &diff_view_clear));
+        tty2.feed(&diff_view_clear);
+        snap2.update_display_view(&s2);
+        assert!(s2.same_display_view(&tty2));
     }
 }
 

@@ -1,0 +1,8 @@
+{
+  "SHA256SUMS": "d8dcbab035cc6d1fb677299895e04411a055ec4fb3f7c94672fa3093a36f0fdd",
+  "environment.json": "f191f5d81c72ae5b1327294a6e781b0208ac0d0432f723062d88f2e4f1303864",
+  "moving-tcp.json": "ff09d3cfd844677481dfadeff38b605cb9b240d0b60ceef54aca5746dfa0b5a1",
+  "moving-udp.json": "2cbc3444fa29e35b3b61938f507a136b58f2cac70664c88a5e1b12a83c2d41c6",
+  "runtime-version.txt": "ceba1825687adc4bbf5d663c5ac5aba9c3b6abeca998b73070e066c13cfdbd85",
+  "static.json": "f55a78fd9cb83660ec8f2b527116aecd5cba39d2837765395cf52b5180719e5c"
+}

@@ -8,7 +8,7 @@ use crate::proto::{
 };
 use crate::path::PathModel;
 use crate::pty::{kill_group, try_wait, Pty, SpawnOptions};
-use crate::terminal::{Effects, Terminal, LOCAL_DA1};
+use crate::terminal::{DiffScratch, Effects, ScreenSnapshot, Terminal, LOCAL_DA1};
 use alacritty_terminal::{vte::Parser, event::Event};
 use crate::wire::{is_tcp_addr, TcpSide};
 use std::collections::{BTreeMap, VecDeque};
@@ -314,7 +314,9 @@ struct Attachment {
     mid_sequence: Option<Instant>,
     /// The screen the client will have once it has all that was sent:
     /// managed live/history rows and slow-link updates are diffed from it.
-    shadow: Option<Terminal>,
+    shadow: Option<ScreenSnapshot>,
+    /// Reusable scratch buffers for `plan_row_diff_with` during screen diffs.
+    diff_scratch: DiffScratch,
     /// The client inflates `FLAG_DEFLATE` datagrams (HELLO features).
     deflate: bool,
     /// The client writes to a terminal, so screen updates may stand in
@@ -913,6 +915,7 @@ fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
                 screen_at: None,
                 mid_sequence: None,
                 shadow: None,
+                diff_scratch: DiffScratch::default(),
                 deflate: false,
                 screens: false,
                 path: None,
@@ -965,9 +968,7 @@ fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
                     let previous = r.bytes()?;
                     if !previous.is_empty() {
                         let (cols, rows) = session.term.size();
-                        let mut shadow = Terminal::with_history(cols, rows, 0);
-                        shadow.feed(previous);
-                        session.attach.as_mut()?.shadow = Some(shadow);
+                        session.attach.as_mut()?.shadow = Some(ScreenSnapshot::from_rendered(cols, rows, previous));
                     }
                     session.term.scroll_display(offset.min(i32::MAX as u32) as i32);
                     let mut scroll = ServerScroll::new(now);
@@ -1147,7 +1148,7 @@ impl State {
             w.u64(session.id).u64(view.request.serial).u64(view.request.reset)
                 .u64(view.request.position as u64).u32(session.term.display_offset() as u32)
                 .u8(u8::from(view.active)).u8(u8::from(view.skipped)).bytes(&view.mode_reset).bytes(&view.effects.bytes);
-            let previous = session.attach.as_ref().and_then(|a| a.shadow.as_ref()).map(|shadow| shadow.render(0)).unwrap_or_default();
+            let previous = session.attach.as_ref().and_then(|a| a.shadow.as_ref()).map(ScreenSnapshot::render_0).unwrap_or_default();
             w.bytes(&previous);
         }
         // Optional trailing extension preserving negotiated attachment features
@@ -1523,11 +1524,7 @@ impl State {
             session.term.capture_events();
             view
         });
-        let shadow = scroll.then(|| {
-            let mut shadow = Terminal::with_history(cols, rows, 0);
-            shadow.feed(&first);
-            shadow
-        });
+        let shadow = scroll.then(|| ScreenSnapshot::from_live(&session.term));
         let (forward, notes) = listen_remote(&hello.forwards);
         session.attach = Some(Attachment {
                 scroll: view,
@@ -1548,6 +1545,7 @@ impl State {
             screen_at: None,
             mid_sequence: None,
             shadow,
+            diff_scratch: DiffScratch::default(),
             deflate: hello.features & proto::FEATURE_DEFLATE != 0,
             screens: hello.features & proto::FEATURE_SCREENS != 0,
             path: (hello.features & proto::FEATURE_PATH != 0).then(|| PathModel::new(now)),
@@ -2866,23 +2864,28 @@ impl Attachment {
 impl Session {
     fn refresh_scroll(&mut self, now: Instant) {
         let offset = self.term.display_offset();
-        let (cols, rows) = self.term.size();
         let attach = self.attach.as_mut().expect("attachment");
         let force = attach.scroll.as_ref().expect("scroll").skipped;
-        let same = !force && attach.shadow.as_ref().is_some_and(|previous| self.term.same_display_view(previous));
+        let same = !force && attach.shadow.as_ref().is_some_and(|previous| previous.same_display_view_of(&self.term));
         let reset = if same { Vec::new() } else {
-            attach.shadow.as_ref().map(Terminal::reset_sequence)
+            attach.shadow.as_ref().map(ScreenSnapshot::reset_sequence)
                 .unwrap_or_else(|| attach.scroll.as_ref().unwrap().mode_reset.clone())
         };
-        let mut delta = if same { Some(Vec::new()) } else if force { None } else { attach.shadow.as_mut().and_then(|previous| {
-            let bytes = self.term.diff_view_from(previous)?;
-            previous.feed(&bytes);
-            if offset == 0 {
-                self.term.same_screen(previous).then_some(bytes)
-            } else {
-                self.term.same_display_view(previous).then_some(bytes)
-            }
-        }) };
+        let mut delta = if same {
+            Some(Vec::new())
+        } else if force {
+            None
+        } else {
+            let Attachment { shadow, diff_scratch, .. } = attach;
+            shadow.as_mut().and_then(|previous| {
+                let bytes = self.term.diff_view_from_snapshot(previous, diff_scratch)?;
+                if !previous.verify_diff_view(&self.term, &bytes) {
+                    return None;
+                }
+                previous.update_display_view(&self.term);
+                Some(bytes)
+            })
+        };
         let effects = std::mem::take(&mut attach.scroll.as_mut().unwrap().effects.bytes);
         let mut sent_bytes = 0usize;
         if let Some(bytes) = &mut delta {
@@ -2916,9 +2919,7 @@ impl Session {
             let len = attach.output.pending();
             attach.update_len = len;
             sent_bytes = len;
-            let mut previous = Terminal::with_history(cols, rows, 0);
-            previous.feed(&screen);
-            attach.shadow = Some(previous);
+            attach.shadow = Some(ScreenSnapshot::from_display_view(&self.term));
         }
         if sent_bytes > 0 {
             if now.duration_since(attach.made.0) >= 2 * SYNC_SPAN {
@@ -2974,19 +2975,27 @@ impl Session {
         let Some(attach) = self.attach.as_mut() else {
             return;
         };
-        if let Some(shadow) = attach.shadow.as_mut().filter(|_| at_ground) {
-            if let Some(bytes) = self.term.diff_from(shadow) {
-                shadow.feed(&bytes);
-                if self.term.same_screen(shadow) {
-                    let direct = attach.push_output(&bytes);
-                    let staged = attach.stage(false);
-                    attach.update_len = if direct { bytes.len() } else if staged > 0 { staged } else { attach.stream_len(bytes.len()) };
-                    attach.reckon_link(now);
-                    attach.updates = attach.updates.wrapping_add(1);
-                    attach.repaint_due = false;
-                    attach.screen_at = Some(now);
-                    return;
-                }
+        if at_ground {
+            let diff = {
+                let Attachment { shadow, diff_scratch, .. } = attach;
+                shadow.as_mut().and_then(|s| {
+                    let bytes = self.term.diff_from_snapshot(s, diff_scratch)?;
+                    if !s.verify_diff_live(&self.term, &bytes) {
+                        return None;
+                    }
+                    s.update_live(&self.term);
+                    Some(bytes)
+                })
+            };
+            if let Some(bytes) = diff {
+                let direct = attach.push_output(&bytes);
+                let staged = attach.stage(false);
+                attach.update_len = if direct { bytes.len() } else if staged > 0 { staged } else { attach.stream_len(bytes.len()) };
+                attach.reckon_link(now);
+                attach.updates = attach.updates.wrapping_add(1);
+                attach.repaint_due = false;
+                attach.screen_at = Some(now);
+                return;
             }
         }
         let screen = self.screen(0);
@@ -3004,9 +3013,11 @@ impl Session {
         attach.repaint_due = false;
         attach.screen_at = Some(now);
         attach.shadow = attach.syncing_until.map(|_| {
-            let mut shadow = Terminal::with_history(cols, rows, 0);
-            shadow.feed(&screen);
-            shadow
+            if self.tail.is_empty() {
+                ScreenSnapshot::from_live(&self.term)
+            } else {
+                ScreenSnapshot::from_rendered(cols, rows, &screen)
+            }
         });
     }
 
@@ -3031,10 +3042,7 @@ impl Session {
                 // otherwise queue before the mode starts.
                 let backlog = attach.drain_backlog(attach.output.in_flight() as usize + incoming, now);
                 if incoming > 128 && backlog as f64 / rate > LAG_LIMIT.as_secs_f64() / 2.0 {
-                    let (cols, rows) = self.term.size();
-                    let mut shadow = Terminal::with_history(cols, rows, 0);
-                    shadow.feed(&self.term.render(0));
-                    attach.shadow = Some(shadow);
+                    attach.shadow = Some(ScreenSnapshot::from_live(&self.term));
                     attach.syncing_until = Some(now + SYNC_SPAN);
                     attach.screen_at = now.checked_sub(SYNC_SPAN);
                     attach.repaint_due = true;
@@ -3509,7 +3517,7 @@ mod tcp_cadence_margin_tests {
         attach.output = Sender::new(0);
         attach.output.set_lossless(true);
         attach.repaint_due = true;
-        attach.shadow = Some(Terminal::with_history(80, 24, 0));
+        attach.shadow = Some(ScreenSnapshot::empty(80, 24));
         attach.screen_at = Some(now);
         attach.output_at = None;
         attach.frames = ANIMATION_FRAMES;
@@ -3587,7 +3595,7 @@ mod tcp_cadence_margin_tests {
         attach.repaint_due = true;
         attach.shadow = None;
         assert_eq!(attach.screen_due_at(), None);
-        attach.shadow = Some(Terminal::with_history(80, 24, 0));
+        attach.shadow = Some(ScreenSnapshot::empty(80, 24));
         attach.output.push(b"unsent");
         assert_eq!(attach.screen_due_at(), None);
     }
@@ -3614,7 +3622,7 @@ mod tcp_fresh_quarter55_tests {
         attach.output.set_lossless(true);
         attach.output.set_path(Some(21_000.0), Some(100.0));
         attach.path = None;
-        attach.shadow = Some(Terminal::with_history(100, 30, 0));
+        attach.shadow = Some(ScreenSnapshot::empty(100, 30));
         attach.repaint_due = true;
         attach.screen_at = Some(last);
         attach.update_len = 332;
@@ -3706,7 +3714,7 @@ mod tcp_margin_quiet65_tests {
         attach.output = Sender::new(0);
         attach.output.set_lossless(true);
         attach.path = None;
-        attach.shadow = Some(Terminal::with_history(100, 30, 0));
+        attach.shadow = Some(ScreenSnapshot::empty(100, 30));
         attach.repaint_due = true;
         attach.screen_at = Some(last);
         attach.output_at = None;
@@ -3803,7 +3811,7 @@ mod tcp_margin_quiet65_tests {
             attach.repaint_due = true;
             attach.shadow = None;
             assert_eq!(attach.screen_due_at(), None);
-            attach.shadow = Some(Terminal::with_history(100, 30, 0));
+            attach.shadow = Some(ScreenSnapshot::empty(100, 30));
             attach.output.push(b"not sent");
             assert_eq!(attach.screen_due_at(), None);
         });
@@ -3841,9 +3849,7 @@ mod server_scroll_tests {
             let attach = session.attach.as_mut().unwrap();
             attach.output = Sender::new(0);
             attach.output.push(&screen);
-            let mut shadow = Terminal::with_history(80, 12, 0);
-            shadow.feed(&screen);
-            attach.shadow = Some(shadow);
+            attach.shadow = Some(ScreenSnapshot::from_live(&session.term));
             attached.session
         };
         (server, id)
@@ -3930,9 +3936,7 @@ mod server_scroll_tests {
         session.term.feed(b"\x1b[?1000h");
         let initial = session.screen(0);
         session.attach.as_mut().unwrap().reset_output(&initial);
-        let mut shadow = Terminal::with_history(80, 12, 0);
-        shadow.feed(&initial);
-        session.attach.as_mut().unwrap().shadow = Some(shadow);
+        session.attach.as_mut().unwrap().shadow = Some(ScreenSnapshot::from_live(&session.term));
         let mut client = Terminal::with_history(80, 12, 0);
         client.feed(&drain(session, now));
         session.attach.as_mut().unwrap().scroll.as_mut().unwrap().apply(&mut session.term, request(1, 0, 3));

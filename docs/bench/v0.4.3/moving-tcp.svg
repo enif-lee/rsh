@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="626" viewBox="0 0 760 626" role="img" aria-label="Moving link: two 30-second cycles">
+<style>svg{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}.bg{fill:#fcfcfb}.t1{fill:#1d1d1b}.t2{fill:#5f5e58}.axis{stroke:#e2e1dc}.s-rsh_tcp{fill:#eb6834}.s-ssh{fill:#1baf7a}.s-et{fill:#eda100}.s-mosh{fill:#e87ba4}@media (prefers-color-scheme:dark){.bg{fill:#1a1a19}.t1{fill:#f0efec}.t2{fill:#c3c2b7}.axis{stroke:#3a3a37}.s-rsh_tcp{fill:#d95926}.s-ssh{fill:#199e70}.s-et{fill:#c98500}.s-mosh{fill:#d55181}}</style>
+<rect class="bg" width="100%" height="100%" rx="8"/>
+<text class="t1" x="16" y="26" font-size="15" font-weight="600">Moving link: two 30-second cycles</text>
+<text class="t2" x="16" y="44" font-size="11.5">TCP cohort; evaluations separate; strongest: FPS, softer: 5% low, softest: 1% low (higher is better)</text>
+<rect class="s-rsh_tcp" x="16" y="56" width="10" height="10" rx="2"/>
+<text class="t2" x="30" y="65" font-size="11.5">rsh (TCP)</text>
+<rect class="s-ssh" x="112" y="56" width="10" height="10" rx="2"/>
+<text class="t2" x="126" y="65" font-size="11.5">OpenSSH</text>
+<rect class="s-et" x="195" y="56" width="10" height="10" rx="2"/>
+<text class="t2" x="209" y="65" font-size="11.5">ET</text>
+<rect class="s-mosh" x="241" y="56" width="10" height="10" rx="2"/>
+<text class="t2" x="255" y="65" font-size="11.5">mosh</text>
+<text class="t1" x="16" y="90" font-size="12" font-weight="600">Dashboard · evaluation 0</text>
+<line class="axis" x1="108" y1="96" x2="108" y2="150" stroke-width="1"/>
+<text class="t2" x="102" y="107" font-size="11" text-anchor="end">rsh (TCP)</text>
+<rect class="s-rsh_tcp" x="108" y="98" width="434.4" height="11" rx="2"/>
+<rect class="bg" x="108" y="98" width="133.9" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="98" width="133.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="98" width="53.0" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="98" width="53.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="548.4" y="107" font-size="11" font-weight="600">27.50 / 3.36 / 8.47</text>
+<text class="t2" x="102" y="120" font-size="11" text-anchor="end">OpenSSH</text>
+<rect class="s-ssh" x="108" y="111" width="166.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="111" width="57.4" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="111" width="57.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="111" width="12.0" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="111" width="12.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="280.9" y="120" font-size="11">10.57 / 0.76 / 3.64</text>
+<text class="t2" x="102" y="133" font-size="11" text-anchor="end">ET</text>
+<rect class="s-et" x="108" y="124" width="294.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="124" width="132.7" height="11" rx="2"/>
+<rect class="s-et" x="108" y="124" width="132.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="124" width="33.0" height="11" rx="2"/>
+<rect class="s-et" x="108" y="124" width="33.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="408.8" y="133" font-size="11">18.67 / 2.09 / 8.40</text>
+<text class="t2" x="102" y="146" font-size="11" text-anchor="end">mosh</text>
+<rect class="s-mosh" x="108" y="137" width="230.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="137" width="90.8" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="137" width="90.8" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="137" width="47.4" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="137" width="47.4" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="344.9" y="146" font-size="11">14.62 / 3.00 / 5.75</text>
+<text class="t1" x="16" y="178" font-size="12" font-weight="600">Random screen · evaluation 0</text>
+<line class="axis" x1="108" y1="184" x2="108" y2="238" stroke-width="1"/>
+<text class="t2" x="102" y="195" font-size="11" text-anchor="end">rsh (TCP)</text>
+<rect class="s-rsh_tcp" x="108" y="186" width="297.5" height="11" rx="2"/>
+<rect class="bg" x="108" y="186" width="93.5" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="186" width="93.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="186" width="30.8" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="186" width="30.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="411.5" y="195" font-size="11" font-weight="600">18.83 / 1.95 / 5.92</text>
+<text class="t2" x="102" y="208" font-size="11" text-anchor="end">OpenSSH</text>
+<rect class="s-ssh" x="108" y="199" width="128.7" height="11" rx="2"/>
+<rect class="bg" x="108" y="199" width="41.9" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="199" width="41.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="199" width="9.9" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="199" width="9.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="242.7" y="208" font-size="11">8.15 / 0.62 / 2.65</text>
+<text class="t2" x="102" y="221" font-size="11" text-anchor="end">ET</text>
+<rect class="s-et" x="108" y="212" width="140.3" height="11" rx="2"/>
+<rect class="bg" x="108" y="212" width="130.5" height="11" rx="2"/>
+<rect class="s-et" x="108" y="212" width="130.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="212" width="44.7" height="11" rx="2"/>
+<rect class="s-et" x="108" y="212" width="44.7" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="254.3" y="221" font-size="11">8.88 / 2.83 / 8.26</text>
+<text class="t2" x="102" y="234" font-size="11" text-anchor="end">mosh</text>
+<rect class="s-mosh" x="108" y="225" width="204.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="225" width="60.3" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="225" width="60.3" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="225" width="45.5" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="225" width="45.5" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="318.8" y="234" font-size="11">12.97 / 2.88 / 3.82</text>
+<text class="t1" x="16" y="266" font-size="12" font-weight="600">Coding agent TUI · evaluation 0</text>
+<line class="axis" x1="108" y1="272" x2="108" y2="326" stroke-width="1"/>
+<text class="t2" x="102" y="283" font-size="11" text-anchor="end">rsh (TCP)</text>
+<rect class="s-rsh_tcp" x="108" y="274" width="416.5" height="11" rx="2"/>
+<rect class="bg" x="108" y="274" width="149.0" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="274" width="149.0" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="274" width="47.1" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="274" width="47.1" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="530.5" y="283" font-size="11" font-weight="600">26.37 / 2.99 / 9.43</text>
+<text class="t2" x="102" y="296" font-size="11" text-anchor="end">OpenSSH</text>
+<rect class="s-ssh" x="108" y="287" width="277.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="287" width="195.0" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="287" width="195.0" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="287" width="109.7" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="287" width="109.7" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="391.2" y="296" font-size="11">17.55 / 6.94 / 12.35</text>
+<text class="t2" x="102" y="309" font-size="11" text-anchor="end">ET</text>
+<rect class="s-et" x="108" y="300" width="2.0" height="11" rx="2"/>
+<text class="t1" x="116.0" y="309" font-size="11">0.00 / — / —</text>
+<text class="t2" x="102" y="322" font-size="11" text-anchor="end">mosh</text>
+<rect class="s-mosh" x="108" y="313" width="230.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="313" width="94.6" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="313" width="94.6" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="313" width="39.4" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="313" width="39.4" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="344.9" y="322" font-size="11">14.62 / 2.49 / 5.99</text>
+<text class="t1" x="16" y="354" font-size="12" font-weight="600">Dashboard · evaluation 1</text>
+<line class="axis" x1="108" y1="360" x2="108" y2="414" stroke-width="1"/>
+<text class="t2" x="102" y="371" font-size="11" text-anchor="end">rsh (TCP)</text>
+<rect class="s-rsh_tcp" x="108" y="362" width="424.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="362" width="179.5" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="362" width="179.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="362" width="45.9" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="362" width="45.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="538.9" y="371" font-size="11" font-weight="600">26.90 / 2.91 / 11.36</text>
+<text class="t2" x="102" y="384" font-size="11" text-anchor="end">OpenSSH</text>
+<rect class="s-ssh" x="108" y="375" width="325.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="375" width="137.3" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="375" width="137.3" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="375" width="33.0" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="375" width="33.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="439.9" y="384" font-size="11">20.63 / 2.09 / 8.70</text>
+<text class="t2" x="102" y="397" font-size="11" text-anchor="end">ET</text>
+<rect class="s-et" x="108" y="388" width="323.5" height="11" rx="2"/>
+<rect class="bg" x="108" y="388" width="118.8" height="11" rx="2"/>
+<rect class="s-et" x="108" y="388" width="118.8" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="388" width="33.0" height="11" rx="2"/>
+<rect class="s-et" x="108" y="388" width="33.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="437.5" y="397" font-size="11">20.48 / 2.09 / 7.52</text>
+<text class="t2" x="102" y="410" font-size="11" text-anchor="end">mosh</text>
+<rect class="s-mosh" x="108" y="401" width="234.0" height="11" rx="2"/>
+<rect class="bg" x="108" y="401" width="87.7" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="401" width="87.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="401" width="53.5" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="401" width="53.5" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="348.0" y="410" font-size="11">14.82 / 3.39 / 5.56</text>
+<text class="t1" x="16" y="442" font-size="12" font-weight="600">Random screen · evaluation 1</text>
+<line class="axis" x1="108" y1="448" x2="108" y2="502" stroke-width="1"/>
+<text class="t2" x="102" y="459" font-size="11" text-anchor="end">rsh (TCP)</text>
+<rect class="s-rsh_tcp" x="108" y="450" width="344.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="450" width="115.3" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="450" width="115.3" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="450" width="46.0" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="450" width="46.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="458.9" y="459" font-size="11" font-weight="600">21.83 / 2.92 / 7.30</text>
+<text class="t2" x="102" y="472" font-size="11" text-anchor="end">OpenSSH</text>
+<rect class="s-ssh" x="108" y="463" width="241.7" height="11" rx="2"/>
+<rect class="bg" x="108" y="463" width="81.4" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="463" width="81.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="463" width="15.9" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="463" width="15.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="355.7" y="472" font-size="11">15.30 / 1.01 / 5.15</text>
+<text class="t2" x="102" y="485" font-size="11" text-anchor="end">ET</text>
+<rect class="s-et" x="108" y="476" width="108.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="476" width="74.9" height="11" rx="2"/>
+<rect class="s-et" x="108" y="476" width="74.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="476" width="16.7" height="11" rx="2"/>
+<rect class="s-et" x="108" y="476" width="16.7" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="222.2" y="485" font-size="11">6.85 / 1.05 / 4.74</text>
+<text class="t2" x="102" y="498" font-size="11" text-anchor="end">mosh</text>
+<rect class="s-mosh" x="108" y="489" width="206.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="489" width="61.7" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="489" width="61.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="489" width="45.8" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="489" width="45.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="320.6" y="498" font-size="11">13.08 / 2.90 / 3.91</text>
+<text class="t1" x="16" y="530" font-size="12" font-weight="600">Coding agent TUI · evaluation 1</text>
+<line class="axis" x1="108" y1="536" x2="108" y2="590" stroke-width="1"/>
+<text class="t2" x="102" y="547" font-size="11" text-anchor="end">rsh (TCP)</text>
+<rect class="s-rsh_tcp" x="108" y="538" width="444.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="538" width="156.4" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="538" width="156.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="538" width="51.6" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="538" width="51.6" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="558.6" y="547" font-size="11">28.15 / 3.27 / 9.90</text>
+<text class="t2" x="102" y="560" font-size="11" text-anchor="end">OpenSSH</text>
+<rect class="s-ssh" x="108" y="551" width="477.0" height="11" rx="2"/>
+<rect class="bg" x="108" y="551" width="267.7" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="551" width="267.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="551" width="57.4" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="551" width="57.4" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="591.0" y="560" font-size="11" font-weight="600">30.20 / 3.64 / 16.95</text>
+<text class="t2" x="102" y="573" font-size="11" text-anchor="end">ET</text>
+<rect class="s-et" x="108" y="564" width="2.0" height="11" rx="2"/>
+<text class="t1" x="116.0" y="573" font-size="11">0.00 / — / —</text>
+<text class="t2" x="102" y="586" font-size="11" text-anchor="end">mosh</text>
+<rect class="s-mosh" x="108" y="577" width="230.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="577" width="98.7" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="577" width="98.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="577" width="34.9" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="577" width="34.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="344.9" y="586" font-size="11">14.62 / 2.21 / 6.25</text>
+</svg>

@@ -16,8 +16,8 @@ import charts
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "docs/bench/data"
-SNAPSHOTS = DATA / "v0.4.2"
-FIGURES = ROOT / "docs/bench/v0.4.2"
+SNAPSHOTS = DATA / "v0.4.3"
+FIGURES = ROOT / "docs/bench/v0.4.3"
 STATIC = json.loads((SNAPSHOTS / "static.json").read_text())
 MOVING = json.loads((SNAPSHOTS / "moving-udp.json").read_text())
 MOVING_TCP = json.loads((SNAPSHOTS / "moving-tcp.json").read_text())
@@ -81,7 +81,7 @@ RENDER_HEADERS = ["Link", "Tool", "Completed", "Avg FPS", "Median FPS", "1% low"
 
 
 def image(name, alt):
-    return f"![{alt}](docs/bench/v0.4.2/{name}.svg)"
+    return f"![{alt}](docs/bench/v0.4.3/{name}.svg)"
 
 
 def save_chart(name, title, note, groups, formatter, higher, **kwargs):
@@ -204,7 +204,7 @@ def write_report():
 
 OpenSSH, Eternal Terminal (ET), mosh and rsh over UDP/TCP are compared on
 isolated Docker server/client links. All tables and charts use the
-[committed measurement snapshots](docs/bench/data/v0.4.2).
+[committed measurement snapshots](docs/bench/data/v0.4.3).
 
 ## Measurement scope
 
@@ -228,7 +228,7 @@ No aggregate score or universal advantage follows from one metric.
 
 The shared host has an Apple M5 with four performance cores, six efficiency
 cores and 32 GiB RAM. Four jobs do not establish physical core affinity. The
-[environment manifest](docs/bench/data/v0.4.2/environment.json) records the
+[environment manifest](docs/bench/data/v0.4.3/environment.json) records the
 host/VM, package versions, executable identities and actual test commands.
 Other local services remain running; host scheduling can vary.
 
@@ -433,12 +433,12 @@ spent per displayed update because mosh caps its frame cadence on high-RTT links
                      [(Path(b["source"]).name, len(b["results"]),
                        ", ".join(sorted({r['test'] for r in b['results']})), b["sha256"])
                       for b in STATIC["batches"]]),
-               """The [static snapshot](docs/bench/data/v0.4.2/static.json) contains the complete
+               """The [static snapshot](docs/bench/data/v0.4.3/static.json) contains the complete
 batch, options, frame gaps, resource samples and errors. Separate moving
-[UDP](docs/bench/data/v0.4.2/moving-udp.json) and
-[TCP](docs/bench/data/v0.4.2/moving-tcp.json) snapshots retain both evaluations,
+[UDP](docs/bench/data/v0.4.3/moving-udp.json) and
+[TCP](docs/bench/data/v0.4.3/moving-tcp.json) snapshots retain both evaluations,
 per-scene results, windows, scene counters and network replay traces.
-The [environment manifest](docs/bench/data/v0.4.2/environment.json) records
+The [environment manifest](docs/bench/data/v0.4.3/environment.json) records
 host/VM configuration, package and executable identities, source/harness hashes
 and actual test commands. No older comparison supplies values to this report.
 

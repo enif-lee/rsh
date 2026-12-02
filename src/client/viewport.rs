@@ -4,8 +4,8 @@
 use super::{next_unit, Unit, PARTIAL_WAIT};
 use crate::proto::{ScrollRequest, ScrollStatus};
 use crate::terminal::{
-    plan_row_diff, restore_row_tail, same_row_cells, scroll_change_with_blank, Attr, Effects, LOCAL_DA1,
-    RowSnapshot, Terminal,
+    find_scroll_moves, plan_row_diff_with, restore_row_tail, same_row_cells, Attr, DiffScratch,
+    Effects, RowDiffPlan, RowSnapshot, Terminal, LOCAL_DA1,
 };
 use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::vte::Parser;
@@ -32,13 +32,26 @@ impl RowUpdate {
     }
 }
 
-struct ShiftPlan {
+struct ShiftBlock {
     control: Vec<u8>,
     top: usize,
     bottom: usize,
     moved: std::ops::Range<usize>,
     exposed: std::ops::Range<usize>,
-    plans: Vec<Option<crate::terminal::RowDiffPlan>>,
+    plans: Vec<Option<RowDiffPlan>>,
+}
+
+struct CachedBlock {
+    top: usize,
+    bottom: usize,
+    plans: Vec<Option<RowDiffPlan>>,
+}
+
+struct ShiftResult {
+    accepted: Vec<ShiftBlock>,
+    /// In-place plans computed while evaluating rejected scroll candidates so
+    /// `draw_into` reuses them without running `plan_row_diff_with` again.
+    rejected: Vec<CachedBlock>,
 }
 
 pub(super) struct Viewport {
@@ -59,7 +72,7 @@ pub(super) struct Viewport {
     pub interactive: bool,
     pub scroll_until: Option<Instant>,
     pub partial_expired: bool,
-    badge_from: Option<usize>,
+    drawn_badge: Option<(usize, String, bool)>,
     started: bool,
     partial: Vec<u8>,
     partial_since: Option<Instant>,
@@ -69,6 +82,7 @@ pub(super) struct Viewport {
     cell_size_requested: bool,
     pixel_mouse: bool,
     last_modes: Option<crate::terminal::DisplayModesKey>,
+    diff_scratch: DiffScratch,
 }
 
 impl Viewport {
@@ -93,7 +107,7 @@ impl Viewport {
             interactive: false,
             scroll_until: None,
             partial_expired: false,
-            badge_from: None,
+            drawn_badge: None,
             started: false,
             partial: Vec::new(),
             partial_since: None,
@@ -103,6 +117,7 @@ impl Viewport {
             cell_size_requested: false,
             pixel_mouse: false,
             last_modes: None,
+            diff_scratch: DiffScratch::default(),
         }
     }
 
@@ -134,6 +149,7 @@ impl Viewport {
     pub fn invalidate(&mut self) {
         self.rows.clear();
         self.inspect_painted.clear();
+        self.drawn_badge = None;
         self.last_modes = None;
         self.dirty = true;
     }
@@ -348,132 +364,7 @@ impl Viewport {
         out
     }
 
-    pub fn draw_into(&mut self, out: &mut Vec<u8>) {
-        if !self.started {
-            out.extend_from_slice(b"\x1b[?1049h\x1b[2J");
-            // Cell dimensions answer pixel size queries from remote apps.
-            // This report is consumed locally.
-            out.extend_from_slice(b"\x1b[16t");
-            self.cell_size_requested = true;
-            self.started = true;
-        }
-        out.append(&mut self.effects.bytes);
-        // Body coordinates fill the physical screen. Restore the old
-        // overlay before any row movement so it never scrolls into the body.
-        out.extend_from_slice(b"\x1b[?25l\x1b[r\x1b[?6l\x1b[4l\x1b[?7l\x1b(B\x0f\x1b[0m");
-        let mut pen = Attr::default();
-        if let Some(badge_col) = self.badge_from.take() {
-            if let Some(row) = self.rows.first() {
-                let mut restored = String::new();
-                restore_row_tail(&mut restored, row, 0, badge_col, &mut pen);
-                out.extend_from_slice(restored.as_bytes());
-                if let Some(painted) = self.inspect_painted.first_mut() {
-                    *painted = None;
-                }
-            }
-        }
-        let rows = self.terminal.snapshot_rows_from(&self.rows);
-        let cols = usize::from(self.terminal.size().0);
-        let mut updates = self
-            .inspecting
-            .then(|| vec![RowUpdate::Unchanged; rows.len()]);
-        if self.inspecting {
-            self.inspect_painted.resize(rows.len(), None);
-        }
-        let mut shifted = self.shift_rows(&rows);
-        if let Some(plan) = &shifted {
-            out.extend_from_slice(&plan.control);
-            pen = Attr::default();
-        }
-        let mut cached_pen = Attr::default();
-        let mut can_reuse_shift_plans = !self.inspecting;
-        for (row, snap) in rows.iter().enumerate() {
-            let old = self.rows.get(row);
-            let exposed = shifted
-                .as_ref()
-                .is_some_and(|p| p.exposed.contains(&row));
-            let same = old.is_some_and(|prev| prev == snap);
-            if same {
-                if let Some(updates) = &mut updates {
-                    updates[row] = if exposed {
-                        RowUpdate::Redrawn
-                    } else if shifted.as_ref().is_some_and(|p| p.moved.contains(&row)) {
-                        RowUpdate::Moved
-                    } else {
-                        RowUpdate::Unchanged
-                    };
-                }
-                continue;
-            }
-            let cached = shifted.as_mut().and_then(|s| {
-                if can_reuse_shift_plans && row >= s.top && row <= s.bottom && pen == cached_pen {
-                    s.plans[row - s.top].take()
-                } else {
-                    None
-                }
-            });
-            let Some(plan) = cached.or_else(|| {
-                plan_row_diff(row, &snap.line, old.map(|prev| &*prev.line), snap.cols, pen)
-            }) else {
-                continue;
-            };
-            if shifted.as_ref().is_some_and(|s| row >= s.top && row <= s.bottom) {
-                cached_pen = plan.pen;
-            } else if shifted.as_ref().is_some_and(|s| row < s.top) {
-                can_reuse_shift_plans = plan.pen == Attr::default();
-            }
-            if self.inspecting {
-                let moved_row = shifted
-                    .as_ref()
-                    .is_some_and(|p| row >= p.top && row <= p.bottom && !exposed);
-                let kind = if exposed || plan.full_row {
-                    RowUpdate::Redrawn
-                } else {
-                    RowUpdate::Partial
-                };
-                if let Some(updates) = &mut updates {
-                    updates[row] = kind;
-                }
-                out.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
-                if kind == RowUpdate::Redrawn {
-                    out.extend(
-                        self.terminal
-                            .render_inspected_row(row, RowUpdate::Redrawn.background()),
-                    );
-                } else {
-                    let base = if moved_row {
-                        RowUpdate::Moved.background()
-                    } else {
-                        RowUpdate::Unchanged.background()
-                    };
-                    out.extend(self.terminal.render_inspected_partial_row(
-                        row,
-                        base,
-                        RowUpdate::Partial.background(),
-                        &plan.touched,
-                    ));
-                }
-                pen = Attr::default();
-                self.inspect_painted[row] = Some(kind);
-            } else {
-                out.extend_from_slice(plan.bytes.as_bytes());
-                pen = plan.pen;
-            }
-        }
-        self.rows = rows;
-        if let Some(updates) = updates {
-            for (row, update) in updates.into_iter().enumerate() {
-                if self.inspect_painted[row] != Some(update) {
-                    out.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
-                    out.extend(self.terminal.render_inspected_row(row, update.background()));
-                    pen = Attr::default();
-                    self.inspect_painted[row] = Some(update);
-                }
-            }
-        }
-        if pen != Attr::default() {
-            out.extend_from_slice(b"\x1b[0m");
-        }
+    fn compute_badge(&self, cols: usize) -> Option<(usize, String, bool)> {
         let offset = self.offset;
         let mut badge = if offset > 0 {
             format!(" [scroll +{offset}]{}", self.badge)
@@ -507,15 +398,280 @@ impl Viewport {
                 from -= 1;
                 badge.insert(0, ' ');
             }
-            out.extend_from_slice(
-                format!(
-                    "\x1b[1;{}H\x1b[1;37;48;5;{}m{badge}\x1b[0m",
-                    from + 1,
-                    if self.armed { 130 } else { 18 }
+            Some((from, badge, self.armed))
+        } else {
+            None
+        }
+    }
+
+    pub fn draw_into(&mut self, out: &mut Vec<u8>) {
+        if !self.started {
+            out.extend_from_slice(b"\x1b[?1049h\x1b[2J");
+            // Cell dimensions answer pixel size queries from remote apps.
+            // This report is consumed locally.
+            out.extend_from_slice(b"\x1b[16t");
+            self.cell_size_requested = true;
+            self.started = true;
+        }
+        out.append(&mut self.effects.bytes);
+        // Body coordinates fill the physical screen.
+        out.extend_from_slice(b"\x1b[?25l\x1b[r\x1b[?6l\x1b[4l\x1b[?7l\x1b(B\x0f\x1b[0m");
+        let rows = self.terminal.snapshot_rows_from(&self.rows);
+        let cols = usize::from(self.terminal.size().0);
+        let grid_cols = rows
+            .first()
+            .map_or_else(|| usize::from(self.terminal.size().0.max(2)), |r| r.cols);
+        let next_badge = self.compute_badge(cols);
+        let prev_row0 = self.rows.first().cloned();
+        let prev_row0_unchanged = prev_row0
+            .as_ref()
+            .is_some_and(|old| rows.first().is_some_and(|cur| old == cur));
+        let prev_rows_len = self.rows.len();
+        let blank = RowSnapshot::blank(grid_cols);
+        let (newly_blank, total_blank) = if !self.inspecting && prev_rows_len == rows.len() {
+            let mut newly = 0usize;
+            let mut total = 0usize;
+            for (cur, old) in rows.iter().zip(&self.rows) {
+                if cur.hash == blank.hash && same_row_cells(&cur.line, &blank.line, grid_cols) {
+                    total += 1;
+                    if old.hash != blank.hash {
+                        newly += 1;
+                    }
+                }
+            }
+            (newly, total)
+        } else {
+            (0, 0)
+        };
+
+        let mut updates = self
+            .inspecting
+            .then(|| vec![RowUpdate::Unchanged; rows.len()]);
+        if self.inspecting {
+            self.inspect_painted.resize(rows.len(), None);
+            // In inspect mode, row 0's badge is always restored before any
+            // scrolling so the shifted row gets its inspect tint repainted.
+            if self.drawn_badge.is_some() {
+                if let Some(painted) = self.inspect_painted.first_mut() {
+                    *painted = None;
+                }
+            }
+        }
+
+        let mut shifts = self.shift_rows(&rows);
+        let row0_scrolled = shifts.accepted.iter().any(|b| b.top == 0);
+        let mut body = Vec::new();
+        for plan in &shifts.accepted {
+            body.extend_from_slice(&plan.control);
+        }
+        let mut pen = Attr::default();
+        let mut cached_pen = Attr::default();
+        let mut active_block: Option<(bool, usize)> = None;
+        let inspecting = self.inspecting;
+        for (row, snap) in rows.iter().enumerate() {
+            let old = self.rows.get(row);
+            let accepted_idx = shifts
+                .accepted
+                .iter()
+                .position(|b| row >= b.top && row <= b.bottom);
+            let exposed = accepted_idx.is_some_and(|i| shifts.accepted[i].exposed.contains(&row));
+            let same = old.is_some_and(|prev| prev == snap);
+            if same {
+                if let Some(updates) = &mut updates {
+                    updates[row] = if exposed {
+                        RowUpdate::Redrawn
+                    } else if accepted_idx.is_some_and(|i| shifts.accepted[i].moved.contains(&row)) {
+                        RowUpdate::Moved
+                    } else {
+                        RowUpdate::Unchanged
+                    };
+                }
+                continue;
+            }
+            let rejected_idx = if accepted_idx.is_none() {
+                shifts
+                    .rejected
+                    .iter()
+                    .position(|b| row >= b.top && row <= b.bottom)
+            } else {
+                None
+            };
+            let cur_block = accepted_idx
+                .map(|i| (true, i))
+                .or_else(|| rejected_idx.map(|i| (false, i)));
+            // Cached plans inside an accepted/rejected block were encoded from
+            // `Attr::default()` at block entry; reset pen on first modified
+            // row of a block so cached bytes can be reused verbatim.
+            if !inspecting && cur_block.is_some() && cur_block != active_block {
+                if pen != Attr::default() {
+                    body.extend_from_slice(b"\x1b[0m");
+                    pen = Attr::default();
+                }
+                cached_pen = Attr::default();
+            }
+            active_block = cur_block;
+            let cached = if !inspecting && pen == cached_pen {
+                if let Some(i) = accepted_idx {
+                    let block = &mut shifts.accepted[i];
+                    block.plans[row - block.top].take()
+                } else if let Some(i) = rejected_idx {
+                    let block = &mut shifts.rejected[i];
+                    block.plans[row - block.top].take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(plan) = cached.or_else(|| {
+                plan_row_diff_with(
+                    row,
+                    &snap.line,
+                    old.map(|prev| &*prev.line),
+                    snap.cols,
+                    pen,
+                    inspecting,
+                    &mut self.diff_scratch,
                 )
-                .as_bytes(),
-            );
-            self.badge_from = Some(from);
+            }) else {
+                continue;
+            };
+            if accepted_idx.is_some() || rejected_idx.is_some() {
+                cached_pen = plan.pen;
+            }
+            if inspecting {
+                let moved_row = accepted_idx.is_some() && !exposed;
+                let kind = if exposed || plan.full_row {
+                    RowUpdate::Redrawn
+                } else {
+                    RowUpdate::Partial
+                };
+                if let Some(updates) = &mut updates {
+                    updates[row] = kind;
+                }
+                body.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+                if kind == RowUpdate::Redrawn {
+                    body.extend(
+                        self.terminal
+                            .render_inspected_row(row, RowUpdate::Redrawn.background()),
+                    );
+                } else {
+                    let base = if moved_row {
+                        RowUpdate::Moved.background()
+                    } else {
+                        RowUpdate::Unchanged.background()
+                    };
+                    body.extend(self.terminal.render_inspected_partial_row(
+                        row,
+                        base,
+                        RowUpdate::Partial.background(),
+                        &plan.touched,
+                    ));
+                }
+                pen = Attr::default();
+                self.inspect_painted[row] = Some(kind);
+            } else {
+                body.extend_from_slice(plan.bytes.as_bytes());
+                pen = plan.pen;
+            }
+        }
+        if pen != Attr::default() {
+            body.extend_from_slice(b"\x1b[0m");
+            pen = Attr::default();
+        }
+
+        // Screen-clear (`ED`) candidate: when half or more rows are blank and
+        // at least two newly became blank, clearing once and drawing only the
+        // non-blank rows beats per-row erases. Account for any badge redraw
+        // that `ED` forces when the badge could otherwise have been kept.
+        let mut ed_used = false;
+        if !inspecting && body.len() > 6 && newly_blank >= 2 && total_blank * 2 >= rows.len() {
+            let mut cleared = Vec::from(&b"\x1b[H\x1b[J"[..]);
+            let mut clear_pen = Attr::default();
+            for (row, snap) in rows.iter().enumerate() {
+                if snap.hash == blank.hash && same_row_cells(&snap.line, &blank.line, grid_cols) {
+                    continue;
+                }
+                if let Some(plan) = plan_row_diff_with(
+                    row,
+                    &snap.line,
+                    Some(&blank.line),
+                    snap.cols,
+                    clear_pen,
+                    false,
+                    &mut self.diff_scratch,
+                ) {
+                    cleared.extend_from_slice(plan.bytes.as_bytes());
+                    clear_pen = plan.pen;
+                }
+            }
+            if clear_pen != Attr::default() {
+                cleared.extend_from_slice(b"\x1b[0m");
+            }
+            let badge_kept_without_ed = !row0_scrolled
+                && prev_row0_unchanged
+                && self.drawn_badge.is_some()
+                && self.drawn_badge == next_badge;
+            let extra_badge_bytes = if badge_kept_without_ed {
+                next_badge.as_ref().map_or(0, |(_, b, _)| 22 + b.len())
+            } else {
+                0
+            };
+            if cleared.len() + extra_badge_bytes < body.len() {
+                body = cleared;
+                ed_used = true;
+            }
+        }
+
+        let keep_badge = !inspecting
+            && !ed_used
+            && !row0_scrolled
+            && prev_row0_unchanged
+            && self.drawn_badge.is_some()
+            && self.drawn_badge == next_badge;
+
+        if !keep_badge {
+            // Restore the old overlay before any row movement so it never
+            // scrolls into the body (unnecessary when ED clears the screen).
+            if let Some((badge_col, _, _)) = self.drawn_badge.take() {
+                if !ed_used {
+                    if let Some(row0) = &prev_row0 {
+                        let mut restored = String::new();
+                        let mut restore_pen = Attr::default();
+                        restore_row_tail(&mut restored, row0, 0, badge_col, &mut restore_pen);
+                        out.extend_from_slice(restored.as_bytes());
+                        if restore_pen != Attr::default() {
+                            out.extend_from_slice(b"\x1b[0m");
+                        }
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&body);
+        self.rows = rows;
+        if let Some(updates) = updates {
+            for (row, update) in updates.into_iter().enumerate() {
+                if self.inspect_painted[row] != Some(update) {
+                    out.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+                    out.extend(self.terminal.render_inspected_row(row, update.background()));
+                    pen = Attr::default();
+                    self.inspect_painted[row] = Some(update);
+                }
+            }
+        }
+        let _ = pen;
+        if !keep_badge {
+            if let Some((from, badge, armed)) = next_badge {
+                out.extend_from_slice(
+                    format!(
+                        "\x1b[1;{}H\x1b[1;37;48;5;{}m{badge}\x1b[0m",
+                        from + 1,
+                        if armed { 130 } else { 18 }
+                    )
+                    .as_bytes(),
+                );
+                self.drawn_badge = Some((from, badge, armed));
+            }
         }
         self.pixel_mouse = self.terminal.pixel_mouse() && self.cell_size.1 > 0;
         let mode_key = self.terminal.display_modes_key(self.pixel_mouse);
@@ -523,7 +679,7 @@ impl Viewport {
             out.extend_from_slice(&self.terminal.display_modes(self.pixel_mouse));
             self.last_modes = Some(mode_key);
         }
-        if offset == 0 && self.terminal.cursor_visible() {
+        if self.offset == 0 && self.terminal.cursor_visible() {
             let (row, col) = self.terminal.cursor();
             out.extend_from_slice(format!("\x1b[{};{}H\x1b[?25h", row + 1, col + 1).as_bytes());
         }
@@ -531,10 +687,14 @@ impl Viewport {
         self.interactive = false;
     }
 
-    /// Infer movement from frame contents, including an application's
-    /// scrolling transcript between stationary header/prompt/footer rows.
+    /// Infer movement from frame contents, including multiple non-overlapping
+    /// scrolling panels and partial-match scrolling (scrollbars / gutters).
     /// No wheel event or history/display_offset hint is required.
-    fn shift_rows(&mut self, next: &[RowSnapshot]) -> Option<ShiftPlan> {
+    fn shift_rows(&mut self, next: &[RowSnapshot]) -> ShiftResult {
+        let mut result = ShiftResult {
+            accepted: Vec::new(),
+            rejected: Vec::new(),
+        };
         if next.len() != self.rows.len()
             || next
                 .iter()
@@ -544,102 +704,157 @@ impl Viewport {
                 .count()
                 < 2
         {
-            return None;
+            return result;
         }
         let cols = next.first().map_or(0, |r| r.cols);
         let blank = RowSnapshot::blank(cols);
         let current: Vec<u64> = next.iter().map(|r| r.hash).collect();
         let previous: Vec<u64> = self.rows.iter().map(|r| r.hash).collect();
-        let (k, a, b) = scroll_change_with_blank(&current, &previous, Some(blank.hash))?;
-        let (top, bottom) = if k > 0 {
-            (a, b - 1 + k as usize)
-        } else {
-            ((a as isize + k) as usize, b - 1)
-        };
-        let n = k.unsigned_abs();
-        let physical = |row: usize| row + 1;
-        let control = format!(
-            "\x1b[0m\x1b[{};{}r\x1b[{}{}\x1b[r",
-            physical(top),
-            physical(bottom),
-            n,
-            if k > 0 { 'S' } else { 'T' }
+        let moves = find_scroll_moves(
+            &current,
+            &previous,
+            &blank.line,
+            blank.hash,
+            cols,
+            |r| &next[r].line,
+            |r| &self.rows[r].line,
         );
-        let mut before = 0usize;
-        let mut pen_before = Attr::default();
-        for (row, cur) in next.iter().enumerate().take(bottom + 1).skip(top) {
-            let old = &self.rows[row];
-            if cur.hash == old.hash && same_row_cells(&cur.line, &old.line, cur.cols) {
-                continue;
-            }
-            if let Some(plan) = plan_row_diff(row, &cur.line, Some(&old.line), cur.cols, pen_before)
-            {
-                before += plan.bytes.len();
-                pen_before = plan.pen;
-            }
-        }
-        let mut after = control.len();
-        let mut pen_after = Attr::default();
-        let mut plans = Vec::with_capacity(bottom + 1 - top);
-        for (row, cur) in next.iter().enumerate().take(bottom + 1).skip(top) {
-            let from = row as isize + k;
-            let prev = if from >= top as isize && from <= bottom as isize {
-                &self.rows[from as usize]
+        let cache_plans = !self.inspecting;
+        for m in moves {
+            let (top, bottom, k) = (m.top, m.bottom, m.k);
+            let n = k.unsigned_abs();
+            let physical = |row: usize| row + 1;
+            let control = format!(
+                "\x1b[0m\x1b[{};{}r\x1b[{}{}\x1b[r",
+                physical(top),
+                physical(bottom),
+                n,
+                if k > 0 { 'S' } else { 'T' }
+            );
+            let mut after = control.len();
+            let mut pen_after = Attr::default();
+            let mut after_plans = if cache_plans {
+                Vec::with_capacity(bottom + 1 - top)
             } else {
-                &blank
+                Vec::new()
             };
-            if cur.hash == prev.hash && same_row_cells(&cur.line, &prev.line, cur.cols) {
-                plans.push(None);
+            for (row, cur) in next.iter().enumerate().take(bottom + 1).skip(top) {
+                let from = row as isize + k;
+                let prev = if from >= top as isize && from <= bottom as isize {
+                    &self.rows[from as usize]
+                } else {
+                    &blank
+                };
+                if cur.hash == prev.hash && same_row_cells(&cur.line, &prev.line, cur.cols) {
+                    if cache_plans {
+                        after_plans.push(None);
+                    }
+                    continue;
+                }
+                if let Some(plan) = plan_row_diff_with(
+                    row,
+                    &cur.line,
+                    Some(&prev.line),
+                    cur.cols,
+                    pen_after,
+                    false,
+                    &mut self.diff_scratch,
+                ) {
+                    after += plan.bytes.len();
+                    pen_after = plan.pen;
+                    if cache_plans {
+                        after_plans.push(Some(plan));
+                    }
+                } else if cache_plans {
+                    after_plans.push(None);
+                }
+            }
+            // Cell-level byte costs with early bailout: once in-place bytes
+            // exceed `after`, scrolling wins without diffing the remaining rows.
+            let mut before = 0usize;
+            let mut pen_before = Attr::default();
+            let mut before_plans = if cache_plans {
+                Vec::with_capacity(bottom + 1 - top)
+            } else {
+                Vec::new()
+            };
+            let mut scroll_wins = false;
+            for (row, cur) in next.iter().enumerate().take(bottom + 1).skip(top) {
+                let old = &self.rows[row];
+                if cur.hash == old.hash && same_row_cells(&cur.line, &old.line, cur.cols) {
+                    if cache_plans {
+                        before_plans.push(None);
+                    }
+                    continue;
+                }
+                if let Some(plan) = plan_row_diff_with(
+                    row,
+                    &cur.line,
+                    Some(&old.line),
+                    cur.cols,
+                    pen_before,
+                    false,
+                    &mut self.diff_scratch,
+                ) {
+                    before += plan.bytes.len();
+                    pen_before = plan.pen;
+                    if cache_plans {
+                        before_plans.push(Some(plan));
+                    }
+                    if before > after {
+                        scroll_wins = true;
+                        break;
+                    }
+                } else if cache_plans {
+                    before_plans.push(None);
+                }
+            }
+            if !scroll_wins && after >= before {
+                if cache_plans {
+                    result.rejected.push(CachedBlock {
+                        top,
+                        bottom,
+                        plans: before_plans,
+                    });
+                }
                 continue;
             }
-            if let Some(plan) = plan_row_diff(row, &cur.line, Some(&prev.line), cur.cols, pen_after)
-            {
-                after += plan.bytes.len();
-                pen_after = plan.pen;
-                plans.push(Some(plan));
+            let region = &mut self.rows[top..=bottom];
+            let exposed = if k > 0 {
+                region.rotate_left(n);
+                let exp_start = region.len() - n;
+                for row in &mut region[exp_start..] {
+                    *row = blank.clone();
+                }
+                (bottom + 1 - n)..(bottom + 1)
             } else {
-                plans.push(None);
+                region.rotate_right(n);
+                for row in &mut region[..n] {
+                    *row = blank.clone();
+                }
+                top..(top + n)
+            };
+            if self.inspecting {
+                let painted = &mut self.inspect_painted[top..=bottom];
+                if k > 0 {
+                    painted.rotate_left(n);
+                    let exp_start = painted.len() - n;
+                    painted[exp_start..].fill(None);
+                } else {
+                    painted.rotate_right(n);
+                    painted[..n].fill(None);
+                }
             }
+            result.accepted.push(ShiftBlock {
+                control: control.into_bytes(),
+                top,
+                bottom,
+                moved: m.a..m.b,
+                exposed,
+                plans: after_plans,
+            });
         }
-        // Cell-level byte costs guard against hash collisions and cases where
-        // sparse cell edits cost fewer bytes than scrolling the region.
-        if after >= before {
-            return None;
-        }
-        let region = &mut self.rows[top..=bottom];
-        let exposed = if k > 0 {
-            region.rotate_left(n);
-            let exp_start = region.len() - n;
-            for row in &mut region[exp_start..] {
-                *row = blank.clone();
-            }
-            (bottom + 1 - n)..(bottom + 1)
-        } else {
-            region.rotate_right(n);
-            for row in &mut region[..n] {
-                *row = blank.clone();
-            }
-            top..(top + n)
-        };
-        if self.inspecting {
-            let painted = &mut self.inspect_painted[top..=bottom];
-            if k > 0 {
-                painted.rotate_left(n);
-                let exp_start = painted.len() - n;
-                painted[exp_start..].fill(None);
-            } else {
-                painted.rotate_right(n);
-                painted[..n].fill(None);
-            }
-        }
-        Some(ShiftPlan {
-            control: control.into_bytes(),
-            top,
-            bottom,
-            moved: a..b,
-            exposed,
-            plans,
-        })
+        result
     }
 
     pub fn finish(&mut self) -> Vec<u8> {
@@ -1106,7 +1321,7 @@ mod tests {
         let mut after = Terminal::with_history(80, 3, 0);
         after.feed(b"\x1b[1;1Ha\x1b[2;1Hb\x1b[3;1Hc");
         let next = after.snapshot_rows_from(&[]);
-        assert!(view.shift_rows(&next).is_none());
+        assert!(view.shift_rows(&next).accepted.is_empty());
         assert_eq!(view.rows, previous);
     }
 
@@ -1499,6 +1714,19 @@ mod tests {
         assert_eq!(tty.cell(1, 1).unwrap().attr.bg, rgb(RowUpdate::Partial));
         assert_eq!(tty.cell(1, 10).unwrap().attr.bg, rgb(RowUpdate::Unchanged));
 
+        // Partial edit on row 0 while inspect badge is active must preserve
+        // per-cell partial highlighting instead of repainting all of row 0 amber.
+        view.feed(b"\x1b[1;1Hheader: 0000000000000000");
+        reference.feed(b"\x1b[1;1Hheader: 0000000000000000");
+        tty.feed(&view.draw());
+        view.feed(b"\x1b[1;9H1");
+        reference.feed(b"\x1b[1;9H1");
+        tty.feed(&view.draw());
+        reference.invalidate();
+        full_tty.feed(&reference.draw());
+        assert_eq!(tty.cell(0, 8).unwrap().attr.bg, rgb(RowUpdate::Partial));
+        assert_eq!(tty.cell(0, 0).unwrap().attr.bg, rgb(RowUpdate::Unchanged));
+
         // Turning inspect off restores exact application colors and screen state.
         view.set_inspecting(false);
         tty.feed(&view.draw());
@@ -1543,5 +1771,186 @@ mod tests {
         let mut tty = Terminal::with_size(40, 10);
         tty.feed(&drawn);
         assert!(!tty.screen_line(0).contains("host"));
+    }
+
+    #[test]
+    fn viewport_skips_badge_restore_and_redraw_when_row0_and_badge_unchanged() {
+        let mut view = Viewport::new((80, 10));
+        let mut tty = Terminal::with_size(80, 10);
+        view.badge = " prod:web ".into();
+        view.feed(b"\x1b[1;1Hheader row text\x1b[5;1Hstatus: idle");
+        tty.feed(&view.draw());
+        assert!(tty.screen_line(0).contains("prod:web"));
+
+        // Update only row 4 while row 0 and badge are untouched.
+        view.feed(b"\x1b[5;1Hstatus: busy");
+        let delta = view.draw();
+        let delta_text = String::from_utf8_lossy(&delta);
+        assert!(
+            !delta_text.contains("prod:web"),
+            "unchanged badge should not be re-emitted on unrelated row updates: {delta_text:?}"
+        );
+        tty.feed(&delta);
+        assert!(tty.screen_line(0).contains("prod:web"));
+        assert_eq!(tty.screen_line(4), "status: busy");
+
+        // Changing armed state re-emits the badge in the armed color.
+        view.armed = true;
+        let armed_delta = view.draw();
+        assert!(String::from_utf8_lossy(&armed_delta).contains("48;5;130m prod:web "));
+        tty.feed(&armed_delta);
+        assert!(tty.screen_line(0).contains("prod:web"));
+
+        // Changing row 0 restores and redraws the badge without corrupting row 0.
+        view.armed = false;
+        view.feed(b"\x1b[1;1Hupdated header ");
+        let row0_delta = view.draw();
+        tty.feed(&row0_delta);
+        assert!(tty.screen_line(0).starts_with("updated header"));
+        assert!(tty.screen_line(0).contains("prod:web"));
+    }
+
+    #[test]
+    fn viewport_uses_ed_screen_clear_when_cheaper_than_per_row_erases() {
+        let mut view = Viewport::new((80, 24));
+        let mut tty = Terminal::with_size(80, 24);
+        let mut fill = String::new();
+        for r in 1..=24 {
+            let _ = write!(fill, "\x1b[{r};1Hrow {r:02}: filled terminal content line");
+        }
+        view.feed(fill.as_bytes());
+        tty.feed(&view.draw());
+
+        view.feed(b"\x1b[H\x1b[2J$ ");
+        let cleared = view.draw();
+        let text = String::from_utf8_lossy(&cleared);
+        assert!(
+            text.contains("\x1b[H\x1b[J"),
+            "expected ED clear when clearing full viewport to prompt, got: {text:?}"
+        );
+        assert!(cleared.len() < 90, "expected compact ED clear, got {} bytes", cleared.len());
+        tty.feed(&cleared);
+        assert_eq!(tty.screen_line(0), "$");
+        for r in 1..24 {
+            assert_eq!(tty.screen_line(r), "", "row {r} should be blank");
+        }
+    }
+
+    #[test]
+    fn viewport_multi_region_and_scrollbar_partial_scroll_round_trips() {
+        // Multi-region split screen scrolling in opposite directions in one frame.
+        let mut view = Viewport::new((60, 24));
+        let mut reference = Viewport::new((60, 24));
+        let mut tty = Terminal::with_size(60, 24);
+        let mut full_tty = Terminal::with_size(60, 24);
+        let payload = |prefix: &str, id: usize| -> String {
+            let tags = [
+                "accept", "bind", "connect", "decode", "encode", "flush", "grant", "hash",
+                "index", "join", "keep", "listen", "merge", "notify", "open", "probe",
+            ];
+            format!(
+                "{prefix}[{id:03}] {} -> {} ({:#06x})",
+                tags[id % tags.len()],
+                tags[(id * 3 + 5) % tags.len()],
+                id * 0x2468 + 0x11
+            )
+        };
+        let build_split = |top_off: usize, bot_off: usize| {
+            let mut s = String::from("\x1b[H\x1b[2J\x1b[1;1HTOP HEADER");
+            for r in 1..=9 {
+                let _ = write!(s, "\x1b[{};1H{}", r + 1, payload("top", r + top_off));
+            }
+            s.push_str("\x1b[11;1H=== SPLIT ===");
+            for r in 11..=21 {
+                let _ = write!(s, "\x1b[{};1H{}", r + 1, payload("bot", r + bot_off));
+            }
+            s.push_str("\x1b[23;1HFOOTER");
+            s
+        };
+        let f1 = build_split(0, 2);
+        view.feed(f1.as_bytes());
+        reference.feed(f1.as_bytes());
+        tty.feed(&view.draw());
+        full_tty.feed(&reference.draw());
+
+        let f2 = build_split(2, 1);
+        view.feed(f2.as_bytes());
+        reference.feed(f2.as_bytes());
+        let delta = view.draw();
+        let text = String::from_utf8_lossy(&delta);
+        assert!(
+            text.contains("\x1b[2;10r") && text.contains("\x1b[2S"),
+            "expected top panel scroll-up in Viewport: {text:?}"
+        );
+        assert!(
+            text.contains("\x1b[12;22r") && text.contains("\x1b[1T"),
+            "expected bottom panel scroll-down in Viewport: {text:?}"
+        );
+        tty.feed(&delta);
+        reference.invalidate();
+        full_tty.feed(&reference.draw());
+        assert!(tty.same_screen(&full_tty));
+
+        // Scrollbar partial-match scroll in Viewport (bar at right edge col 59).
+        let mut sb_view = Viewport::new((60, 12));
+        let mut sb_ref = Viewport::new((60, 12));
+        let mut sb_tty = Terminal::with_size(60, 12);
+        let mut sb_full = Terminal::with_size(60, 12);
+        let build_sb = |off: usize, thumb: usize| {
+            let mut s = String::from("\x1b[H\x1b[2J\x1b[1;1HHEADER");
+            for r in 1..11 {
+                let bar = if (thumb..thumb + 3).contains(&r) { '█' } else { '│' };
+                let body = payload("sb", r + off);
+                let _ = write!(s, "\x1b[{};1H{:<59}{bar}", r + 1, body);
+            }
+            s.push_str("\x1b[12;1HFOOTER");
+            s
+        };
+        let s1 = build_sb(0, 2);
+        sb_view.feed(s1.as_bytes());
+        sb_ref.feed(s1.as_bytes());
+        sb_tty.feed(&sb_view.draw());
+        sb_full.feed(&sb_ref.draw());
+
+        let s2 = build_sb(2, 4);
+        sb_view.feed(s2.as_bytes());
+        sb_ref.feed(s2.as_bytes());
+        let sb_delta = sb_view.draw();
+        assert!(
+            String::from_utf8_lossy(&sb_delta).contains("\x1b[2S"),
+            "expected scrollbar partial scroll in Viewport"
+        );
+        sb_tty.feed(&sb_delta);
+        sb_ref.invalidate();
+        sb_full.feed(&sb_ref.draw());
+        assert!(sb_tty.same_screen(&sb_full));
+    }
+
+    #[test]
+    fn viewport_rejected_scroll_reuses_before_plans_with_active_pen() {
+        let mut view = Viewport::new((40, 8));
+        let mut reference = Viewport::new((40, 8));
+        let mut tty = Terminal::with_size(40, 8);
+        let mut full_tty = Terminal::with_size(40, 8);
+
+        let before = "\x1b[1;1H\x1b[32mcolored row 0\x1b[0m\
+                      \x1b[2;1Hrow-1\x1b[3;1Hrow-2\x1b[4;1Hrow-3\x1b[5;1Hrow-4";
+        view.feed(before.as_bytes());
+        reference.feed(before.as_bytes());
+        tty.feed(&view.draw());
+        full_tty.feed(&reference.draw());
+
+        // Row 0 changes while staying green (non-default pen at row 1 entry),
+        // and rows 1..=4 shift by 1 with short text so scroll control costs more
+        // than in-place patching (scroll candidate is rejected and cached).
+        let after = "\x1b[1;1H\x1b[32mcolored row X\x1b[0m\
+                     \x1b[2;1Hrow-2\x1b[3;1Hrow-3\x1b[4;1Hrow-4\x1b[5;1Hrow-5";
+        view.feed(after.as_bytes());
+        reference.feed(after.as_bytes());
+        let delta = view.draw();
+        tty.feed(&delta);
+        reference.invalidate();
+        full_tty.feed(&reference.draw());
+        assert!(tty.same_screen(&full_tty));
     }
 }
