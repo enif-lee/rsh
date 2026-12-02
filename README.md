@@ -36,15 +36,15 @@ and FPS is capped at the requested 60 FPS ceiling.
 
 | Measurement | **rsh (UDP)** | **vs SSH** | mosh | OpenSSH | Eternal Terminal |
 | --- | --- | --- | --- | --- | --- |
-| Dashboard observed FPS (average) | **59.5** | **9.92×** | 15.6 | 6.0 | 6.2 |
-| 1% / 5% low FPS | **41.7 / 49.3** | **9.90× / 9.57×** | 14.3 / 14.8 | 4.2 / 5.1 | 3.5 / 4.2 |
-| Frame age, ms | **64** | **-98%** | 83 | 3772 | 3828 |
-| Received network, kbit/s | **169** | **-32%** | 88 | 248 | 250 |
-| Packets per frame (in + out) | **2.03** | **-56%** | 1.60 | 4.62 | 3.78 |
-| Coding agent TUI RX, KiB/frame (LAN) | **0.17** | **-95%** | 0.35 | 3.79 | 3.75 |
-| Key echo, ms | **6** | **-95%** | 7 | 120 | 109 |
-| Bulk output to prompt, s | **0.15** | **-99%** | 0.19 | 23.51 | 22.75 |
-| Ten idle LAN sessions, client + server MiB | **41.4** | **-81%** | 242.5 | 222.3 | 207.5 |
+| Dashboard observed FPS (average) | **59.2** | **9.79×** | 15.8 | 6.0 | 6.1 |
+| 1% / 5% low FPS | **36.5 / 49.0** | **10.37× / 9.99×** | 13.7 / 14.8 | 3.5 / 4.9 | 4.0 / 4.2 |
+| Frame age, ms | **63** | **-98%** | 82 | 3831 | 3820 |
+| Received network, kbit/s | **168** | **-32%** | 88 | 250 | 250 |
+| Packets per frame (in + out) | **2.03** | **-55%** | 1.59 | 4.51 | 3.97 |
+| Coding agent TUI RX, KiB/frame (LAN) | **0.17** | **-96%** | 0.36 | 3.81 | 3.75 |
+| Key echo, ms | **6** | **-95%** | 8 | 119 | 110 |
+| Bulk output to prompt, s | **0.15** | **-99%** | 0.27 | 22.85 | 22.73 |
+| Ten idle LAN sessions, client + server MiB | **35.2** | **-84%** | 242.5 | 222.4 | 207.3 |
 
 For FPS, **vs SSH** is the multiple rsh/SSH (higher favors rsh). For age, RX,
 packets, echo, bulk time and RSS it is the percentage change `(rsh - SSH) / SSH`
@@ -97,10 +97,10 @@ auto-update themselves.
 | | OpenSSH (sshd) | Eternal Terminal | mosh | rsh |
 | --- | --- | --- | --- | --- |
 | Transport | TCP | TCP | UDP | UDP, or TCP on the same port when UDP is blocked |
-| Works where only TCP gets through | ✅ | ✅ | ❌ cannot connect | ✅ connects over TCP in 1.83 s |
-| Client changes IP address | ❌ connection drops (not back within 8 s) | ⚠️ reconnects over a new TCP connection (not within 8 s) | ✅ 3.12 s | ✅ 2.03 s (UDP); TCP 7.01 s |
-| Link down for a few seconds | ⚠️ back 4.83 s after the link | ⚠️ back 4.86 s after the link | ✅ back 1.04 s after the link | ✅ back 0.04 s after the link (UDP); TCP 2.23 s |
-| Client killed, started again | ❌ new shell | ❌ new shell | ❌ new shell | ✅ same shell in 0.58 s (UDP); TCP 2.05 s |
+| Works where only TCP gets through | ✅ | ✅ | ❌ cannot connect | ✅ connects over TCP in 1.96 s |
+| Client changes IP address | ❌ connection drops (not back within 8 s) | ⚠️ reconnects over a new TCP connection (not within 8 s) | ✅ 3.12 s | ✅ 2.35 s (UDP); TCP 7.03 s |
+| Link down for a few seconds | ⚠️ back 5.04 s after the link | ⚠️ back 2.48 s after the link | ✅ back 1.01 s after the link | ✅ back 0.17 s after the link (UDP); TCP 2.19 s |
+| Client killed, started again | ❌ new shell | ❌ new shell | ❌ new shell | ✅ same shell in 0.56 s (UDP); TCP 2.10 s |
 | Local echo prediction | ❌ | ❌ | ✅ adaptive | ✅ adaptive |
 | Slow link: shows the latest screen, not a backlog | ❌ | ❌ | ✅ | ✅ |
 | Program's bytes reach your terminal (scrollback, OSC) | ✅ | ✅ | ❌ screen state only | ✅ byte stream while the link keeps up; screen differences when it falls behind |
@@ -110,7 +110,7 @@ auto-update themselves.
 | List and switch sessions across hosts | ❌ | ❌ | ❌ | ✅ `rsh ls`, `~l` |
 | tmux | run it yourself | run it yourself | run it yourself | ✅ `--tmux` joins or creates a tmux session |
 | Server side | `sshd` | `sshd` + `etserver` daemon | `sshd` + a `mosh-server` per session (UDP 60000–61000) | one `rsh serve` for every session, port 2222, installed and upgraded over SSH by the client |
-| Memory, 10 sessions (clients + server) | 222.3 MiB | 207.5 MiB | 242.5 MiB | 41.4 MiB |
+| Memory, 10 sessions (clients + server) | 222.4 MiB | 207.3 MiB | 242.5 MiB | 35.2 MiB |
 | Upgrade the server without dropping sessions | n/a | not checked | n/a | ✅ hands sessions to the new binary |
 | Authentication | SSH keys, passwords | via SSH | via SSH | per-client token issued over SSH; X25519 per attach, XChaCha20-Poly1305 |
 
@@ -380,21 +380,21 @@ peak memory. Frame observers differ across transports. See the
 
 | Link | Tool | Avg FPS | 1% low | 5% low | Age ms | RX kbit/s | Client RSS MiB | Server RSS MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 Mbit/s · RTT 100 ms | rsh (UDP) | 59.8 | 45.9 | 49.8 | 56 | 168 | 3.17 | 5.46 |
-| 1 Mbit/s · RTT 100 ms | OpenSSH | 16.4 | 6.7 | 6.9 | 1751 | 977 | 7.62 | 19.31 |
-| 1 Mbit/s · RTT 100 ms | mosh | 17.8 | 16.7 | 17.0 | 66 | 98 | 14.38 | 10.43 |
-| 256 kbit/s · RTT 100 ms | rsh (UDP) | 59.5 | 41.7 | 49.3 | 64 | 169 | 3.17 | 5.48 |
-| 256 kbit/s · RTT 100 ms | OpenSSH | 6.0 | 4.2 | 5.1 | 3772 | 248 | 7.39 | 19.49 |
-| 256 kbit/s · RTT 100 ms | mosh | 15.6 | 14.3 | 14.8 | 83 | 88 | 14.38 | 10.40 |
-| RTT 300 ms | rsh (UDP) | 59.3 | 40.3 | 48.1 | 153 | 166 | 3.20 | 5.51 |
-| RTT 300 ms | OpenSSH | 57.7 | 23.0 | 46.7 | 152 | 2500 | 7.45 | 18.49 |
-| RTT 300 ms | mosh | 6.5 | 6.4 | 6.4 | 160 | 36 | 14.41 | 10.29 |
-| 2% loss · RTT 100 ms | rsh (UDP) | 58.7 | 43.7 | 47.8 | 53 | 328 | 3.28 | 5.93 |
-| 2% loss · RTT 100 ms | OpenSSH | 11.5 | 3.7 | 4.9 | 1482 | 1320 | 7.53 | 19.45 |
-| 2% loss · RTT 100 ms | mosh | 17.4 | 3.7 | 17.7 | 60 | 102 | 14.43 | 10.63 |
-| 256 kbit/s · RTT 400 ms · 2% loss | rsh (UDP) | 24.8 | 1.2 | 18.5 | 218 | 155 | 3.39 | 5.60 |
-| 256 kbit/s · RTT 400 ms · 2% loss | OpenSSH | 3.1 | 3.9 | 4.5 | 2159 | 248 | 7.38 | 19.31 |
-| 256 kbit/s · RTT 400 ms · 2% loss | mosh | 4.5 | 1.6 | 4.6 | 236 | 26 | 14.43 | 10.28 |
+| 1 Mbit/s · RTT 100 ms | rsh (UDP) | 59.4 | 39.7 | 49.8 | 55 | 168 | 3.19 | 5.52 |
+| 1 Mbit/s · RTT 100 ms | OpenSSH | 15.6 | 6.4 | 6.9 | 1698 | 977 | 7.43 | 19.34 |
+| 1 Mbit/s · RTT 100 ms | mosh | 17.9 | 16.7 | 17.1 | 67 | 98 | 14.39 | 10.49 |
+| 256 kbit/s · RTT 100 ms | rsh (UDP) | 59.2 | 36.5 | 49.0 | 63 | 168 | 3.17 | 5.64 |
+| 256 kbit/s · RTT 100 ms | OpenSSH | 6.0 | 3.5 | 4.9 | 3831 | 250 | 7.37 | 19.43 |
+| 256 kbit/s · RTT 100 ms | mosh | 15.8 | 13.7 | 14.8 | 82 | 88 | 14.43 | 10.41 |
+| RTT 300 ms | rsh (UDP) | 58.9 | 32.4 | 49.0 | 152 | 166 | 3.17 | 5.50 |
+| RTT 300 ms | OpenSSH | 57.8 | 23.3 | 48.3 | 152 | 2504 | 7.44 | 18.51 |
+| RTT 300 ms | mosh | 6.6 | 6.3 | 6.4 | 159 | 37 | 14.69 | 10.28 |
+| 2% loss · RTT 100 ms | rsh (UDP) | 59.3 | 46.3 | 49.3 | 52 | 308 | 3.18 | 5.96 |
+| 2% loss · RTT 100 ms | OpenSSH | 17.9 | 4.2 | 5.0 | 550 | 1484 | 7.52 | 18.86 |
+| 2% loss · RTT 100 ms | mosh | 16.7 | 3.7 | 17.6 | 60 | 102 | 14.37 | 10.69 |
+| 256 kbit/s · RTT 400 ms · 2% loss | rsh (UDP) | 30.4 | 1.9 | 33.3 | 216 | 160 | 3.43 | 6.00 |
+| 256 kbit/s · RTT 400 ms · 2% loss | OpenSSH | 4.0 | 0.3 | 1.8 | 4851 | 250 | 7.38 | 19.36 |
+| 256 kbit/s · RTT 400 ms · 2% loss | mosh | 4.7 | 4.6 | 4.6 | 232 | 26 | 14.43 | 10.30 |
 
 ### Coding agent TUI (spinner, RGB token streaming & diff scroll)
 
@@ -410,36 +410,36 @@ traffic ~22× smaller than SSH and ET on unconstrained links while sustaining
 
 | Link | rsh RX kbit/s | SSH RX kbit/s | ET RX kbit/s | mosh RX kbit/s | RX vs SSH | RX vs ET | rsh KiB/frame | KiB/frame vs SSH / ET / mosh |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| LAN | **84** | 1863 | 1842 | 132 | **22.18×** | **21.93×** | **0.17** | 22.07× / 21.82× / 2.06× |
-| RTT 100 ms | **83** | 1884 | 1860 | 58 | **22.70×** | **22.41×** | **0.17** | 22.63× / 22.45× / 2.19× |
-| 1 Mbit/s · RTT 100 ms | **84** | 978 | 978 | 54 | **11.71×** | **11.72×** | **0.17** | 26.22× / 22.21× / 2.11× |
-| 256 kbit/s · RTT 100 ms | **83** | 250 | 249 | 48 | **3.01×** | **3.00×** | **0.17** | 20.68× / 18.11× / 2.00× |
-| RTT 300 ms | **82** | 1886 | 1862 | 22 | **22.85×** | **22.57×** | **0.17** | 22.64× / 23.97× / 2.35× |
-| 2% loss · RTT 100 ms | **161** | 1460 | 1182 | 56 | **9.07×** | **7.34×** | **0.34** | 23.40× / 24.38× / 1.11× |
-| 512 kbit/s · RTT 200 ms · 1% loss | **156** | 500 | 497 | 28 | **3.21×** | **3.19×** | **0.32** | 15.99× / 18.30× / 1.12× |
+| LAN | **83** | 1862 | 1841 | 134 | **22.43×** | **22.18×** | **0.17** | 22.48× / 22.14× / 2.10× |
+| RTT 100 ms | **82** | 1888 | 1860 | 58 | **22.88×** | **22.55×** | **0.17** | 22.92× / 22.64× / 2.22× |
+| 1 Mbit/s · RTT 100 ms | **84** | 979 | 974 | 55 | **11.72×** | **11.66×** | **0.17** | 25.30× / 22.58× / 2.14× |
+| 256 kbit/s · RTT 100 ms | **84** | 250 | 250 | 50 | **2.97×** | **2.98×** | **0.17** | 17.78× / 17.85× / 2.04× |
+| RTT 300 ms | **82** | 1884 | 1859 | 21 | **22.83×** | **22.53×** | **0.17** | 23.22× / 24.40× / 2.30× |
+| 2% loss · RTT 100 ms | **162** | 1069 | 1228 | 56 | **6.62×** | **7.60×** | **0.33** | 26.02× / 25.12× / 1.14× |
+| 512 kbit/s · RTT 200 ms · 1% loss | **158** | 494 | 499 | 30 | **3.12×** | **3.15×** | **0.33** | 12.48× / 11.82× / 1.20× |
 
 | Link | Tool | Avg FPS | 1% low | 5% low | Age ms | RX kbit/s | Client RSS MiB | Server RSS MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| LAN | rsh (UDP) | 59.7 | 46.7 | 51.8 | 1 | 84 | 3.12 | 5.78 |
-| LAN | OpenSSH | 60.0 | 49.5 | 51.3 | 1 | 1863 | 7.38 | 18.47 |
-| LAN | ET | 60.0 | 48.5 | 52.1 | 1 | 1842 | 18.06 | 15.22 |
-| LAN | mosh | 45.5 | 35.8 | 38.0 | 10 | 132 | 15.26 | 10.40 |
-| 1 Mbit/s · RTT 100 ms | rsh (UDP) | 59.9 | 46.5 | 49.8 | 53 | 84 | 3.12 | 5.56 |
-| 1 Mbit/s · RTT 100 ms | OpenSSH | 26.8 | 6.9 | 7.7 | 1054 | 978 | 7.37 | 18.80 |
-| 1 Mbit/s · RTT 100 ms | ET | 31.6 | 16.0 | 19.5 | 1240 | 978 | 17.50 | 14.82 |
-| 1 Mbit/s · RTT 100 ms | mosh | 18.4 | 16.9 | 17.3 | 64 | 54 | 14.74 | 10.43 |
-| 256 kbit/s · RTT 100 ms | rsh (UDP) | 59.2 | 39.7 | 50.0 | 58 | 83 | 3.13 | 5.83 |
-| 256 kbit/s · RTT 100 ms | OpenSSH | 8.6 | 1.6 | 5.3 | 2652 | 250 | 7.47 | 19.30 |
-| 256 kbit/s · RTT 100 ms | ET | 9.8 | 5.3 | 7.0 | 3118 | 249 | 17.66 | 14.06 |
-| 256 kbit/s · RTT 100 ms | mosh | 17.1 | 13.6 | 14.8 | 72 | 48 | 14.75 | 10.42 |
-| RTT 300 ms | rsh (UDP) | 59.0 | 33.7 | 48.3 | 152 | 82 | 3.15 | 5.58 |
-| RTT 300 ms | OpenSSH | 59.5 | 43.5 | 48.3 | 151 | 1886 | 7.35 | 18.51 |
-| RTT 300 ms | ET | 55.5 | 29.1 | 49.3 | 152 | 1862 | 15.62 | 13.96 |
-| RTT 300 ms | mosh | 6.5 | 6.3 | 6.4 | 160 | 22 | 14.76 | 10.28 |
-| 2% loss · RTT 100 ms | rsh (UDP) | 57.5 | 37.0 | 48.1 | 52 | 161 | 3.14 | 6.24 |
-| 2% loss · RTT 100 ms | OpenSSH | 22.3 | 4.9 | 8.3 | 76 | 1460 | 7.68 | 18.67 |
-| 2% loss · RTT 100 ms | ET | 20.4 | 4.5 | 5.5 | 627 | 1182 | 16.94 | 15.07 |
-| 2% loss · RTT 100 ms | mosh | 17.9 | 6.2 | 17.1 | 60 | 56 | 14.79 | 10.57 |
+| LAN | rsh (UDP) | 59.9 | 50.3 | 52.9 | 1 | 83 | 3.13 | 5.56 |
+| LAN | OpenSSH | 59.7 | 47.8 | 52.4 | 1 | 1862 | 7.37 | 18.51 |
+| LAN | ET | 60.0 | 51.3 | 53.5 | 1 | 1841 | 18.07 | 14.29 |
+| LAN | mosh | 45.9 | 35.0 | 38.8 | 10 | 134 | 15.25 | 10.44 |
+| 1 Mbit/s · RTT 100 ms | rsh (UDP) | 59.5 | 45.7 | 49.5 | 53 | 84 | 3.11 | 5.48 |
+| 1 Mbit/s · RTT 100 ms | OpenSSH | 27.6 | 6.8 | 13.8 | 1086 | 979 | 7.38 | 18.80 |
+| 1 Mbit/s · RTT 100 ms | ET | 30.8 | 9.2 | 19.6 | 1238 | 974 | 16.77 | 14.38 |
+| 1 Mbit/s · RTT 100 ms | mosh | 18.3 | 16.2 | 17.5 | 64 | 55 | 14.74 | 10.38 |
+| 256 kbit/s · RTT 100 ms | rsh (UDP) | 59.2 | 40.0 | 50.0 | 57 | 84 | 3.12 | 5.91 |
+| 256 kbit/s · RTT 100 ms | OpenSSH | 9.9 | 5.2 | 5.3 | 3089 | 250 | 7.35 | 19.23 |
+| 256 kbit/s · RTT 100 ms | ET | 9.9 | 5.3 | 7.0 | 3093 | 250 | 18.06 | 14.40 |
+| 256 kbit/s · RTT 100 ms | mosh | 17.1 | 13.7 | 15.1 | 73 | 50 | 14.75 | 10.44 |
+| RTT 300 ms | rsh (UDP) | 59.8 | 46.3 | 50.0 | 152 | 82 | 3.13 | 5.58 |
+| RTT 300 ms | OpenSSH | 58.8 | 37.3 | 49.5 | 152 | 1884 | 7.48 | 18.45 |
+| RTT 300 ms | ET | 55.2 | 20.4 | 49.8 | 152 | 1859 | 16.30 | 14.19 |
+| RTT 300 ms | mosh | 6.6 | 6.3 | 6.4 | 160 | 21 | 14.78 | 10.26 |
+| 2% loss · RTT 100 ms | rsh (UDP) | 58.9 | 43.9 | 50.0 | 52 | 162 | 3.14 | 6.21 |
+| 2% loss · RTT 100 ms | OpenSSH | 15.4 | 2.7 | 4.8 | 193 | 1069 | 7.68 | 18.90 |
+| 2% loss · RTT 100 ms | ET | 19.7 | 4.8 | 9.2 | 569 | 1228 | 16.86 | 14.79 |
+| 2% loss · RTT 100 ms | mosh | 17.9 | 6.3 | 17.4 | 60 | 56 | 14.76 | 10.66 |
 
 ### Random full screen
 
@@ -449,18 +449,18 @@ Every cell changes each frame, exposing bandwidth and frame-gap limits.
 
 | Link | Tool | Avg FPS | 1% low | 5% low | Age ms | RX kbit/s | Client RSS MiB | Server RSS MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 Mbit/s · RTT 100 ms | rsh (UDP) | 24.4 | 20.3 | 21.4 | 100 | 937 | 3.20 | 5.64 |
-| 1 Mbit/s · RTT 100 ms | OpenSSH | 8.2 | 5.9 | 6.3 | 2960 | 978 | 7.40 | 19.67 |
-| 1 Mbit/s · RTT 100 ms | mosh | 16.2 | 14.9 | 15.3 | 106 | 702 | 14.59 | 10.44 |
-| RTT 300 ms | rsh (UDP) | 56.8 | 30.7 | 45.2 | 154 | 2620 | 3.22 | 5.71 |
-| RTT 300 ms | OpenSSH | 54.9 | 12.4 | 43.5 | 152 | 5798 | 7.79 | 18.68 |
-| RTT 300 ms | mosh | 6.6 | 6.3 | 6.4 | 160 | 283 | 14.32 | 10.21 |
-| 2% loss · RTT 100 ms | rsh (UDP) | 55.7 | 26.0 | 42.9 | 54 | 5150 | 3.65 | 5.92 |
-| 2% loss · RTT 100 ms | OpenSSH | 14.1 | 3.9 | 6.2 | 954 | 2154 | 7.63 | 19.49 |
-| 2% loss · RTT 100 ms | mosh | 15.5 | 3.7 | 6.4 | 62 | 794 | 14.59 | 10.80 |
-| 256 kbit/s · RTT 400 ms · 2% loss | rsh (UDP) | 4.7 | 0.6 | 1.6 | 370 | 210 | 3.35 | 5.65 |
-| 256 kbit/s · RTT 400 ms · 2% loss | OpenSSH | 1.6 | 0.5 | 0.6 | 4277 | 248 | 7.47 | 19.55 |
-| 256 kbit/s · RTT 400 ms · 2% loss | mosh | 4.1 | 1.5 | 4.4 | 384 | 185 | 14.34 | 10.44 |
+| 1 Mbit/s · RTT 100 ms | rsh (UDP) | 24.4 | 17.6 | 21.3 | 101 | 942 | 3.16 | 5.70 |
+| 1 Mbit/s · RTT 100 ms | OpenSSH | 8.1 | 6.3 | 6.7 | 3004 | 979 | 7.47 | 19.72 |
+| 1 Mbit/s · RTT 100 ms | mosh | 16.2 | 14.3 | 15.4 | 106 | 702 | 14.62 | 10.45 |
+| RTT 300 ms | rsh (UDP) | 58.5 | 31.4 | 44.2 | 154 | 2720 | 3.19 | 5.78 |
+| RTT 300 ms | OpenSSH | 53.6 | 12.3 | 34.2 | 152 | 5794 | 7.71 | 18.64 |
+| RTT 300 ms | mosh | 6.6 | 6.4 | 6.4 | 162 | 284 | 14.31 | 10.23 |
+| 2% loss · RTT 100 ms | rsh (UDP) | 56.9 | 31.0 | 46.7 | 54 | 5128 | 3.77 | 6.00 |
+| 2% loss · RTT 100 ms | OpenSSH | 10.2 | 3.3 | 5.0 | 3218 | 1420 | 7.59 | 20.08 |
+| 2% loss · RTT 100 ms | mosh | 16.1 | 3.7 | 6.4 | 62 | 796 | 14.44 | 10.92 |
+| 256 kbit/s · RTT 400 ms · 2% loss | rsh (UDP) | 3.6 | 1.0 | 1.3 | 378 | 201 | 3.46 | 5.79 |
+| 256 kbit/s · RTT 400 ms · 2% loss | OpenSSH | 1.8 | 0.4 | 1.2 | 4191 | 238 | 7.58 | 19.51 |
+| 256 kbit/s · RTT 400 ms · 2% loss | mosh | 3.8 | 1.1 | 2.2 | 386 | 184 | 14.43 | 10.49 |
 
 ### Network and memory
 
@@ -479,11 +479,11 @@ static tests and from the other rsh-transport cohort.
 
 ![Moving-link FPS and lows, each evaluation separate](docs/bench/v0.4.3/moving.svg)
 
-Dashboard rsh averages: **39.20 / 32.33 FPS** across the two evaluations.
+Dashboard rsh averages: **37.53 / 36.65 FPS** across the two evaluations.
 
-Random screen rsh averages: **28.42 / 28.13 FPS** across the two evaluations.
+Random screen rsh averages: **27.45 / 27.93 FPS** across the two evaluations.
 
-Coding agent TUI rsh averages: **33.12 / 35.48 FPS** across the two evaluations.
+Coding agent TUI rsh averages: **42.48 / 40.93 FPS** across the two evaluations.
 
 Buffered catch-up bursts are excluded from FPS; frame age, gaps and replay
 application timestamps remain in the [moving comparison](BENCHMARK.md#11-moving-network).

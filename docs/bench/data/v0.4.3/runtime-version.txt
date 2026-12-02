@@ -1,1 +1,1 @@
-rsh 0.4.3 build 0bbf5ccb54b4 protocol 3 handoff 3 platform darwin-aarch64
+rsh 0.4.3 build 5797dd746637 protocol 3 handoff 3 platform darwin-aarch64

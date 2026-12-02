@@ -16,371 +16,371 @@
 <text class="t1" x="16" y="90" font-size="12" font-weight="600">LAN</text>
 <line class="axis" x1="108" y1="96" x2="108" y2="163" stroke-width="1"/>
 <text class="t2" x="102" y="107" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="98" width="474.6" height="11" rx="2"/>
-<rect class="bg" x="108" y="98" width="411.9" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="98" width="411.9" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="98" width="371.5" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="98" width="371.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="588.6" y="107" font-size="11">59.7 fps · 1% 46.7 · 5% 51.8</text>
+<rect class="s-rsh" x="108" y="98" width="476.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="98" width="421.0" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="98" width="421.0" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="98" width="399.8" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="98" width="399.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="590.2" y="107" font-size="11">59.9 fps · 1% 50.3 · 5% 52.9</text>
 <text class="t2" x="102" y="120" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="111" width="476.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="111" width="409.8" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="111" width="409.8" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="111" width="368.1" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="111" width="368.1" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="590.2" y="120" font-size="11">59.9 fps · 1% 46.3 · 5% 51.5</text>
+<rect class="s-rsh_tcp" x="108" y="111" width="475.4" height="11" rx="2"/>
+<rect class="bg" x="108" y="111" width="425.5" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="111" width="425.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="111" width="406.0" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="111" width="406.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="589.4" y="120" font-size="11">59.8 fps · 1% 51.0 · 5% 53.5</text>
 <text class="t2" x="102" y="133" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="124" width="477.0" height="11" rx="2"/>
-<rect class="bg" x="108" y="124" width="407.7" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="124" width="407.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="124" width="393.6" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="124" width="393.6" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="591.0" y="133" font-size="11" font-weight="600">60.0 fps · 1% 49.5 · 5% 51.3</text>
+<rect class="s-ssh" x="108" y="124" width="475.0" height="11" rx="2"/>
+<rect class="bg" x="108" y="124" width="416.6" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="124" width="416.6" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="124" width="380.7" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="124" width="380.7" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="589.0" y="133" font-size="11">59.7 fps · 1% 47.8 · 5% 52.4</text>
 <text class="t2" x="102" y="146" font-size="11" text-anchor="end">ET</text>
 <rect class="s-et" x="108" y="137" width="477.0" height="11" rx="2"/>
-<rect class="bg" x="108" y="137" width="414.1" height="11" rx="2"/>
-<rect class="s-et" x="108" y="137" width="414.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="137" width="385.9" height="11" rx="2"/>
-<rect class="s-et" x="108" y="137" width="385.9" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="591.0" y="146" font-size="11" font-weight="600">60.0 fps · 1% 48.5 · 5% 52.1</text>
+<rect class="bg" x="108" y="137" width="425.5" height="11" rx="2"/>
+<rect class="s-et" x="108" y="137" width="425.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="137" width="408.0" height="11" rx="2"/>
+<rect class="s-et" x="108" y="137" width="408.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="591.0" y="146" font-size="11" font-weight="600">60.0 fps · 1% 51.3 · 5% 53.5</text>
 <text class="t2" x="102" y="159" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="150" width="361.7" height="11" rx="2"/>
-<rect class="bg" x="108" y="150" width="302.3" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="150" width="302.3" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="150" width="284.9" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="150" width="284.9" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="475.7" y="159" font-size="11">45.5 fps · 1% 35.8 · 5% 38.0</text>
+<rect class="s-mosh" x="108" y="150" width="364.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="150" width="308.4" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="150" width="308.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="150" width="278.2" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="150" width="278.2" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="478.8" y="159" font-size="11">45.9 fps · 1% 35.0 · 5% 38.8</text>
 <text class="t1" x="16" y="191" font-size="12" font-weight="600">RTT 100 ms</text>
 <line class="axis" x1="108" y1="197" x2="108" y2="264" stroke-width="1"/>
 <text class="t2" x="102" y="208" font-size="11" text-anchor="end">rsh (UDP)</text>
 <rect class="s-rsh" x="108" y="199" width="474.6" height="11" rx="2"/>
-<rect class="bg" x="108" y="199" width="387.8" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="199" width="387.8" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="199" width="344.2" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="199" width="344.2" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="588.6" y="208" font-size="11">59.7 fps · 1% 43.3 · 5% 48.8</text>
+<rect class="bg" x="108" y="199" width="401.9" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="199" width="401.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="199" width="356.8" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="199" width="356.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="588.6" y="208" font-size="11" font-weight="600">59.6 fps · 1% 44.8 · 5% 50.5</text>
 <text class="t2" x="102" y="221" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="212" width="475.4" height="11" rx="2"/>
-<rect class="bg" x="108" y="212" width="382.2" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="212" width="382.2" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="212" width="359.7" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="212" width="359.7" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="589.4" y="221" font-size="11">59.8 fps · 1% 45.2 · 5% 48.1</text>
+<rect class="s-rsh_tcp" x="108" y="212" width="472.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="212" width="390.0" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="212" width="390.0" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="212" width="315.7" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="212" width="315.7" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="586.2" y="221" font-size="11">59.4 fps · 1% 39.7 · 5% 49.0</text>
 <text class="t2" x="102" y="234" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="225" width="476.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="225" width="384.1" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="225" width="384.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="225" width="358.1" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="225" width="358.1" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="590.2" y="234" font-size="11" font-weight="600">59.9 fps · 1% 45.0 · 5% 48.3</text>
+<rect class="s-ssh" x="108" y="225" width="473.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="225" width="399.8" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="225" width="399.8" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="225" width="340.0" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="225" width="340.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="587.8" y="234" font-size="11">59.5 fps · 1% 42.7 · 5% 50.3</text>
 <text class="t2" x="102" y="247" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="238" width="473.8" height="11" rx="2"/>
-<rect class="bg" x="108" y="238" width="395.5" height="11" rx="2"/>
-<rect class="s-et" x="108" y="238" width="395.5" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="238" width="356.5" height="11" rx="2"/>
-<rect class="s-et" x="108" y="238" width="356.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="587.8" y="247" font-size="11">59.6 fps · 1% 44.8 · 5% 49.8</text>
+<rect class="s-et" x="108" y="238" width="472.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="238" width="403.9" height="11" rx="2"/>
+<rect class="s-et" x="108" y="238" width="403.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="238" width="370.1" height="11" rx="2"/>
+<rect class="s-et" x="108" y="238" width="370.1" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="586.6" y="247" font-size="11">59.4 fps · 1% 46.5 · 5% 50.8</text>
 <text class="t2" x="102" y="260" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="251" width="150.3" height="11" rx="2"/>
-<rect class="bg" x="108" y="251" width="141.2" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="251" width="141.2" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="251" width="138.0" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="251" width="138.0" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="264.3" y="260" font-size="11">18.9 fps · 1% 17.4 · 5% 17.8</text>
+<rect class="s-mosh" x="108" y="251" width="150.4" height="11" rx="2"/>
+<rect class="bg" x="108" y="251" width="142.1" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="251" width="142.1" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="251" width="140.1" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="251" width="140.1" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="264.4" y="260" font-size="11">18.9 fps · 1% 17.6 · 5% 17.9</text>
 <text class="t1" x="16" y="292" font-size="12" font-weight="600">5 Mbit/s · RTT 100 ms</text>
 <line class="axis" x1="108" y1="298" x2="108" y2="365" stroke-width="1"/>
 <text class="t2" x="102" y="309" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="300" width="474.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="300" width="384.1" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="300" width="384.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="300" width="351.8" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="300" width="351.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="588.2" y="309" font-size="11">59.6 fps · 1% 44.2 · 5% 48.3</text>
+<rect class="s-rsh" x="108" y="300" width="476.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="300" width="395.9" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="300" width="395.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="300" width="371.8" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="300" width="371.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="590.6" y="309" font-size="11" font-weight="600">59.9 fps · 1% 46.7 · 5% 49.8</text>
 <text class="t2" x="102" y="322" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="313" width="475.0" height="11" rx="2"/>
-<rect class="bg" x="108" y="313" width="382.2" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="313" width="382.2" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="313" width="351.8" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="313" width="351.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="589.0" y="322" font-size="11" font-weight="600">59.8 fps · 1% 44.2 · 5% 48.1</text>
+<rect class="s-rsh_tcp" x="108" y="313" width="473.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="313" width="401.9" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="313" width="401.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="313" width="358.4" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="313" width="358.4" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="587.8" y="322" font-size="11">59.5 fps · 1% 45.0 · 5% 50.5</text>
 <text class="t2" x="102" y="335" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="326" width="473.8" height="11" rx="2"/>
-<rect class="bg" x="108" y="326" width="391.6" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="326" width="391.6" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="326" width="335.4" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="326" width="335.4" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="587.8" y="335" font-size="11">59.6 fps · 1% 42.2 · 5% 49.3</text>
+<rect class="s-ssh" x="108" y="326" width="474.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="326" width="403.9" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="326" width="403.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="326" width="328.8" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="326" width="328.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="588.6" y="335" font-size="11">59.7 fps · 1% 41.3 · 5% 50.8</text>
 <text class="t2" x="102" y="348" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="339" width="471.4" height="11" rx="2"/>
-<rect class="bg" x="108" y="339" width="389.7" height="11" rx="2"/>
-<rect class="s-et" x="108" y="339" width="389.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="339" width="323.2" height="11" rx="2"/>
-<rect class="s-et" x="108" y="339" width="323.2" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="585.4" y="348" font-size="11">59.3 fps · 1% 40.7 · 5% 49.0</text>
+<rect class="s-et" x="108" y="339" width="470.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="339" width="399.8" height="11" rx="2"/>
+<rect class="s-et" x="108" y="339" width="399.8" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="339" width="279.2" height="11" rx="2"/>
+<rect class="s-et" x="108" y="339" width="279.2" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="584.2" y="348" font-size="11">59.1 fps · 1% 35.1 · 5% 50.3</text>
 <text class="t2" x="102" y="361" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="352" width="148.7" height="11" rx="2"/>
-<rect class="bg" x="108" y="352" width="138.7" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="352" width="138.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="352" width="136.1" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="352" width="136.1" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="262.7" y="361" font-size="11">18.7 fps · 1% 17.1 · 5% 17.5</text>
+<rect class="s-mosh" x="108" y="352" width="150.4" height="11" rx="2"/>
+<rect class="bg" x="108" y="352" width="141.8" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="352" width="141.8" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="352" width="139.1" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="352" width="139.1" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="264.4" y="361" font-size="11">18.9 fps · 1% 17.5 · 5% 17.8</text>
 <text class="t1" x="16" y="393" font-size="12" font-weight="600">1 Mbit/s · RTT 100 ms</text>
 <line class="axis" x1="108" y1="399" x2="108" y2="466" stroke-width="1"/>
 <text class="t2" x="102" y="410" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="401" width="476.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="401" width="395.5" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="401" width="395.5" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="401" width="369.8" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="401" width="369.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="590.2" y="410" font-size="11" font-weight="600">59.9 fps · 1% 46.5 · 5% 49.8</text>
+<rect class="s-rsh" x="108" y="401" width="473.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="401" width="393.9" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="401" width="393.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="401" width="363.3" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="401" width="363.3" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="587.8" y="410" font-size="11">59.5 fps · 1% 45.7 · 5% 49.5</text>
 <text class="t2" x="102" y="423" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="414" width="476.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="414" width="395.5" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="414" width="395.5" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="414" width="371.5" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="414" width="371.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="590.2" y="423" font-size="11" font-weight="600">59.9 fps · 1% 46.7 · 5% 49.8</text>
+<rect class="s-rsh_tcp" x="108" y="414" width="476.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="414" width="403.9" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="414" width="403.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="414" width="366.7" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="414" width="366.7" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="590.6" y="423" font-size="11" font-weight="600">59.9 fps · 1% 46.1 · 5% 50.8</text>
 <text class="t2" x="102" y="436" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="427" width="212.7" height="11" rx="2"/>
-<rect class="bg" x="108" y="427" width="61.4" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="427" width="61.4" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="427" width="54.6" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="427" width="54.6" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="326.7" y="436" font-size="11">26.8 fps · 1% 6.9 · 5% 7.7</text>
+<rect class="s-ssh" x="108" y="427" width="219.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="427" width="109.4" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="427" width="109.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="427" width="54.5" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="427" width="54.5" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="333.6" y="436" font-size="11">27.6 fps · 1% 6.8 · 5% 13.8</text>
 <text class="t2" x="102" y="449" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="440" width="251.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="440" width="155.0" height="11" rx="2"/>
-<rect class="s-et" x="108" y="440" width="155.0" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="440" width="127.2" height="11" rx="2"/>
-<rect class="s-et" x="108" y="440" width="127.2" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="365.2" y="449" font-size="11">31.6 fps · 1% 16.0 · 5% 19.5</text>
+<rect class="s-et" x="108" y="440" width="244.7" height="11" rx="2"/>
+<rect class="bg" x="108" y="440" width="155.7" height="11" rx="2"/>
+<rect class="s-et" x="108" y="440" width="155.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="440" width="73.2" height="11" rx="2"/>
+<rect class="s-et" x="108" y="440" width="73.2" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="358.7" y="449" font-size="11">30.8 fps · 1% 9.2 · 5% 19.6</text>
 <text class="t2" x="102" y="462" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="453" width="146.3" height="11" rx="2"/>
-<rect class="bg" x="108" y="453" width="137.5" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="453" width="137.5" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="453" width="134.7" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="453" width="134.7" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="260.3" y="462" font-size="11">18.4 fps · 1% 16.9 · 5% 17.3</text>
+<rect class="s-mosh" x="108" y="453" width="145.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="453" width="138.9" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="453" width="138.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="453" width="129.2" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="453" width="129.2" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="259.6" y="462" font-size="11">18.3 fps · 1% 16.2 · 5% 17.5</text>
 <text class="t1" x="16" y="494" font-size="12" font-weight="600">256 kbit/s · RTT 100 ms</text>
 <line class="axis" x1="108" y1="500" x2="108" y2="567" stroke-width="1"/>
 <text class="t2" x="102" y="511" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="502" width="470.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="502" width="397.5" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="502" width="397.5" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="502" width="315.5" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="502" width="315.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="584.2" y="511" font-size="11" font-weight="600">59.2 fps · 1% 39.7 · 5% 50.0</text>
+<rect class="s-rsh" x="108" y="502" width="471.4" height="11" rx="2"/>
+<rect class="bg" x="108" y="502" width="397.8" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="502" width="397.8" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="502" width="318.3" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="502" width="318.3" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="585.4" y="511" font-size="11">59.2 fps · 1% 40.0 · 5% 50.0</text>
 <text class="t2" x="102" y="524" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="515" width="470.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="515" width="389.7" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="515" width="389.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="515" width="320.6" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="515" width="320.6" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="584.2" y="524" font-size="11" font-weight="600">59.2 fps · 1% 40.3 · 5% 49.0</text>
+<rect class="s-rsh_tcp" x="108" y="515" width="471.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="515" width="401.9" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="515" width="401.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="515" width="341.5" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="515" width="341.5" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="585.8" y="524" font-size="11" font-weight="600">59.3 fps · 1% 42.9 · 5% 50.5</text>
 <text class="t2" x="102" y="537" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="528" width="68.4" height="11" rx="2"/>
-<rect class="bg" x="108" y="528" width="41.9" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="528" width="41.9" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="528" width="12.9" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="528" width="12.9" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="182.4" y="537" font-size="11">8.6 fps · 1% 1.6 · 5% 5.3</text>
+<rect class="s-ssh" x="108" y="528" width="78.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="528" width="42.1" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="528" width="42.1" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="528" width="41.5" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="528" width="41.5" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="192.8" y="537" font-size="11">9.9 fps · 1% 5.2 · 5% 5.3</text>
 <text class="t2" x="102" y="550" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="541" width="77.9" height="11" rx="2"/>
-<rect class="bg" x="108" y="541" width="55.4" height="11" rx="2"/>
-<rect class="s-et" x="108" y="541" width="55.4" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="541" width="41.9" height="11" rx="2"/>
-<rect class="s-et" x="108" y="541" width="41.9" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="191.9" y="550" font-size="11">9.8 fps · 1% 5.3 · 5% 7.0</text>
+<rect class="s-et" x="108" y="541" width="78.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="541" width="55.6" height="11" rx="2"/>
+<rect class="s-et" x="108" y="541" width="55.6" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="541" width="42.0" height="11" rx="2"/>
+<rect class="s-et" x="108" y="541" width="42.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="192.8" y="550" font-size="11">9.9 fps · 1% 5.3 · 5% 7.0</text>
 <text class="t2" x="102" y="563" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="554" width="135.9" height="11" rx="2"/>
-<rect class="bg" x="108" y="554" width="117.6" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="554" width="117.6" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="554" width="107.7" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="554" width="107.7" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="249.9" y="563" font-size="11">17.1 fps · 1% 13.6 · 5% 14.8</text>
+<rect class="s-mosh" x="108" y="554" width="136.1" height="11" rx="2"/>
+<rect class="bg" x="108" y="554" width="119.8" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="554" width="119.8" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="554" width="109.1" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="554" width="109.1" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="250.1" y="563" font-size="11">17.1 fps · 1% 13.7 · 5% 15.1</text>
 <text class="t1" x="16" y="595" font-size="12" font-weight="600">64 kbit/s · RTT 100 ms</text>
 <line class="axis" x1="108" y1="601" x2="108" y2="668" stroke-width="1"/>
 <text class="t2" x="102" y="612" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="603" width="345.4" height="11" rx="2"/>
-<rect class="bg" x="108" y="603" width="308.1" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="603" width="308.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="603" width="125.4" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="603" width="125.4" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="459.4" y="612" font-size="11" font-weight="600">43.5 fps · 1% 15.8 · 5% 38.8</text>
+<rect class="s-rsh" x="108" y="603" width="349.3" height="11" rx="2"/>
+<rect class="bg" x="108" y="603" width="315.7" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="603" width="315.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="603" width="171.5" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="603" width="171.5" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="463.3" y="612" font-size="11" font-weight="600">43.9 fps · 1% 21.6 · 5% 39.7</text>
 <text class="t2" x="102" y="625" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="616" width="280.6" height="11" rx="2"/>
-<rect class="bg" x="108" y="616" width="186.6" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="616" width="186.6" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="616" width="94.6" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="616" width="94.6" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="394.6" y="625" font-size="11">35.3 fps · 1% 11.9 · 5% 23.5</text>
+<rect class="s-rsh_tcp" x="108" y="616" width="287.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="616" width="223.5" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="616" width="223.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="616" width="106.8" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="616" width="106.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="401.6" y="625" font-size="11">36.2 fps · 1% 13.4 · 5% 28.1</text>
 <text class="t2" x="102" y="638" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="629" width="19.9" height="11" rx="2"/>
-<rect class="bg" x="108" y="629" width="14.0" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="629" width="14.0" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="629" width="12.5" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="629" width="12.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="133.9" y="638" font-size="11">2.5 fps · 1% 1.6 · 5% 1.8</text>
+<rect class="s-ssh" x="108" y="629" width="20.7" height="11" rx="2"/>
+<rect class="bg" x="108" y="629" width="13.7" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="629" width="13.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="629" width="13.0" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="629" width="13.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="134.7" y="638" font-size="11">2.6 fps · 1% 1.6 · 5% 1.7</text>
 <text class="t2" x="102" y="651" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="642" width="21.9" height="11" rx="2"/>
+<rect class="s-et" x="108" y="642" width="20.7" height="11" rx="2"/>
 <rect class="bg" x="108" y="642" width="14.0" height="11" rx="2"/>
 <rect class="s-et" x="108" y="642" width="14.0" height="11" rx="2" opacity="0.8"/>
 <rect class="bg" x="108" y="642" width="14.0" height="11" rx="2"/>
 <rect class="s-et" x="108" y="642" width="14.0" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="135.9" y="651" font-size="11">2.8 fps · 1% 1.8 · 5% 1.8</text>
+<text class="t1" x="134.7" y="651" font-size="11">2.6 fps · 1% 1.8 · 5% 1.8</text>
 <text class="t2" x="102" y="664" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="655" width="104.1" height="11" rx="2"/>
-<rect class="bg" x="108" y="655" width="72.9" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="655" width="72.9" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="655" width="63.9" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="655" width="63.9" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="218.1" y="664" font-size="11">13.1 fps · 1% 8.0 · 5% 9.2</text>
+<rect class="s-mosh" x="108" y="655" width="104.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="655" width="78.5" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="655" width="78.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="655" width="62.1" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="655" width="62.1" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="218.2" y="664" font-size="11">13.1 fps · 1% 7.8 · 5% 9.9</text>
 <text class="t1" x="16" y="696" font-size="12" font-weight="600">512 kbit/s · RTT 200 ms · 1% loss</text>
 <line class="axis" x1="108" y1="702" x2="108" y2="769" stroke-width="1"/>
 <text class="t2" x="102" y="713" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="704" width="473.4" height="11" rx="2"/>
-<rect class="bg" x="108" y="704" width="395.5" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="704" width="395.5" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="704" width="351.8" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="704" width="351.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="587.4" y="713" font-size="11" font-weight="600">59.5 fps · 1% 44.2 · 5% 49.8</text>
+<rect class="s-rsh" x="108" y="704" width="472.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="704" width="401.9" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="704" width="401.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="704" width="319.5" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="704" width="319.5" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="586.6" y="713" font-size="11" font-weight="600">59.4 fps · 1% 40.2 · 5% 50.5</text>
 <text class="t2" x="102" y="726" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="717" width="375.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="717" width="279.9" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="717" width="279.9" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="717" width="39.5" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="717" width="39.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="489.2" y="726" font-size="11">47.2 fps · 1% 5.0 · 5% 35.2</text>
+<rect class="s-rsh_tcp" x="108" y="717" width="345.3" height="11" rx="2"/>
+<rect class="bg" x="108" y="717" width="221.6" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="717" width="221.6" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="717" width="29.4" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="717" width="29.4" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="459.3" y="726" font-size="11">43.4 fps · 1% 3.7 · 5% 27.9</text>
 <text class="t2" x="102" y="739" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="730" width="105.3" height="11" rx="2"/>
-<rect class="bg" x="108" y="730" width="30.5" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="730" width="30.5" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="730" width="25.9" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="730" width="25.9" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="219.3" y="739" font-size="11">13.2 fps · 1% 3.3 · 5% 3.8</text>
+<rect class="s-ssh" x="108" y="730" width="123.7" height="11" rx="2"/>
+<rect class="bg" x="108" y="730" width="83.5" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="730" width="83.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="730" width="35.8" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="730" width="35.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="237.7" y="739" font-size="11">15.5 fps · 1% 4.5 · 5% 10.5</text>
 <text class="t2" x="102" y="752" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="743" width="87.1" height="11" rx="2"/>
-<rect class="bg" x="108" y="743" width="30.4" height="11" rx="2"/>
-<rect class="s-et" x="108" y="743" width="30.4" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="743" width="9.1" height="11" rx="2"/>
-<rect class="s-et" x="108" y="743" width="9.1" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="201.1" y="752" font-size="11">10.9 fps · 1% 1.1 · 5% 3.8</text>
+<rect class="s-et" x="108" y="743" width="128.5" height="11" rx="2"/>
+<rect class="bg" x="108" y="743" width="82.7" height="11" rx="2"/>
+<rect class="s-et" x="108" y="743" width="82.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="743" width="14.0" height="11" rx="2"/>
+<rect class="s-et" x="108" y="743" width="14.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="242.5" y="752" font-size="11">16.1 fps · 1% 1.8 · 5% 10.4</text>
 <text class="t2" x="102" y="765" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="756" width="74.7" height="11" rx="2"/>
-<rect class="bg" x="108" y="756" width="71.1" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="756" width="71.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="756" width="69.1" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="756" width="69.1" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="188.7" y="765" font-size="11">9.4 fps · 1% 8.7 · 5% 8.9</text>
+<rect class="s-mosh" x="108" y="756" width="73.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="756" width="71.5" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="756" width="71.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="756" width="68.7" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="756" width="68.7" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="187.2" y="765" font-size="11">9.2 fps · 1% 8.6 · 5% 9.0</text>
 <text class="t1" x="16" y="797" font-size="12" font-weight="600">256 kbit/s · RTT 400 ms · 2% loss</text>
 <line class="axis" x1="108" y1="803" x2="108" y2="870" stroke-width="1"/>
 <text class="t2" x="102" y="814" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="805" width="450.8" height="11" rx="2"/>
-<rect class="bg" x="108" y="805" width="380.4" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="805" width="380.4" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="805" width="252.4" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="805" width="252.4" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="564.8" y="814" font-size="11" font-weight="600">56.7 fps · 1% 31.7 · 5% 47.8</text>
+<rect class="s-rsh" x="108" y="805" width="436.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="805" width="370.1" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="805" width="370.1" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="805" width="242.6" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="805" width="242.6" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="550.8" y="814" font-size="11" font-weight="600">54.9 fps · 1% 30.5 · 5% 46.5</text>
 <text class="t2" x="102" y="827" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="818" width="205.1" height="11" rx="2"/>
-<rect class="bg" x="108" y="818" width="55.6" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="818" width="55.6" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="818" width="16.7" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="818" width="16.7" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="319.1" y="827" font-size="11">25.8 fps · 1% 2.1 · 5% 7.0</text>
+<rect class="s-rsh_tcp" x="108" y="818" width="218.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="818" width="58.9" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="818" width="58.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="818" width="16.4" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="818" width="16.4" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="332.8" y="827" font-size="11">27.5 fps · 1% 2.1 · 5% 7.4</text>
 <text class="t2" x="102" y="840" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="831" width="54.5" height="11" rx="2"/>
-<rect class="bg" x="108" y="831" width="15.3" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="831" width="15.3" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="831" width="12.9" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="831" width="12.9" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="168.5" y="840" font-size="11">6.8 fps · 1% 1.6 · 5% 1.9</text>
+<rect class="s-ssh" x="108" y="831" width="44.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="831" width="14.0" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="831" width="14.0" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="831" width="7.9" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="831" width="7.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="158.2" y="840" font-size="11">5.6 fps · 1% 1.0 · 5% 1.8</text>
 <text class="t2" x="102" y="853" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="844" width="59.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="844" width="42.1" height="11" rx="2"/>
-<rect class="s-et" x="108" y="844" width="42.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="844" width="6.3" height="11" rx="2"/>
-<rect class="s-et" x="108" y="844" width="6.3" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="173.2" y="853" font-size="11">7.4 fps · 1% 0.8 · 5% 5.3</text>
+<rect class="s-et" x="108" y="844" width="42.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="844" width="13.2" height="11" rx="2"/>
+<rect class="s-et" x="108" y="844" width="13.2" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="844" width="9.9" height="11" rx="2"/>
+<rect class="s-et" x="108" y="844" width="9.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="156.2" y="853" font-size="11">5.3 fps · 1% 1.2 · 5% 1.7</text>
 <text class="t2" x="102" y="866" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="857" width="34.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="857" width="34.7" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="857" width="34.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="857" width="9.5" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="857" width="9.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="148.7" y="866" font-size="11">4.3 fps · 1% 1.2 · 5% 4.4</text>
+<rect class="s-mosh" x="108" y="857" width="36.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="857" width="36.0" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="857" width="36.0" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="857" width="9.4" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="857" width="9.4" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="150.2" y="866" font-size="11">4.5 fps · 1% 1.2 · 5% 4.5</text>
 <text class="t1" x="16" y="898" font-size="12" font-weight="600">RTT 300 ms</text>
 <line class="axis" x1="108" y1="904" x2="108" y2="971" stroke-width="1"/>
 <text class="t2" x="102" y="915" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="906" width="468.7" height="11" rx="2"/>
-<rect class="bg" x="108" y="906" width="384.1" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="906" width="384.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="906" width="267.7" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="906" width="267.7" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="582.7" y="915" font-size="11">59.0 fps · 1% 33.7 · 5% 48.3</text>
+<rect class="s-rsh" x="108" y="906" width="475.4" height="11" rx="2"/>
+<rect class="bg" x="108" y="906" width="397.8" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="906" width="397.8" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="906" width="368.4" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="906" width="368.4" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="589.4" y="915" font-size="11" font-weight="600">59.8 fps · 1% 46.3 · 5% 50.0</text>
 <text class="t2" x="102" y="928" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="919" width="465.9" height="11" rx="2"/>
-<rect class="bg" x="108" y="919" width="382.2" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="919" width="382.2" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="919" width="325.8" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="919" width="325.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="579.9" y="928" font-size="11">58.6 fps · 1% 41.0 · 5% 48.1</text>
+<rect class="s-rsh_tcp" x="108" y="919" width="465.1" height="11" rx="2"/>
+<rect class="bg" x="108" y="919" width="395.9" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="919" width="395.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="919" width="327.4" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="919" width="327.4" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="579.1" y="928" font-size="11">58.5 fps · 1% 41.2 · 5% 49.8</text>
 <text class="t2" x="102" y="941" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="932" width="473.0" height="11" rx="2"/>
-<rect class="bg" x="108" y="932" width="384.1" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="932" width="384.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="932" width="345.7" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="932" width="345.7" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="587.0" y="941" font-size="11" font-weight="600">59.5 fps · 1% 43.5 · 5% 48.3</text>
+<rect class="s-ssh" x="108" y="932" width="467.5" height="11" rx="2"/>
+<rect class="bg" x="108" y="932" width="393.9" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="932" width="393.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="932" width="296.9" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="932" width="296.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="581.5" y="941" font-size="11">58.8 fps · 1% 37.3 · 5% 49.5</text>
 <text class="t2" x="102" y="954" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="945" width="441.6" height="11" rx="2"/>
-<rect class="bg" x="108" y="945" width="391.6" height="11" rx="2"/>
-<rect class="s-et" x="108" y="945" width="391.6" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="945" width="231.1" height="11" rx="2"/>
-<rect class="s-et" x="108" y="945" width="231.1" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="555.6" y="954" font-size="11">55.5 fps · 1% 29.1 · 5% 49.3</text>
+<rect class="s-et" x="108" y="945" width="439.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="945" width="395.9" height="11" rx="2"/>
+<rect class="s-et" x="108" y="945" width="395.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="945" width="162.0" height="11" rx="2"/>
+<rect class="s-et" x="108" y="945" width="162.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="553.6" y="954" font-size="11">55.2 fps · 1% 20.4 · 5% 49.8</text>
 <text class="t2" x="102" y="967" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="958" width="52.1" height="11" rx="2"/>
-<rect class="bg" x="108" y="958" width="50.8" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="958" width="50.8" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="958" width="50.3" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="958" width="50.3" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="166.1" y="967" font-size="11">6.5 fps · 1% 6.3 · 5% 6.4</text>
+<rect class="s-mosh" x="108" y="958" width="52.5" height="11" rx="2"/>
+<rect class="bg" x="108" y="958" width="51.0" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="958" width="51.0" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="958" width="50.4" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="958" width="50.4" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="166.5" y="967" font-size="11">6.6 fps · 1% 6.3 · 5% 6.4</text>
 <text class="t1" x="16" y="999" font-size="12" font-weight="600">2% loss · RTT 100 ms</text>
 <line class="axis" x1="108" y1="1005" x2="108" y2="1072" stroke-width="1"/>
 <text class="t2" x="102" y="1016" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="1007" width="457.5" height="11" rx="2"/>
-<rect class="bg" x="108" y="1007" width="382.2" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="1007" width="382.2" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="1007" width="294.4" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="1007" width="294.4" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="571.5" y="1016" font-size="11" font-weight="600">57.5 fps · 1% 37.0 · 5% 48.1</text>
+<rect class="s-rsh" x="108" y="1007" width="468.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="1007" width="397.8" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="1007" width="397.8" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="1007" width="349.0" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="1007" width="349.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="582.6" y="1016" font-size="11" font-weight="600">58.9 fps · 1% 43.9 · 5% 50.0</text>
 <text class="t2" x="102" y="1029" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="1020" width="320.8" height="11" rx="2"/>
-<rect class="bg" x="108" y="1020" width="132.7" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="1020" width="132.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="1020" width="52.5" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="1020" width="52.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="434.8" y="1029" font-size="11">40.4 fps · 1% 6.6 · 5% 16.7</text>
+<rect class="s-rsh_tcp" x="108" y="1020" width="313.5" height="11" rx="2"/>
+<rect class="bg" x="108" y="1020" width="130.4" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="1020" width="130.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="1020" width="51.9" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="1020" width="51.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="427.5" y="1029" font-size="11">39.4 fps · 1% 6.5 · 5% 16.4</text>
 <text class="t2" x="102" y="1042" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="1033" width="177.3" height="11" rx="2"/>
-<rect class="bg" x="108" y="1033" width="65.8" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="1033" width="65.8" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="1033" width="39.1" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="1033" width="39.1" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="291.3" y="1042" font-size="11">22.3 fps · 1% 4.9 · 5% 8.3</text>
+<rect class="s-ssh" x="108" y="1033" width="122.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="1033" width="38.5" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="1033" width="38.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="1033" width="21.7" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="1033" width="21.7" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="236.9" y="1042" font-size="11">15.4 fps · 1% 2.7 · 5% 4.8</text>
 <text class="t2" x="102" y="1055" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="1046" width="161.8" height="11" rx="2"/>
-<rect class="bg" x="108" y="1046" width="43.5" height="11" rx="2"/>
-<rect class="s-et" x="108" y="1046" width="43.5" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="1046" width="35.8" height="11" rx="2"/>
-<rect class="s-et" x="108" y="1046" width="35.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="275.8" y="1055" font-size="11">20.4 fps · 1% 4.5 · 5% 5.5</text>
+<rect class="s-et" x="108" y="1046" width="156.7" height="11" rx="2"/>
+<rect class="bg" x="108" y="1046" width="73.3" height="11" rx="2"/>
+<rect class="s-et" x="108" y="1046" width="73.3" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="1046" width="38.1" height="11" rx="2"/>
+<rect class="s-et" x="108" y="1046" width="38.1" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="270.7" y="1055" font-size="11">19.7 fps · 1% 4.8 · 5% 9.2</text>
 <text class="t2" x="102" y="1068" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="1059" width="142.3" height="11" rx="2"/>
-<rect class="bg" x="108" y="1059" width="136.1" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="1059" width="136.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="1059" width="49.5" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="1059" width="49.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="256.3" y="1068" font-size="11">17.9 fps · 1% 6.2 · 5% 17.1</text>
+<rect class="s-mosh" x="108" y="1059" width="142.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="1059" width="138.6" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="1059" width="138.6" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="1059" width="50.0" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="1059" width="50.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="256.8" y="1068" font-size="11">17.9 fps · 1% 6.3 · 5% 17.4</text>
 </svg>

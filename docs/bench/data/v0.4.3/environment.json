@@ -1,17 +1,17 @@
 {
   "version": "0.4.3",
-  "source_build_id": "0bbf5ccb54b4",
-  "runtime_version": "rsh 0.4.3 build 0bbf5ccb54b4 protocol 3 handoff 3 platform darwin-aarch64",
+  "source_build_id": "5797dd746637",
+  "runtime_version": "rsh 0.4.3 build 5797dd746637 protocol 3 handoff 3 platform darwin-aarch64",
   "platform": {
     "host": "ProductName:\t\tmacOS\nProductVersion:\t\t27.0.1\nBuildVersion:\t\t26A434\n",
     "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
     "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)"
   },
   "dist_files": {
-    "rsh-linux-x86_64": "2cbae70a65ca88cfb412bba787bd4847f51a8fe89dfaaee47779631df92ed9f6",
-    "rsh-linux-aarch64": "604e0bcd67e81f80c8527788e50f4ea74657a23df2b329581da81cbfd4afe047",
-    "rsh-darwin-aarch64": "d1bf5402d60b8637a6db487e7c8db50ca4631e44f0e63dc59ddafe9fb24f8033",
-    "rsh-darwin-x86_64": "b70f5bcbeb3041d7784a2f81e39e06e63572e83394151e9b8ab26946ba0a70db"
+    "rsh-linux-x86_64": "748a14ed368bf0a59e73fb46b52240fc6169c7991e7d863829043d60dd8a9908",
+    "rsh-linux-aarch64": "a9c0750c9b4e195be303eebf3aedb80f3f3a80ca6494ed8c3870cf9bee6e075c",
+    "rsh-darwin-aarch64": "32d53fb07bb278d8d2f750d6888300337a3c90c304c0e11dee2dcf7c6acc12e6",
+    "rsh-darwin-x86_64": "be3da1ded6834a3a154872629c1a23b02ba1b3caacc36b32525f8fd70cd1bd9d"
   },
   "harness_files": {
     "benchmark/lab/lab.py": "a51c7f3c5bd7d4ee06da9c1e096d46157ff1a7fd3ded6cd2faa1d24330c1edfd",
@@ -22,64 +22,64 @@
   "endpoint_provenance": [
     {
       "container": "rl-0-srv",
-      "version": "rsh 0.4.3 build 0bbf5ccb54b4 protocol 3 handoff 3 platform linux-aarch64",
-      "sha256": "604e0bcd67e81f80c8527788e50f4ea74657a23df2b329581da81cbfd4afe047",
+      "version": "rsh 0.4.3 build 5797dd746637 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "a9c0750c9b4e195be303eebf3aedb80f3f3a80ca6494ed8c3870cf9bee6e075c",
       "python": "Python 3.12.3",
       "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
       "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
     },
     {
       "container": "rl-0-cli",
-      "version": "rsh 0.4.3 build 0bbf5ccb54b4 protocol 3 handoff 3 platform linux-aarch64",
-      "sha256": "604e0bcd67e81f80c8527788e50f4ea74657a23df2b329581da81cbfd4afe047",
+      "version": "rsh 0.4.3 build 5797dd746637 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "a9c0750c9b4e195be303eebf3aedb80f3f3a80ca6494ed8c3870cf9bee6e075c",
       "python": "Python 3.12.3",
       "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
       "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
     },
     {
       "container": "rl-1-srv",
-      "version": "rsh 0.4.3 build 0bbf5ccb54b4 protocol 3 handoff 3 platform linux-aarch64",
-      "sha256": "604e0bcd67e81f80c8527788e50f4ea74657a23df2b329581da81cbfd4afe047",
+      "version": "rsh 0.4.3 build 5797dd746637 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "a9c0750c9b4e195be303eebf3aedb80f3f3a80ca6494ed8c3870cf9bee6e075c",
       "python": "Python 3.12.3",
       "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
       "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
     },
     {
       "container": "rl-1-cli",
-      "version": "rsh 0.4.3 build 0bbf5ccb54b4 protocol 3 handoff 3 platform linux-aarch64",
-      "sha256": "604e0bcd67e81f80c8527788e50f4ea74657a23df2b329581da81cbfd4afe047",
+      "version": "rsh 0.4.3 build 5797dd746637 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "a9c0750c9b4e195be303eebf3aedb80f3f3a80ca6494ed8c3870cf9bee6e075c",
       "python": "Python 3.12.3",
       "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
       "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
     },
     {
       "container": "rl-2-srv",
-      "version": "rsh 0.4.3 build 0bbf5ccb54b4 protocol 3 handoff 3 platform linux-aarch64",
-      "sha256": "604e0bcd67e81f80c8527788e50f4ea74657a23df2b329581da81cbfd4afe047",
+      "version": "rsh 0.4.3 build 5797dd746637 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "a9c0750c9b4e195be303eebf3aedb80f3f3a80ca6494ed8c3870cf9bee6e075c",
       "python": "Python 3.12.3",
       "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
       "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
     },
     {
       "container": "rl-2-cli",
-      "version": "rsh 0.4.3 build 0bbf5ccb54b4 protocol 3 handoff 3 platform linux-aarch64",
-      "sha256": "604e0bcd67e81f80c8527788e50f4ea74657a23df2b329581da81cbfd4afe047",
+      "version": "rsh 0.4.3 build 5797dd746637 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "a9c0750c9b4e195be303eebf3aedb80f3f3a80ca6494ed8c3870cf9bee6e075c",
       "python": "Python 3.12.3",
       "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
       "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
     },
     {
       "container": "rl-3-srv",
-      "version": "rsh 0.4.3 build 0bbf5ccb54b4 protocol 3 handoff 3 platform linux-aarch64",
-      "sha256": "604e0bcd67e81f80c8527788e50f4ea74657a23df2b329581da81cbfd4afe047",
+      "version": "rsh 0.4.3 build 5797dd746637 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "a9c0750c9b4e195be303eebf3aedb80f3f3a80ca6494ed8c3870cf9bee6e075c",
       "python": "Python 3.12.3",
       "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
       "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
     },
     {
       "container": "rl-3-cli",
-      "version": "rsh 0.4.3 build 0bbf5ccb54b4 protocol 3 handoff 3 platform linux-aarch64",
-      "sha256": "604e0bcd67e81f80c8527788e50f4ea74657a23df2b329581da81cbfd4afe047",
+      "version": "rsh 0.4.3 build 5797dd746637 protocol 3 handoff 3 platform linux-aarch64",
+      "sha256": "a9c0750c9b4e195be303eebf3aedb80f3f3a80ca6494ed8c3870cf9bee6e075c",
       "python": "Python 3.12.3",
       "kernel": "7.2.12-orbstack-00394-gbecdd6130068",
       "packages": "et\t7.0.0-noble1\niproute2\t6.1.0-1ubuntu6.4\nmosh\t1.4.0-1ubuntu3\nopenssh-client\t1:9.6p1-3ubuntu13.20\nopenssh-server\t1:9.6p1-3ubuntu13.20\npython3-pyte\t0.8.0-2\n"
@@ -132,7 +132,7 @@
   "static_status": {
     "state": "finished",
     "jobs": 700,
-    "sha256": "e4db563ad3d73651faf91258108059b503a0b3813a58eb4f80514e3d9c720ea3",
+    "sha256": "e740be2d928d6cd6560c96734dbf046ce8d9e48fdeea686728faec66128ca9eb",
     "errors": 2
   }
 }

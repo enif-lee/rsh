@@ -263,6 +263,38 @@ pub(crate) fn find_scroll_in_range(
     best
 }
 
+fn sample_range_has_scroll(
+    sc: &[u64],
+    sp: &[u64],
+    cur_hashes: &[u64],
+    prev_hashes: &[u64],
+    blank_hash: u64,
+    lo: usize,
+    hi: usize,
+) -> bool {
+    if hi > sc.len() || hi.saturating_sub(lo) < 3 {
+        return false;
+    }
+    let span = (hi - lo) as isize;
+    for k in (1..span).flat_map(|k| [k, -k]) {
+        let mut changed = 0usize;
+        for i in lo..hi {
+            let j = i as isize + k;
+            let same = j >= lo as isize && (j as usize) < hi && sc[i] == sp[j as usize];
+            if same {
+                changed +=
+                    usize::from(cur_hashes[i] != prev_hashes[i] && cur_hashes[i] != blank_hash);
+                if changed >= 2 {
+                    return true;
+                }
+            } else {
+                changed = 0;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 pub(crate) fn scroll_change_with_blank(
     current: &[u64],
@@ -316,6 +348,8 @@ where
         },
     ];
 
+    let mut sample_cache: Option<(Vec<u64>, Vec<u64>)> = None;
+
     let mut moves = Vec::with_capacity(MAX_SCROLL_MOVES);
     let mut ranges = vec![(0usize, rows)];
     while moves.len() < MAX_SCROLL_MOVES {
@@ -353,65 +387,109 @@ where
             if non_blank_diff >= 3
                 && (exact.is_none() || (exact_matched <= 3 && exact_matched + 2 < diff_rows))
             {
-                for profile in &mut profiles {
-                    let min_cols = profile.left + profile.right + 8;
-                    if cols < min_cols {
-                        continue;
-                    }
-                    // If the excluded margin columns are identical across every
-                    // row in both `cur` and `prev` within `diff_lo..diff_hi`,
-                    // interior hashing cannot discover any match that exact
-                    // hashing missed on those changed rows.
-                    let right_start = cols - profile.right;
-                    let ref_row = cur_row(diff_lo);
-                    let margins_uniform = (diff_lo..diff_hi).all(|r| {
-                        let cr = cur_row(r);
-                        let pr = prev_row(r);
-                        (0..profile.left).all(|c| {
-                            same_cell(&cr[Column(c)], &ref_row[Column(c)])
-                                && same_cell(&pr[Column(c)], &ref_row[Column(c)])
-                        }) && (right_start..cols).all(|c| {
-                            same_cell(&cr[Column(c)], &ref_row[Column(c)])
-                                && same_cell(&pr[Column(c)], &ref_row[Column(c)])
-                        })
-                    });
-                    if margins_uniform {
-                        continue;
-                    }
-                    let (ic, ip, ib) = profile.cache.get_or_insert_with(|| {
-                        let from = profile.left;
-                        let to = cols - profile.right;
-                        let ib = hash_row_range(blank_row, from, to);
-                        let mut ic = vec![ib; rows];
-                        let mut ip = vec![ib; rows];
+                // Zero-false-negative 6-column pre-filter over the intersection
+                // `6..(cols - 2)` shared by both partial profiles: any block
+                // that matches across `left..(cols - right)` with `left <= 6`
+                // and `right <= 2` must also match on these 6 columns.
+                let sample_has_scroll = if cols >= 16 {
+                    let (sc, sp) = sample_cache.get_or_insert_with(|| {
+                        let inner_lo = 6usize;
+                        let inner_hi = cols - 2;
+                        let inner_w = inner_hi - inner_lo;
+                        let sample_cols = [
+                            inner_lo,
+                            (inner_lo + 8).min(inner_hi - 1),
+                            (inner_lo + 9).min(inner_hi - 1),
+                            (inner_lo + 10).min(inner_hi - 1),
+                            inner_lo + inner_w / 2,
+                            inner_hi - 1,
+                        ];
+                        let sb = hash_row_cols(blank_row, &sample_cols);
+                        let mut sc = vec![sb; rows];
+                        let mut sp = vec![sb; rows];
                         for r in 0..rows {
                             if cur_hashes[r] == prev_hashes[r] {
                                 if cur_hashes[r] != blank_hash {
-                                    let h = hash_row_range(cur_row(r), from, to);
-                                    ic[r] = h;
-                                    ip[r] = h;
+                                    let h = hash_row_cols(cur_row(r), &sample_cols);
+                                    sc[r] = h;
+                                    sp[r] = h;
                                 }
                             } else {
                                 if cur_hashes[r] != blank_hash {
-                                    ic[r] = hash_row_range(cur_row(r), from, to);
+                                    sc[r] = hash_row_cols(cur_row(r), &sample_cols);
                                 }
                                 if prev_hashes[r] != blank_hash {
-                                    ip[r] = hash_row_range(prev_row(r), from, to);
+                                    sp[r] = hash_row_cols(prev_row(r), &sample_cols);
                                 }
                             }
                         }
-                        (ic, ip, ib)
+                        (sc, sp)
                     });
-                    if let Some(m) = find_scroll_in_range(ic, ip, Some(*ib), lo, hi) {
-                        let m_len = m.b - m.a;
-                        let best_len = best.map_or(0, |b| b.b - b.a);
-                        let min_gain = if exact.is_some() { 2 } else { 1 };
-                        if m_len >= best_len + min_gain {
-                            best = Some(m);
-                            // Stop hashing further margin profiles once this
-                            // profile already explains almost all changed rows.
-                            if m_len + 4 >= diff_rows {
-                                break;
+                    sample_range_has_scroll(sc, sp, cur_hashes, prev_hashes, blank_hash, lo, hi)
+                } else {
+                    true
+                };
+                if sample_has_scroll {
+                    for profile in &mut profiles {
+                        let min_cols = profile.left + profile.right + 8;
+                        if cols < min_cols {
+                            continue;
+                        }
+                        // If the excluded margin columns are identical across every
+                        // row in both `cur` and `prev` within `diff_lo..diff_hi`,
+                        // interior hashing cannot discover any match that exact
+                        // hashing missed on those changed rows.
+                        let right_start = cols - profile.right;
+                        let ref_row = cur_row(diff_lo);
+                        let margins_uniform = (diff_lo..diff_hi).all(|r| {
+                            let cr = cur_row(r);
+                            let pr = prev_row(r);
+                            (0..profile.left).all(|c| {
+                                same_cell(&cr[Column(c)], &ref_row[Column(c)])
+                                    && same_cell(&pr[Column(c)], &ref_row[Column(c)])
+                            }) && (right_start..cols).all(|c| {
+                                same_cell(&cr[Column(c)], &ref_row[Column(c)])
+                                    && same_cell(&pr[Column(c)], &ref_row[Column(c)])
+                            })
+                        });
+                        if margins_uniform {
+                            continue;
+                        }
+                        let (ic, ip, ib) = profile.cache.get_or_insert_with(|| {
+                            let from = profile.left;
+                            let to = cols - profile.right;
+                            let ib = hash_row_range(blank_row, from, to);
+                            let mut ic = vec![ib; rows];
+                            let mut ip = vec![ib; rows];
+                            for r in 0..rows {
+                                if cur_hashes[r] == prev_hashes[r] {
+                                    if cur_hashes[r] != blank_hash {
+                                        let h = hash_row_range(cur_row(r), from, to);
+                                        ic[r] = h;
+                                        ip[r] = h;
+                                    }
+                                } else {
+                                    if cur_hashes[r] != blank_hash {
+                                        ic[r] = hash_row_range(cur_row(r), from, to);
+                                    }
+                                    if prev_hashes[r] != blank_hash {
+                                        ip[r] = hash_row_range(prev_row(r), from, to);
+                                    }
+                                }
+                            }
+                            (ic, ip, ib)
+                        });
+                        if let Some(m) = find_scroll_in_range(ic, ip, Some(*ib), lo, hi) {
+                            let m_len = m.b - m.a;
+                            let best_len = best.map_or(0, |b| b.b - b.a);
+                            let min_gain = if exact.is_some() { 2 } else { 1 };
+                            if m_len >= best_len + min_gain {
+                                best = Some(m);
+                                // Stop hashing further margin profiles once this
+                                // profile already explains almost all changed rows.
+                                if m_len + 4 >= diff_rows {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -557,31 +635,45 @@ pub(crate) fn same_row_cells(a: &Row<GridCell>, b: &Row<GridCell>, cols: usize) 
     (0..cols).all(|col| same_cell(&a[Column(col)], &b[Column(col)]))
 }
 
-pub(crate) fn hash_row_range(row: &Row<GridCell>, from: usize, to: usize) -> u64 {
+#[inline(always)]
+fn hash_cell_into(h: &mut RowHasher, cell: &GridCell) {
     use std::hash::{Hash, Hasher};
+    if is_default_blank(cell) {
+        h.write_u64(u64::from(' ' as u32));
+        return;
+    }
+    let ch = cell_char(cell);
+    let attr = Attr::of(cell);
+    h.write_u64(u64::from(ch) | u64::from(attr.flags) << 32);
+    h.write_u64(u64::from(attr.fg.key()) | u64::from(attr.bg.key()) << 32);
+    if cell.extra.is_some() {
+        if attr.underline_color != Color::Default {
+            h.write_u32(attr.underline_color.key());
+        }
+        if let Some(marks) = cell.zerowidth() {
+            marks.hash(h);
+        }
+        if let Some(link) = cell.hyperlink() {
+            link.id().hash(h);
+            link.uri().hash(h);
+        }
+    }
+}
+
+pub(crate) fn hash_row_range(row: &Row<GridCell>, from: usize, to: usize) -> u64 {
+    use std::hash::Hasher;
     let mut h = RowHasher(0);
     for col in from..to {
-        let cell = &row[Column(col)];
-        if is_default_blank(cell) {
-            h.write_u64(u64::from(' ' as u32));
-            continue;
-        }
-        let ch = cell_char(cell);
-        let attr = Attr::of(cell);
-        h.write_u64(u64::from(ch) | u64::from(attr.flags) << 32);
-        h.write_u64(u64::from(attr.fg.key()) | u64::from(attr.bg.key()) << 32);
-        if cell.extra.is_some() {
-            if attr.underline_color != Color::Default {
-                h.write_u32(attr.underline_color.key());
-            }
-            if let Some(marks) = cell.zerowidth() {
-                marks.hash(&mut h);
-            }
-            if let Some(link) = cell.hyperlink() {
-                link.id().hash(&mut h);
-                link.uri().hash(&mut h);
-            }
-        }
+        hash_cell_into(&mut h, &row[Column(col)]);
+    }
+    h.finish()
+}
+
+fn hash_row_cols(row: &Row<GridCell>, cols: &[usize]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = RowHasher(0);
+    for &col in cols {
+        hash_cell_into(&mut h, &row[Column(col)]);
     }
     h.finish()
 }
@@ -2701,9 +2793,10 @@ where
     FCur: FnMut(usize) -> &'a Row<GridCell>,
     FPrev: FnMut(usize) -> &'a Row<GridCell>,
 {
-    let blank = Row::new(cols);
-    let blank_hash = hash_row(&blank, cols);
-    let moves = find_scroll_moves(hc, ho, &blank, blank_hash, cols, &mut cur_row, &mut prev_row);
+    let blank_snap = scratch.blank_snapshot(cols);
+    let blank = &*blank_snap.line;
+    let blank_hash = blank_snap.hash;
+    let moves = find_scroll_moves(hc, ho, blank, blank_hash, cols, &mut cur_row, &mut prev_row);
 
     struct BlockResult {
         top: usize,
@@ -2732,15 +2825,22 @@ where
                 let src = from as usize;
                 (prev_row(src), ho[src])
             } else {
-                (&blank, blank_hash)
+                (blank, blank_hash)
             };
             let cur = cur_row(row);
             if cur_hash == old_hash && same_row_cells(cur, old, cols) {
                 continue;
             }
-            if let Some(plan) = plan_row_diff_with(row, cur, Some(old), cols, after_pen, false, scratch) {
-                after_bytes.push_str(&plan.bytes);
-                after_pen = plan.pen;
+            if let Some(next_pen) = plan_row_diff_into(
+                row,
+                cur,
+                Some(old),
+                cols,
+                after_pen,
+                scratch,
+                &mut after_bytes,
+            ) {
+                after_pen = next_pen;
             }
         }
         // Compute in-place cost with early bailout: once `before_bytes` exceeds
@@ -2755,9 +2855,16 @@ where
             if hc[row] == ho[row] && same_row_cells(cur, old, cols) {
                 continue;
             }
-            if let Some(plan) = plan_row_diff_with(row, cur, Some(old), cols, before_pen, false, scratch) {
-                before_bytes.push_str(&plan.bytes);
-                before_pen = plan.pen;
+            if let Some(next_pen) = plan_row_diff_into(
+                row,
+                cur,
+                Some(old),
+                cols,
+                before_pen,
+                scratch,
+                &mut before_bytes,
+            ) {
+                before_pen = next_pen;
                 if before_bytes.len() > after_bytes.len() {
                     scroll_wins = true;
                     break;
@@ -2807,9 +2914,16 @@ where
         let cur = cur_row(row);
         let old = prev_row(row);
         if hc[row] != ho[row] || !same_row_cells(cur, old, cols) {
-            if let Some(plan) = plan_row_diff_with(row, cur, Some(old), cols, pen, false, scratch) {
-                best_body.push_str(&plan.bytes);
-                pen = plan.pen;
+            if let Some(next_pen) = plan_row_diff_into(
+                row,
+                cur,
+                Some(old),
+                cols,
+                pen,
+                scratch,
+                &mut best_body,
+            ) {
+                pen = next_pen;
             }
         }
         row += 1;
@@ -2824,12 +2938,19 @@ where
         let mut clear_pen = Attr::default();
         for (r, &cur_hash) in hc.iter().enumerate().take(rows) {
             let cur = cur_row(r);
-            if cur_hash == blank_hash && same_row_cells(cur, &blank, cols) {
+            if cur_hash == blank_hash && same_row_cells(cur, blank, cols) {
                 continue;
             }
-            if let Some(plan) = plan_row_diff_with(r, cur, Some(&blank), cols, clear_pen, false, scratch) {
-                cleared.push_str(&plan.bytes);
-                clear_pen = plan.pen;
+            if let Some(next_pen) = plan_row_diff_into(
+                r,
+                cur,
+                Some(blank),
+                cols,
+                clear_pen,
+                scratch,
+                &mut cleared,
+            ) {
+                clear_pen = next_pen;
             }
         }
         if cleared.len() < best_body.len() {
@@ -2908,6 +3029,7 @@ fn render_screen(out: &mut String, grid: &Grid<GridCell>) {
     }
 }
 
+#[inline(always)]
 fn is_default_blank(cell: &GridCell) -> bool {
     matches!(cell.c, ' ' | '\t')
         && cell.fg == AnsiColor::Named(NamedColor::Foreground)
@@ -3041,6 +3163,22 @@ pub(crate) struct DiffScratch {
     cand_2: String,
     cand_3: String,
     cand_shift: String,
+    blank_cache: Option<RowSnapshot>,
+}
+
+impl DiffScratch {
+    /// Returns a cached blank `RowSnapshot` of width `cols` (`Arc` clone, zero
+    /// per-frame row allocation or hashing).
+    pub(crate) fn blank_snapshot(&mut self, cols: usize) -> RowSnapshot {
+        if let Some(cached) = &self.blank_cache {
+            if cached.cols == cols {
+                return cached.clone();
+            }
+        }
+        let fresh = RowSnapshot::blank(cols);
+        self.blank_cache = Some(fresh.clone());
+        fresh
+    }
 }
 
 fn row_content_end(line: &Row<GridCell>, cols: usize) -> usize {
@@ -3357,31 +3495,51 @@ fn try_horizontal_shift_plan(
         return None;
     }
     let max_k = 8.min(cols - first_start - 1);
-    // O(1) anchor pre-filter: sample up to 3 non-blank positions across the
-    // changed span to build candidate shift masks for k in 1..=8 before doing
-    // any full-row scans.
-    let span = content_end - first_start;
-    let probes = [
-        first_start,
-        first_start + span / 3,
-        first_start + (span * 2) / 3,
-    ];
+    // O(1) multi-probe 2-cell pre-filter: sample up to 4 positions across
+    // `first_start..content_end` and require a changed, non-repeating adjacent
+    // cell pair to reappear at offset `k` (1..=8). This rejects repeated runs
+    // (progress bars, rules, spaces) while catching shifts even when the edited
+    // prefix overwrites cells (`99 -> 100`) or repeats characters (`00 -> 100`).
     let mut ins_mask = 0u8;
     let mut del_mask = 0u8;
-    for &start in &probes {
-        let end = (start + 4).min(content_end);
-        if let Some(a) = (start..end).find(|&c| !is_default_blank(&old[Column(c)])) {
-            let oc = old[Column(a)].c;
+    let span = content_end - first_start;
+    let mut probes = [
+        first_start,
+        first_start + span / 4,
+        first_start + span / 2,
+        first_start + (span * 3) / 4,
+    ];
+    let anchor_end = (first_start + 8).min(content_end);
+    if let Some(a) = (first_start..anchor_end).find(|&c| {
+        (!is_default_blank(&old[Column(c)]) || !is_default_blank(&cur[Column(c)]))
+            && !same_cell(&cur[Column(c)], &old[Column(c)])
+    }) {
+        probes[0] = a;
+    }
+    for &p in &probes {
+        if p + 1 >= cols || same_cell(&old[Column(p)], &cur[Column(p)]) {
+            continue;
+        }
+        let o0 = &old[Column(p)];
+        let o1 = &old[Column(p + 1)];
+        if !same_cell(o0, o1) {
             for k in 1..=max_k {
-                if a + k < cols && cur[Column(a + k)].c == oc {
+                if p + 1 + k < cols
+                    && same_cell(o0, &cur[Column(p + k)])
+                    && same_cell(o1, &cur[Column(p + 1 + k)])
+                {
                     ins_mask |= 1u8 << (k - 1);
                 }
             }
         }
-        if let Some(a) = (start..end).find(|&c| !is_default_blank(&cur[Column(c)])) {
-            let cc = cur[Column(a)].c;
+        let c0 = &cur[Column(p)];
+        let c1 = &cur[Column(p + 1)];
+        if !same_cell(c0, c1) {
             for k in 1..=max_k {
-                if a + k < cols && old[Column(a + k)].c == cc {
+                if p + 1 + k < cols
+                    && same_cell(c0, &old[Column(p + k)])
+                    && same_cell(c1, &old[Column(p + 1 + k)])
+                {
                     del_mask |= 1u8 << (k - 1);
                 }
             }
@@ -3400,38 +3558,44 @@ fn try_horizontal_shift_plan(
             return None;
         }
     }
-    let mut best_match = 0usize;
+    let mut best_net = 0isize;
     let mut best_op: Option<(bool, usize)> = None;
     for k in 1..=max_k {
         let bit = 1u8 << (k - 1);
         if (ins_mask & bit) != 0 {
-            let mut ins_matches = 0usize;
+            let mut net = 0isize;
             for c in first_start..(cols - k) {
-                let cell = &old[Column(c)];
-                if !is_default_blank(cell) && same_cell(&cur[Column(c + k)], cell) {
-                    ins_matches += 1;
+                let was_same = same_cell(&cur[Column(c + k)], &old[Column(c + k)]);
+                let now_same = same_cell(&cur[Column(c + k)], &old[Column(c)]);
+                if !was_same && now_same && !is_default_blank(&old[Column(c)]) {
+                    net += 1;
+                } else if was_same && !now_same {
+                    net -= 1;
                 }
             }
-            if ins_matches > best_match {
-                best_match = ins_matches;
+            if net > best_net {
+                best_net = net;
                 best_op = Some((true, k));
             }
         }
         if (del_mask & bit) != 0 {
-            let mut del_matches = 0usize;
+            let mut net = 0isize;
             for c in first_start..(cols - k) {
-                let cell = &old[Column(c + k)];
-                if !is_default_blank(cell) && same_cell(&cur[Column(c)], cell) {
-                    del_matches += 1;
+                let was_same = same_cell(&cur[Column(c)], &old[Column(c)]);
+                let now_same = same_cell(&cur[Column(c)], &old[Column(c + k)]);
+                if !was_same && now_same && !is_default_blank(&old[Column(c + k)]) {
+                    net += 1;
+                } else if was_same && !now_same {
+                    net -= 1;
                 }
             }
-            if del_matches > best_match {
-                best_match = del_matches;
+            if net > best_net {
+                best_net = net;
                 best_op = Some((false, k));
             }
         }
     }
-    let (is_insert, k) = best_op.filter(|_| best_match >= 6)?;
+    let (is_insert, k) = best_op.filter(|_| best_net >= 6)?;
 
     // Build the exact post-ICH/DCH row state so residual edits (inserted chars
     // or a displaced right-hand border) are patched accurately.
@@ -3513,33 +3677,61 @@ fn try_horizontal_shift_plan(
     Some(next_pen)
 }
 
-/// Chooses the byte-minimal encoding for row `row_idx` among sparse cell runs,
-/// merged spans, trailing line erase (`EL`), intra-row `ICH`/`DCH` shifts, and
-/// single-span row rewrite. Reuses `scratch` buffers and skips `touched`
-/// range allocation when `need_touched` is false.
-pub(crate) fn plan_row_diff_with(
+#[derive(Clone, Copy)]
+enum RowDiffWinner {
+    FullFresh(usize),
+    BlankEl(usize, usize),
+    Plain,
+    Erase(usize),
+    Sweep {
+        runs: [(usize, usize); 1],
+        runs_len: usize,
+        erase: Option<usize>,
+    },
+    Shift,
+}
+
+struct RowDiffCore {
+    winner: RowDiffWinner,
+    pen: Attr,
+    first_start: usize,
+    last_end: usize,
+    content_end: usize,
+}
+
+impl RowDiffCore {
+    fn bytes<'a>(&self, scratch: &'a DiffScratch) -> &'a str {
+        match self.winner {
+            RowDiffWinner::FullFresh(_) | RowDiffWinner::Plain => &scratch.cand_1,
+            RowDiffWinner::BlankEl(_, _) | RowDiffWinner::Erase(_) => &scratch.cand_2,
+            RowDiffWinner::Sweep { .. } => &scratch.cand_3,
+            RowDiffWinner::Shift => &scratch.cand_shift,
+        }
+    }
+}
+
+/// Core row diff planner: evaluates candidates into `scratch` without
+/// allocating the final output `String`.
+fn plan_row_diff_core(
     row_idx: usize,
     cur: &Row<GridCell>,
     old: Option<&Row<GridCell>>,
     cols: usize,
     pen: Attr,
-    need_touched: bool,
     scratch: &mut DiffScratch,
-) -> Option<RowDiffPlan> {
+) -> Option<RowDiffCore> {
     let content_end = row_content_end(cur, cols);
     let Some(old) = old else {
         let runs: &[(usize, usize)] = if content_end > 0 { &[(0, content_end)] } else { &[] };
         let erase = (content_end < cols).then_some(content_end);
-        let (bytes, next_pen) = emit_runs(row_idx, cur, cols, runs, erase, pen);
-        return Some(RowDiffPlan {
-            bytes,
+        scratch.cand_1.clear();
+        let next_pen = emit_runs_into(&mut scratch.cand_1, row_idx, cur, cols, runs, erase, pen, None);
+        return Some(RowDiffCore {
+            winner: RowDiffWinner::FullFresh(cols),
             pen: next_pen,
-            touched: if need_touched {
-                std::iter::once(0..cols).collect()
-            } else {
-                Vec::new()
-            },
-            full_row: true,
+            first_start: 0,
+            last_end: cols,
+            content_end,
         });
     };
 
@@ -3577,15 +3769,12 @@ pub(crate) fn plan_row_diff_with(
             pen,
             None,
         );
-        return Some(RowDiffPlan {
-            bytes: scratch.cand_2.clone(),
+        return Some(RowDiffCore {
+            winner: RowDiffWinner::BlankEl(first_start, last_end),
             pen: pen_el,
-            touched: if need_touched {
-                std::iter::once(first_start..last_end).collect()
-            } else {
-                Vec::new()
-            },
-            full_row: first_start == 0,
+            first_start,
+            last_end,
+            content_end,
         });
     }
 
@@ -3611,14 +3800,7 @@ pub(crate) fn plan_row_diff_with(
         None,
     );
 
-    #[derive(Clone, Copy)]
-    enum Winner {
-        Plain,
-        Erase(usize),
-        Sweep(Option<usize>),
-        Shift,
-    }
-    let mut winner = Winner::Plain;
+    let mut winner = RowDiffWinner::Plain;
     let mut best_len = scratch.cand_1.len();
     let mut best_pen = pen_1;
     let mut chosen_multi = scratch.runs_1.len() > 1;
@@ -3647,7 +3829,7 @@ pub(crate) fn plan_row_diff_with(
             None,
         );
         if scratch.cand_2.len() <= best_len {
-            winner = Winner::Erase(erase_col);
+            winner = RowDiffWinner::Erase(erase_col);
             best_len = scratch.cand_2.len();
             best_pen = pen_2;
             chosen_multi = scratch.runs_2.len() > 1;
@@ -3656,9 +3838,9 @@ pub(crate) fn plan_row_diff_with(
 
     // Upper-bound guard against multi-run fragmentation: only needed when
     // the best plan so far splits into multiple runs.
-    let mut sweep_runs_buf = [(0usize, 0usize); 1];
-    let mut sweep_runs_len = 0usize;
     if chosen_multi {
+        let mut sweep_runs_buf = [(0usize, 0usize); 1];
+        let mut sweep_runs_len = 0usize;
         let sweep_erase = if last_end <= content_end {
             sweep_runs_buf[0] = (first_start, last_end);
             sweep_runs_len = 1;
@@ -3682,7 +3864,11 @@ pub(crate) fn plan_row_diff_with(
             None,
         );
         if scratch.cand_3.len() < best_len {
-            winner = Winner::Sweep(sweep_erase);
+            winner = RowDiffWinner::Sweep {
+                runs: sweep_runs_buf,
+                runs_len: sweep_runs_len,
+                erase: sweep_erase,
+            };
             best_len = scratch.cand_3.len();
             best_pen = pen_3;
         }
@@ -3701,69 +3887,137 @@ pub(crate) fn plan_row_diff_with(
             scratch,
         ) {
             if scratch.cand_shift.len() < best_len {
-                winner = Winner::Shift;
+                winner = RowDiffWinner::Shift;
                 best_pen = pen_shift;
             }
         }
     }
 
-    let (bytes, touched, full_row) = match winner {
-        Winner::Plain => (
-            scratch.cand_1.clone(),
+    Some(RowDiffCore {
+        winner,
+        pen: best_pen,
+        first_start,
+        last_end,
+        content_end,
+    })
+}
+
+/// Appends the winning row diff directly into `out` with zero per-row `String`
+/// allocation, returning the ending pen when the row changed.
+fn plan_row_diff_into(
+    row_idx: usize,
+    cur: &Row<GridCell>,
+    old: Option<&Row<GridCell>>,
+    cols: usize,
+    pen: Attr,
+    scratch: &mut DiffScratch,
+    out: &mut String,
+) -> Option<Attr> {
+    let core = plan_row_diff_core(row_idx, cur, old, cols, pen, scratch)?;
+    out.push_str(core.bytes(scratch));
+    Some(core.pen)
+}
+
+/// Byte-buffer counterpart to `plan_row_diff_into` for the client viewport.
+pub(crate) fn plan_row_diff_into_bytes(
+    row_idx: usize,
+    cur: &Row<GridCell>,
+    old: Option<&Row<GridCell>>,
+    cols: usize,
+    pen: Attr,
+    scratch: &mut DiffScratch,
+    out: &mut Vec<u8>,
+) -> Option<Attr> {
+    let core = plan_row_diff_core(row_idx, cur, old, cols, pen, scratch)?;
+    out.extend_from_slice(core.bytes(scratch).as_bytes());
+    Some(core.pen)
+}
+
+/// Chooses the byte-minimal encoding for row `row_idx` among sparse cell runs,
+/// merged spans, trailing line erase (`EL`), intra-row `ICH`/`DCH` shifts, and
+/// single-span row rewrite. Reuses `scratch` buffers and skips `touched`
+/// range allocation when `need_touched` is false.
+pub(crate) fn plan_row_diff_with(
+    row_idx: usize,
+    cur: &Row<GridCell>,
+    old: Option<&Row<GridCell>>,
+    cols: usize,
+    pen: Attr,
+    need_touched: bool,
+    scratch: &mut DiffScratch,
+) -> Option<RowDiffPlan> {
+    let core = plan_row_diff_core(row_idx, cur, old, cols, pen, scratch)?;
+    let bytes = core.bytes(scratch).to_owned();
+    let (touched, full_row) = match core.winner {
+        RowDiffWinner::FullFresh(n) => (
+            if need_touched {
+                std::iter::once(0..n).collect()
+            } else {
+                Vec::new()
+            },
+            true,
+        ),
+        RowDiffWinner::BlankEl(start, end) => (
+            if need_touched {
+                std::iter::once(start..end).collect()
+            } else {
+                Vec::new()
+            },
+            start == 0,
+        ),
+        RowDiffWinner::Plain => (
             if need_touched {
                 scratch.runs_1.iter().map(|&(a, b)| a..b).collect()
             } else {
                 Vec::new()
             },
-            is_full_row_plan(&scratch.runs_1, None, content_end),
+            is_full_row_plan(&scratch.runs_1, None, core.content_end),
         ),
-        Winner::Erase(erase_col) => {
+        RowDiffWinner::Erase(erase_col) => {
             let mut touched = if need_touched {
                 scratch.runs_2.iter().map(|&(a, b)| a..b).collect()
             } else {
                 Vec::new()
             };
-            if need_touched && erase_col < last_end {
-                touched.push(erase_col..last_end);
+            if need_touched && erase_col < core.last_end {
+                touched.push(erase_col..core.last_end);
             }
             (
-                scratch.cand_2.clone(),
                 touched,
-                is_full_row_plan(&scratch.runs_2, Some(erase_col), content_end),
+                is_full_row_plan(&scratch.runs_2, Some(erase_col), core.content_end),
             )
         }
-        Winner::Sweep(sweep_erase) => {
-            let runs = &sweep_runs_buf[..sweep_runs_len];
+        RowDiffWinner::Sweep {
+            runs,
+            runs_len,
+            erase,
+        } => {
+            let runs = &runs[..runs_len];
             let mut touched = if need_touched {
                 runs.iter().map(|&(a, b)| a..b).collect()
             } else {
                 Vec::new()
             };
             if need_touched {
-                if let Some(erase_col) = sweep_erase.filter(|&col| col < last_end) {
-                    touched.push(erase_col..last_end);
+                if let Some(erase_col) = erase.filter(|&col| col < core.last_end) {
+                    touched.push(erase_col..core.last_end);
                 }
             }
-            (
-                scratch.cand_3.clone(),
-                touched,
-                is_full_row_plan(runs, sweep_erase, content_end),
-            )
+            (touched, is_full_row_plan(runs, erase, core.content_end))
         }
-        Winner::Shift => (
-            scratch.cand_shift.clone(),
+        RowDiffWinner::Shift => (
             if need_touched {
-                std::iter::once(first_start..last_end).collect()
+                std::iter::once(core.first_start..core.last_end).collect()
             } else {
                 Vec::new()
             },
-            first_start == 0 && last_end >= content_end,
+            core.first_start == 0 && core.last_end >= core.content_end,
         ),
     };
 
     Some(RowDiffPlan {
         bytes,
-        pen: best_pen,
+        pen: core.pen,
         touched,
         full_row,
     })
@@ -5081,6 +5335,36 @@ mod tests {
         );
         prev_g.feed(&diff_g);
         assert!(cur_g.same_screen(&prev_g));
+
+        // Case C: short rows occupying only cols 0..4 while col 59 changes on
+        // EVERY row (so exact whole-row hashing finds nothing and all 4 sampled
+        // interior columns are blank) must still pass the pre-filter and scroll
+        // all 11 rows via partial profile (0, 2).
+        let mut prev_s = Terminal::with_size(60, 12);
+        let mut cur_s = Terminal::with_size(60, 12);
+        let draw_short = |term: &mut Terminal, shift: usize, border: char| {
+            let mut buf = String::from("\x1b[H\x1b[2J");
+            for r in 0..12 {
+                let _ = write!(
+                    buf,
+                    "\x1b[{};1H#{:03}\x1b[{};60H{border}",
+                    r + 1,
+                    r + shift,
+                    r + 1
+                );
+            }
+            term.feed(buf.as_bytes());
+        };
+        draw_short(&mut prev_s, 0, '│');
+        draw_short(&mut cur_s, 1, '┃');
+        let diff_s = cur_s.diff_from(&prev_s).expect("same size diff");
+        let text_s = String::from_utf8_lossy(&diff_s);
+        assert!(
+            text_s.contains("\x1b[1S"),
+            "expected partial-match scroll-up for short-prefix rows with all-changing right edge, got: {text_s:?}"
+        );
+        prev_s.feed(&diff_s);
+        assert!(cur_s.same_screen(&prev_s));
     }
 
     #[test]
@@ -5218,6 +5502,57 @@ mod tests {
         );
         prev_h.feed(&diff_h);
         assert!(cur_h.same_screen(&prev_h));
+
+        // Case E: repeated progress bar growth/shrink with changing frame prefix
+        // must round-trip cleanly without false-triggering ICH/DCH.
+        let mut prev_bar = Terminal::with_size(100, 4);
+        let mut cur_bar = Terminal::with_size(100, 4);
+        prev_bar.feed(format!("\x1b[1;1H000010 server-001  cpu  40%  {:<47}   OK   req    170", "█".repeat(18)).as_bytes());
+        cur_bar.feed(format!("\x1b[1;1H000011 server-001  cpu  48%  {:<47}   OK   req    187", "█".repeat(22)).as_bytes());
+        let diff_bar = cur_bar.diff_from(&prev_bar).expect("same size diff");
+        let text_bar = String::from_utf8_lossy(&diff_bar);
+        assert!(
+            !text_bar.contains('@') && !text_bar.contains('P'),
+            "progress bar resize must not emit ICH/DCH, got: {text_bar:?}"
+        );
+        prev_bar.feed(&diff_bar);
+        assert!(cur_bar.same_screen(&prev_bar));
+
+        // Case F: repeated leading characters ("00:01:23" -> "100:01:23" and back)
+        // must still trigger ICH/DCH via the multi-probe pre-filter.
+        let mut prev_rep = Terminal::with_size(80, 4);
+        let mut cur_rep = Terminal::with_size(80, 4);
+        prev_rep.feed(b"\x1b[1;1H00:01:23 the_quick_brown_fox_jumps_over_the_lazy_dog");
+        cur_rep.feed(b"\x1b[1;1H100:01:23 the_quick_brown_fox_jumps_over_the_lazy_dog");
+        let diff_rep_ins = cur_rep.diff_from(&prev_rep).expect("same size diff");
+        let text_rep_ins = String::from_utf8_lossy(&diff_rep_ins);
+        assert!(
+            text_rep_ins.contains("\x1b[@") || text_rep_ins.contains("\x1b[1@"),
+            "expected ICH for repeated-prefix insert, got: {text_rep_ins:?}"
+        );
+        let diff_rep_del = prev_rep.diff_from(&cur_rep).expect("same size diff");
+        let text_rep_del = String::from_utf8_lossy(&diff_rep_del);
+        assert!(
+            text_rep_del.contains("\x1b[P") || text_rep_del.contains("\x1b[1P"),
+            "expected DCH for repeated-prefix delete, got: {text_rep_del:?}"
+        );
+        prev_rep.feed(&diff_rep_ins);
+        assert!(cur_rep.same_screen(&prev_rep));
+
+        // Case G: overwritten prefix before a shifted tail ("99 items..." -> "100 items...")
+        // must still trigger ICH via the multi-probe pre-filter.
+        let mut prev_ow = Terminal::with_size(80, 4);
+        let mut cur_ow = Terminal::with_size(80, 4);
+        prev_ow.feed(b"\x1b[1;1H99 items remaining in the build queue for release");
+        cur_ow.feed(b"\x1b[1;1H100 items remaining in the build queue for release");
+        let diff_ow = cur_ow.diff_from(&prev_ow).expect("same size diff");
+        let text_ow = String::from_utf8_lossy(&diff_ow);
+        assert!(
+            text_ow.contains("\x1b[@") || text_ow.contains("\x1b[1@"),
+            "expected ICH for overwritten-prefix shift, got: {text_ow:?}"
+        );
+        prev_ow.feed(&diff_ow);
+        assert!(cur_ow.same_screen(&prev_ow));
     }
 
     #[test]

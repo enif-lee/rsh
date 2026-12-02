@@ -315,7 +315,7 @@ struct Attachment {
     /// The screen the client will have once it has all that was sent:
     /// managed live/history rows and slow-link updates are diffed from it.
     shadow: Option<ScreenSnapshot>,
-    /// Reusable scratch buffers for `plan_row_diff_with` during screen diffs.
+    /// Reusable scratch buffers for `diff_body_rows` / `plan_row_diff_into`.
     diff_scratch: DiffScratch,
     /// The client inflates `FLAG_DEFLATE` datagrams (HELLO features).
     deflate: bool,

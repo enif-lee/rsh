@@ -4,8 +4,8 @@
 use super::{next_unit, Unit, PARTIAL_WAIT};
 use crate::proto::{ScrollRequest, ScrollStatus};
 use crate::terminal::{
-    find_scroll_moves, plan_row_diff_with, restore_row_tail, same_row_cells, Attr, DiffScratch,
-    Effects, RowDiffPlan, RowSnapshot, Terminal, LOCAL_DA1,
+    find_scroll_moves, plan_row_diff_into_bytes, plan_row_diff_with, restore_row_tail,
+    same_row_cells, Attr, DiffScratch, Effects, RowDiffPlan, RowSnapshot, Terminal, LOCAL_DA1,
 };
 use alacritty_terminal::event::{Event, WindowSize};
 use alacritty_terminal::vte::Parser;
@@ -50,7 +50,7 @@ struct CachedBlock {
 struct ShiftResult {
     accepted: Vec<ShiftBlock>,
     /// In-place plans computed while evaluating rejected scroll candidates so
-    /// `draw_into` reuses them without running `plan_row_diff_with` again.
+    /// `draw_into` reuses them without running `plan_row_diff_into_bytes` again.
     rejected: Vec<CachedBlock>,
 }
 
@@ -427,7 +427,7 @@ impl Viewport {
             .as_ref()
             .is_some_and(|old| rows.first().is_some_and(|cur| old == cur));
         let prev_rows_len = self.rows.len();
-        let blank = RowSnapshot::blank(grid_cols);
+        let blank = self.diff_scratch.blank_snapshot(grid_cols);
         let (newly_blank, total_blank) = if !self.inspecting && prev_rows_len == rows.len() {
             let mut newly = 0usize;
             let mut total = 0usize;
@@ -458,7 +458,7 @@ impl Viewport {
             }
         }
 
-        let mut shifts = self.shift_rows(&rows);
+        let mut shifts = self.shift_rows(&rows, &blank);
         let row0_scrolled = shifts.accepted.iter().any(|b| b.top == 0);
         let mut body = Vec::new();
         for plan in &shifts.accepted {
@@ -523,57 +523,70 @@ impl Viewport {
             } else {
                 None
             };
-            let Some(plan) = cached.or_else(|| {
-                plan_row_diff_with(
+            if !inspecting {
+                if let Some(plan) = cached {
+                    if accepted_idx.is_some() || rejected_idx.is_some() {
+                        cached_pen = plan.pen;
+                    }
+                    body.extend_from_slice(plan.bytes.as_bytes());
+                    pen = plan.pen;
+                } else if let Some(next_pen) = plan_row_diff_into_bytes(
                     row,
                     &snap.line,
                     old.map(|prev| &*prev.line),
                     snap.cols,
                     pen,
-                    inspecting,
                     &mut self.diff_scratch,
-                )
-            }) else {
+                    &mut body,
+                ) {
+                    if accepted_idx.is_some() || rejected_idx.is_some() {
+                        cached_pen = next_pen;
+                    }
+                    pen = next_pen;
+                }
+                continue;
+            }
+            let Some(plan) = plan_row_diff_with(
+                row,
+                &snap.line,
+                old.map(|prev| &*prev.line),
+                snap.cols,
+                pen,
+                true,
+                &mut self.diff_scratch,
+            ) else {
                 continue;
             };
-            if accepted_idx.is_some() || rejected_idx.is_some() {
-                cached_pen = plan.pen;
-            }
-            if inspecting {
-                let moved_row = accepted_idx.is_some() && !exposed;
-                let kind = if exposed || plan.full_row {
-                    RowUpdate::Redrawn
-                } else {
-                    RowUpdate::Partial
-                };
-                if let Some(updates) = &mut updates {
-                    updates[row] = kind;
-                }
-                body.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
-                if kind == RowUpdate::Redrawn {
-                    body.extend(
-                        self.terminal
-                            .render_inspected_row(row, RowUpdate::Redrawn.background()),
-                    );
-                } else {
-                    let base = if moved_row {
-                        RowUpdate::Moved.background()
-                    } else {
-                        RowUpdate::Unchanged.background()
-                    };
-                    body.extend(self.terminal.render_inspected_partial_row(
-                        row,
-                        base,
-                        RowUpdate::Partial.background(),
-                        &plan.touched,
-                    ));
-                }
-                pen = Attr::default();
-                self.inspect_painted[row] = Some(kind);
+            let moved_row = accepted_idx.is_some() && !exposed;
+            let kind = if exposed || plan.full_row {
+                RowUpdate::Redrawn
             } else {
-                body.extend_from_slice(plan.bytes.as_bytes());
-                pen = plan.pen;
+                RowUpdate::Partial
+            };
+            if let Some(updates) = &mut updates {
+                updates[row] = kind;
             }
+            body.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+            if kind == RowUpdate::Redrawn {
+                body.extend(
+                    self.terminal
+                        .render_inspected_row(row, RowUpdate::Redrawn.background()),
+                );
+            } else {
+                let base = if moved_row {
+                    RowUpdate::Moved.background()
+                } else {
+                    RowUpdate::Unchanged.background()
+                };
+                body.extend(self.terminal.render_inspected_partial_row(
+                    row,
+                    base,
+                    RowUpdate::Partial.background(),
+                    &plan.touched,
+                ));
+            }
+            pen = Attr::default();
+            self.inspect_painted[row] = Some(kind);
         }
         if pen != Attr::default() {
             body.extend_from_slice(b"\x1b[0m");
@@ -592,17 +605,16 @@ impl Viewport {
                 if snap.hash == blank.hash && same_row_cells(&snap.line, &blank.line, grid_cols) {
                     continue;
                 }
-                if let Some(plan) = plan_row_diff_with(
+                if let Some(next_pen) = plan_row_diff_into_bytes(
                     row,
                     &snap.line,
                     Some(&blank.line),
                     snap.cols,
                     clear_pen,
-                    false,
                     &mut self.diff_scratch,
+                    &mut cleared,
                 ) {
-                    cleared.extend_from_slice(plan.bytes.as_bytes());
-                    clear_pen = plan.pen;
+                    clear_pen = next_pen;
                 }
             }
             if clear_pen != Attr::default() {
@@ -690,7 +702,7 @@ impl Viewport {
     /// Infer movement from frame contents, including multiple non-overlapping
     /// scrolling panels and partial-match scrolling (scrollbars / gutters).
     /// No wheel event or history/display_offset hint is required.
-    fn shift_rows(&mut self, next: &[RowSnapshot]) -> ShiftResult {
+    fn shift_rows(&mut self, next: &[RowSnapshot], blank: &RowSnapshot) -> ShiftResult {
         let mut result = ShiftResult {
             accepted: Vec::new(),
             rejected: Vec::new(),
@@ -707,12 +719,26 @@ impl Viewport {
             return result;
         }
         let cols = next.first().map_or(0, |r| r.cols);
-        let blank = RowSnapshot::blank(cols);
-        let current: Vec<u64> = next.iter().map(|r| r.hash).collect();
-        let previous: Vec<u64> = self.rows.iter().map(|r| r.hash).collect();
+        let rows = next.len();
+        let mut cur_stack = [0u64; 128];
+        let mut prev_stack = [0u64; 128];
+        let (cur_vec, prev_vec);
+        let (current, previous): (&[u64], &[u64]) = if rows <= cur_stack.len() {
+            for (i, r) in next.iter().enumerate() {
+                cur_stack[i] = r.hash;
+            }
+            for (i, r) in self.rows.iter().enumerate() {
+                prev_stack[i] = r.hash;
+            }
+            (&cur_stack[..rows], &prev_stack[..rows])
+        } else {
+            cur_vec = next.iter().map(|r| r.hash).collect::<Vec<_>>();
+            prev_vec = self.rows.iter().map(|r| r.hash).collect::<Vec<_>>();
+            (&cur_vec, &prev_vec)
+        };
         let moves = find_scroll_moves(
-            &current,
-            &previous,
+            current,
+            previous,
             &blank.line,
             blank.hash,
             cols,
@@ -743,7 +769,7 @@ impl Viewport {
                 let prev = if from >= top as isize && from <= bottom as isize {
                     &self.rows[from as usize]
                 } else {
-                    &blank
+                    blank
                 };
                 if cur.hash == prev.hash && same_row_cells(&cur.line, &prev.line, cur.cols) {
                     if cache_plans {
@@ -1321,7 +1347,8 @@ mod tests {
         let mut after = Terminal::with_history(80, 3, 0);
         after.feed(b"\x1b[1;1Ha\x1b[2;1Hb\x1b[3;1Hc");
         let next = after.snapshot_rows_from(&[]);
-        assert!(view.shift_rows(&next).accepted.is_empty());
+        let blank = RowSnapshot::blank(80);
+        assert!(view.shift_rows(&next, &blank).accepted.is_empty());
         assert_eq!(view.rows, previous);
     }
 

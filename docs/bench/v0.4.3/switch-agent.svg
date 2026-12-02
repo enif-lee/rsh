@@ -16,186 +16,186 @@
 <text class="t1" x="16" y="90" font-size="12" font-weight="600">wan → verylow</text>
 <line class="axis" x1="108" y1="96" x2="108" y2="163" stroke-width="1"/>
 <text class="t2" x="102" y="107" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="98" width="473.4" height="11" rx="2"/>
-<rect class="bg" x="108" y="98" width="404.7" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="98" width="404.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="98" width="242.8" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="98" width="242.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="587.4" y="107" font-size="11">57.4 / 29.4 / 49.0</text>
+<rect class="s-rsh" x="108" y="98" width="479.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="98" width="398.5" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="98" width="398.5" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="98" width="259.1" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="98" width="259.1" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="593.6" y="107" font-size="11" font-weight="600">57.8 / 31.2 / 48.1</text>
 <text class="t2" x="102" y="120" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="111" width="480.9" height="11" rx="2"/>
-<rect class="bg" x="108" y="111" width="412.8" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="111" width="412.8" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="111" width="334.2" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="111" width="334.2" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="594.9" y="120" font-size="11" font-weight="600">58.2 / 40.5 / 50.0</text>
+<rect class="s-rsh_tcp" x="108" y="111" width="455.1" height="11" rx="2"/>
+<rect class="bg" x="108" y="111" width="338.4" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="111" width="338.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="111" width="143.9" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="111" width="143.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="569.1" y="120" font-size="11">54.9 / 17.4 / 40.8</text>
 <text class="t2" x="102" y="133" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="124" width="35.5" height="11" rx="2"/>
-<rect class="bg" x="108" y="124" width="14.7" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="124" width="14.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="124" width="13.4" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="124" width="13.4" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="149.5" y="133" font-size="11">4.3 / 1.6 / 1.8</text>
+<rect class="s-ssh" x="108" y="124" width="48.1" height="11" rx="2"/>
+<rect class="bg" x="108" y="124" width="42.9" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="124" width="42.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="124" width="34.7" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="124" width="34.7" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="162.1" y="133" font-size="11">5.8 / 4.2 / 5.2</text>
 <text class="t2" x="102" y="146" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="137" width="47.1" height="11" rx="2"/>
-<rect class="bg" x="108" y="137" width="43.2" height="11" rx="2"/>
-<rect class="s-et" x="108" y="137" width="43.2" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="137" width="34.6" height="11" rx="2"/>
-<rect class="s-et" x="108" y="137" width="34.6" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="161.1" y="146" font-size="11">5.7 / 4.2 / 5.2</text>
+<rect class="s-et" x="108" y="137" width="45.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="137" width="40.4" height="11" rx="2"/>
+<rect class="s-et" x="108" y="137" width="40.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="137" width="34.9" height="11" rx="2"/>
+<rect class="s-et" x="108" y="137" width="34.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="159.6" y="146" font-size="11">5.5 / 4.2 / 4.9</text>
 <text class="t2" x="102" y="159" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="150" width="142.4" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="150" width="142.2" height="11" rx="2"/>
 <rect class="bg" x="108" y="150" width="125.6" height="11" rx="2"/>
 <rect class="s-mosh" x="108" y="150" width="125.6" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="150" width="119.8" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="150" width="119.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="256.4" y="159" font-size="11">17.2 / 14.5 / 15.2</text>
+<rect class="bg" x="108" y="150" width="118.3" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="150" width="118.3" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="256.2" y="159" font-size="11">17.1 / 14.3 / 15.2</text>
 <text class="t1" x="16" y="191" font-size="12" font-weight="600">lan → highlat</text>
 <line class="axis" x1="108" y1="197" x2="108" y2="264" stroke-width="1"/>
 <text class="t2" x="102" y="208" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="199" width="478.0" height="11" rx="2"/>
-<rect class="bg" x="108" y="199" width="408.7" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="199" width="408.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="199" width="365.3" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="199" width="365.3" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="592.0" y="208" font-size="11" font-weight="600">57.9 / 44.2 / 49.5</text>
+<rect class="s-rsh" x="108" y="199" width="360.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="199" width="236.2" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="199" width="236.2" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="199" width="50.6" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="199" width="50.6" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="474.6" y="208" font-size="11">43.5 / 6.1 / 28.5</text>
 <text class="t2" x="102" y="221" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="212" width="476.3" height="11" rx="2"/>
-<rect class="bg" x="108" y="212" width="412.8" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="212" width="412.8" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="212" width="331.5" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="212" width="331.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="590.3" y="221" font-size="11">57.7 / 40.2 / 50.0</text>
+<rect class="s-rsh_tcp" x="108" y="212" width="107.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="212" width="61.2" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="212" width="61.2" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="212" width="29.2" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="212" width="29.2" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="221.8" y="221" font-size="11">13.0 / 3.5 / 7.4</text>
 <text class="t2" x="102" y="234" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="225" width="427.6" height="11" rx="2"/>
-<rect class="bg" x="108" y="225" width="402.7" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="225" width="402.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="225" width="189.3" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="225" width="189.3" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="541.6" y="234" font-size="11">51.8 / 22.9 / 48.8</text>
+<rect class="s-ssh" x="108" y="225" width="388.0" height="11" rx="2"/>
+<rect class="bg" x="108" y="225" width="270.0" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="225" width="270.0" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="225" width="43.0" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="225" width="43.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="502.0" y="234" font-size="11">46.8 / 5.2 / 32.6</text>
 <text class="t2" x="102" y="247" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="238" width="414.0" height="11" rx="2"/>
-<rect class="bg" x="108" y="238" width="400.7" height="11" rx="2"/>
-<rect class="s-et" x="108" y="238" width="400.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="238" width="34.1" height="11" rx="2"/>
-<rect class="s-et" x="108" y="238" width="34.1" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="528.0" y="247" font-size="11">50.1 / 4.1 / 48.5</text>
+<rect class="s-et" x="108" y="238" width="448.1" height="11" rx="2"/>
+<rect class="bg" x="108" y="238" width="288.8" height="11" rx="2"/>
+<rect class="s-et" x="108" y="238" width="288.8" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="238" width="148.8" height="11" rx="2"/>
+<rect class="s-et" x="108" y="238" width="148.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="562.1" y="247" font-size="11" font-weight="600">54.0 / 18.0 / 34.8</text>
 <text class="t2" x="102" y="260" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="251" width="82.6" height="11" rx="2"/>
-<rect class="bg" x="108" y="251" width="54.2" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="251" width="54.2" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="251" width="53.4" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="251" width="53.4" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="196.6" y="260" font-size="11">10.0 / 6.5 / 6.6</text>
+<rect class="s-mosh" x="108" y="251" width="77.5" height="11" rx="2"/>
+<rect class="bg" x="108" y="251" width="53.3" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="251" width="53.3" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="251" width="16.3" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="251" width="16.3" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="191.5" y="260" font-size="11">9.4 / 2.0 / 6.4</text>
 <text class="t1" x="16" y="292" font-size="12" font-weight="600">lan → lowbw</text>
 <line class="axis" x1="108" y1="298" x2="108" y2="365" stroke-width="1"/>
 <text class="t2" x="102" y="309" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="300" width="488.7" height="11" rx="2"/>
-<rect class="bg" x="108" y="300" width="410.7" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="300" width="410.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="300" width="354.3" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="300" width="354.3" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="602.7" y="309" font-size="11">59.2 / 42.9 / 49.8</text>
+<rect class="s-rsh" x="108" y="300" width="492.0" height="11" rx="2"/>
+<rect class="bg" x="108" y="300" width="416.6" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="300" width="416.6" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="300" width="330.3" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="300" width="330.3" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="606.0" y="309" font-size="11" font-weight="600">59.3 / 39.8 / 50.3</text>
 <text class="t2" x="102" y="322" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="313" width="492.0" height="11" rx="2"/>
-<rect class="bg" x="108" y="313" width="404.7" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="313" width="404.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="313" width="363.7" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="313" width="363.7" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="606.0" y="322" font-size="11" font-weight="600">59.6 / 44.1 / 49.0</text>
+<rect class="s-rsh_tcp" x="108" y="313" width="351.1" height="11" rx="2"/>
+<rect class="bg" x="108" y="313" width="170.6" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="313" width="170.6" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="313" width="158.8" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="313" width="158.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="465.1" y="322" font-size="11">42.3 / 19.2 / 20.6</text>
 <text class="t2" x="102" y="335" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="326" width="47.5" height="11" rx="2"/>
-<rect class="bg" x="108" y="326" width="15.7" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="326" width="15.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="326" width="15.4" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="326" width="15.4" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="161.5" y="335" font-size="11">5.8 / 1.9 / 1.9</text>
+<rect class="s-ssh" x="108" y="326" width="73.4" height="11" rx="2"/>
+<rect class="bg" x="108" y="326" width="25.0" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="326" width="25.0" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="326" width="15.9" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="326" width="15.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="187.4" y="335" font-size="11">8.8 / 1.9 / 3.0</text>
 <text class="t2" x="102" y="348" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="339" width="47.1" height="11" rx="2"/>
-<rect class="bg" x="108" y="339" width="15.5" height="11" rx="2"/>
-<rect class="s-et" x="108" y="339" width="15.5" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="339" width="15.2" height="11" rx="2"/>
-<rect class="s-et" x="108" y="339" width="15.2" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="161.1" y="348" font-size="11">5.7 / 1.8 / 1.9</text>
+<rect class="s-et" x="108" y="339" width="61.8" height="11" rx="2"/>
+<rect class="bg" x="108" y="339" width="15.6" height="11" rx="2"/>
+<rect class="s-et" x="108" y="339" width="15.6" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="339" width="14.9" height="11" rx="2"/>
+<rect class="s-et" x="108" y="339" width="14.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="175.8" y="348" font-size="11">7.4 / 1.8 / 1.9</text>
 <text class="t2" x="102" y="361" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="352" width="181.6" height="11" rx="2"/>
-<rect class="bg" x="108" y="352" width="144.8" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="352" width="144.8" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="352" width="140.2" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="352" width="140.2" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="295.6" y="361" font-size="11">22.0 / 17.0 / 17.5</text>
+<rect class="s-mosh" x="108" y="352" width="167.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="352" width="145.4" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="352" width="145.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="352" width="140.3" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="352" width="140.3" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="281.9" y="361" font-size="11">20.2 / 16.9 / 17.5</text>
 <text class="t1" x="16" y="393" font-size="12" font-weight="600">lowbw → highlat</text>
 <line class="axis" x1="108" y1="399" x2="108" y2="466" stroke-width="1"/>
 <text class="t2" x="102" y="410" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="401" width="470.5" height="11" rx="2"/>
-<rect class="bg" x="108" y="401" width="404.7" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="401" width="404.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="401" width="375.2" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="401" width="375.2" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="584.5" y="410" font-size="11" font-weight="600">57.0 / 45.5 / 49.0</text>
+<rect class="s-rsh" x="108" y="401" width="467.5" height="11" rx="2"/>
+<rect class="bg" x="108" y="401" width="396.6" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="401" width="396.6" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="401" width="287.8" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="401" width="287.8" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="581.5" y="410" font-size="11" font-weight="600">56.4 / 34.7 / 47.8</text>
 <text class="t2" x="102" y="423" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="414" width="87.5" height="11" rx="2"/>
-<rect class="bg" x="108" y="414" width="49.1" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="414" width="49.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="414" width="43.2" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="414" width="43.2" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="201.5" y="423" font-size="11">10.6 / 5.2 / 6.0</text>
+<rect class="s-rsh_tcp" x="108" y="414" width="392.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="414" width="227.1" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="414" width="227.1" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="414" width="121.2" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="414" width="121.2" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="506.9" y="423" font-size="11">47.4 / 14.6 / 27.4</text>
 <text class="t2" x="102" y="436" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="427" width="73.1" height="11" rx="2"/>
-<rect class="bg" x="108" y="427" width="29.4" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="427" width="29.4" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="427" width="27.8" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="427" width="27.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="187.1" y="436" font-size="11">8.8 / 3.4 / 3.6</text>
+<rect class="s-ssh" x="108" y="427" width="73.0" height="11" rx="2"/>
+<rect class="bg" x="108" y="427" width="28.3" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="427" width="28.3" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="427" width="28.2" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="427" width="28.2" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="187.0" y="436" font-size="11">8.8 / 3.4 / 3.4</text>
 <text class="t2" x="102" y="449" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="440" width="82.6" height="11" rx="2"/>
-<rect class="bg" x="108" y="440" width="34.0" height="11" rx="2"/>
-<rect class="s-et" x="108" y="440" width="34.0" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="440" width="29.8" height="11" rx="2"/>
-<rect class="s-et" x="108" y="440" width="29.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="196.6" y="449" font-size="11">10.0 / 3.6 / 4.1</text>
+<rect class="s-et" x="108" y="440" width="86.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="440" width="30.4" height="11" rx="2"/>
+<rect class="s-et" x="108" y="440" width="30.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="440" width="30.1" height="11" rx="2"/>
+<rect class="s-et" x="108" y="440" width="30.1" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="200.2" y="449" font-size="11">10.4 / 3.6 / 3.7</text>
 <text class="t2" x="102" y="462" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="453" width="63.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="453" width="53.1" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="453" width="53.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="453" width="52.8" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="453" width="52.8" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="177.2" y="462" font-size="11">7.7 / 6.4 / 6.4</text>
+<rect class="s-mosh" x="108" y="453" width="64.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="453" width="53.9" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="453" width="53.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="453" width="53.6" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="453" width="53.6" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="178.2" y="462" font-size="11">7.8 / 6.5 / 6.5</text>
 <text class="t1" x="16" y="494" font-size="12" font-weight="600">highlat → lossy</text>
 <line class="axis" x1="108" y1="500" x2="108" y2="567" stroke-width="1"/>
 <text class="t2" x="102" y="511" font-size="11" text-anchor="end">rsh (UDP)</text>
-<rect class="s-rsh" x="108" y="502" width="475.5" height="11" rx="2"/>
-<rect class="bg" x="108" y="502" width="408.7" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="502" width="408.7" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="502" width="366.9" height="11" rx="2"/>
-<rect class="s-rsh" x="108" y="502" width="366.9" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="589.5" y="511" font-size="11" font-weight="600">57.6 / 44.4 / 49.5</text>
+<rect class="s-rsh" x="108" y="502" width="479.2" height="11" rx="2"/>
+<rect class="bg" x="108" y="502" width="408.4" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="502" width="408.4" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="502" width="375.1" height="11" rx="2"/>
+<rect class="s-rsh" x="108" y="502" width="375.1" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="593.2" y="511" font-size="11" font-weight="600">57.8 / 45.2 / 49.3</text>
 <text class="t2" x="102" y="524" font-size="11" text-anchor="end">rsh (TCP)</text>
-<rect class="s-rsh_tcp" x="108" y="515" width="271.2" height="11" rx="2"/>
-<rect class="bg" x="108" y="515" width="77.5" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="515" width="77.5" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="515" width="54.2" height="11" rx="2"/>
-<rect class="s-rsh_tcp" x="108" y="515" width="54.2" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="385.2" y="524" font-size="11">32.9 / 6.6 / 9.4</text>
+<rect class="s-rsh_tcp" x="108" y="515" width="334.9" height="11" rx="2"/>
+<rect class="bg" x="108" y="515" width="125.6" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="515" width="125.6" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="515" width="55.9" height="11" rx="2"/>
+<rect class="s-rsh_tcp" x="108" y="515" width="55.9" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="448.9" y="524" font-size="11">40.4 / 6.7 / 15.2</text>
 <text class="t2" x="102" y="537" font-size="11" text-anchor="end">OpenSSH</text>
-<rect class="s-ssh" x="108" y="528" width="235.7" height="11" rx="2"/>
-<rect class="bg" x="108" y="528" width="73.0" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="528" width="73.0" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="528" width="51.1" height="11" rx="2"/>
-<rect class="s-ssh" x="108" y="528" width="51.1" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="349.7" y="537" font-size="11">28.5 / 6.2 / 8.8</text>
+<rect class="s-ssh" x="108" y="528" width="222.6" height="11" rx="2"/>
+<rect class="bg" x="108" y="528" width="62.7" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="528" width="62.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="528" width="48.0" height="11" rx="2"/>
+<rect class="s-ssh" x="108" y="528" width="48.0" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="336.6" y="537" font-size="11">26.9 / 5.8 / 7.6</text>
 <text class="t2" x="102" y="550" font-size="11" text-anchor="end">ET</text>
-<rect class="s-et" x="108" y="541" width="248.1" height="11" rx="2"/>
-<rect class="bg" x="108" y="541" width="92.1" height="11" rx="2"/>
-<rect class="s-et" x="108" y="541" width="92.1" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="541" width="54.6" height="11" rx="2"/>
-<rect class="s-et" x="108" y="541" width="54.6" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="362.1" y="550" font-size="11">30.1 / 6.6 / 11.2</text>
+<rect class="s-et" x="108" y="541" width="298.0" height="11" rx="2"/>
+<rect class="bg" x="108" y="541" width="80.9" height="11" rx="2"/>
+<rect class="s-et" x="108" y="541" width="80.9" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="541" width="52.5" height="11" rx="2"/>
+<rect class="s-et" x="108" y="541" width="52.5" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="412.0" y="550" font-size="11">36.0 / 6.3 / 9.8</text>
 <text class="t2" x="102" y="563" font-size="11" text-anchor="end">mosh</text>
-<rect class="s-mosh" x="108" y="554" width="119.3" height="11" rx="2"/>
-<rect class="bg" x="108" y="554" width="72.0" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="554" width="72.0" height="11" rx="2" opacity="0.8"/>
-<rect class="bg" x="108" y="554" width="55.5" height="11" rx="2"/>
-<rect class="s-mosh" x="108" y="554" width="55.5" height="11" rx="2" opacity="0.6"/>
-<text class="t1" x="233.3" y="563" font-size="11">14.4 / 6.7 / 8.7</text>
+<rect class="s-mosh" x="108" y="554" width="122.7" height="11" rx="2"/>
+<rect class="bg" x="108" y="554" width="75.7" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="554" width="75.7" height="11" rx="2" opacity="0.8"/>
+<rect class="bg" x="108" y="554" width="54.6" height="11" rx="2"/>
+<rect class="s-mosh" x="108" y="554" width="54.6" height="11" rx="2" opacity="0.6"/>
+<text class="t1" x="236.7" y="563" font-size="11">14.8 / 6.6 / 9.1</text>
 </svg>
