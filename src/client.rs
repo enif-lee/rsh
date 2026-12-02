@@ -1088,7 +1088,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             if stream.flags & FLAG_EXITED != 0 {
                 exit = Some((stream.exit_code, stream.out_gen, stream.end_offset));
             }
-            out.view_received = (rx.gen, rx.next);
+            out.receive_view(rx.gen, rx.next, &stream);
         }
 
         // An ACK or a reordered packet can announce a view before its
@@ -1681,6 +1681,10 @@ struct Paced<'a> {
     viewport_fed: usize,
     view_status: Option<(u32, u64, proto::ScrollStatus)>,
     view_received: (u32, u64),
+    /// The advertised end when the first bytes of this pending view arrived.
+    /// Following newer advertisements can hold an already complete frame
+    /// back for the whole repaint timeout during continuous output.
+    frame_end: Option<u64>,
     painted: Instant,
     pending: Vec<u8>,
     tokens: f64,
@@ -1737,7 +1741,22 @@ const SYNC_HOLD: Duration = Duration::from_millis(150);
 
 impl<'a> Paced<'a> {
     fn new(inner: &'a mut dyn Write, terminal: bool) -> Self {
-        Paced { inner, viewport: None, viewport_fed: 0, view_status: None, view_received: (0, 0), painted: Instant::now() - MIN_REFILL, pending: Vec::new(), tokens: BURST, filled: Instant::now(), hold: false, sync_open: None, written_ground: true, ground: true, terminal, update: Vec::new(), behind: false, since: None, every: REFILL, arrived: None, clears: false, updates: false, remote_pending: false, frames: 0 }
+        Paced { inner, viewport: None, viewport_fed: 0, view_status: None, view_received: (0, 0), frame_end: None, painted: Instant::now() - MIN_REFILL, pending: Vec::new(), tokens: BURST, filled: Instant::now(), hold: false, sync_open: None, written_ground: true, ground: true, terminal, update: Vec::new(), behind: false, since: None, every: REFILL, arrived: None, clears: false, updates: false, remote_pending: false, frames: 0 }
+    }
+
+    fn receive_view(&mut self, generation: u32, next: u64, stream: &ServerStream<'_>) {
+        if self.view_received.0 != generation {
+            self.frame_end = None;
+        }
+        self.view_received = (generation, next);
+        if self.viewport.is_some() && self.remote_pending && stream.out_gen == generation {
+            let end = self.frame_end.get_or_insert(stream.end_offset);
+            if next > *end {
+                // Bytes from the next view have already entered the model.
+                // Give that view time to finish before painting it.
+                *end = stream.end_offset.max(next);
+            }
+        }
     }
 
     fn queue_view_status(&mut self, generation: u32, end: u64, status: proto::ScrollStatus) {
@@ -1773,7 +1792,11 @@ impl<'a> Paced<'a> {
 
     /// Waiting a moment for the rest of what the server sent.
     fn catching_up(&self, now: Instant) -> bool {
-        self.behind && (self.pending.len() < PACED_MAX || self.clears || self.updates) && self.since.is_some_and(|since| now.duration_since(since) < self.catch_up())
+        self.waiting_for_frame() && (self.pending.len() < PACED_MAX || self.clears || self.updates) && self.since.is_some_and(|since| now.duration_since(since) < self.catch_up())
+    }
+
+    fn waiting_for_frame(&self) -> bool {
+        self.frame_end.map_or(self.behind, |end| self.view_received.1 < end)
     }
 
     /// How long gathered output waits for the rest the server sent: a
@@ -1828,12 +1851,12 @@ impl<'a> Paced<'a> {
     /// When gathered output may go.
     fn due(&self) -> Option<Instant> {
         if self.scrolling(self.filled) && (!self.pending.is_empty() || self.viewport.as_ref().is_some_and(|v| v.dirty)) {
-            let whole = self.since.filter(|_| self.behind).map(|at| at + self.catch_up());
+            let whole = self.since.filter(|_| self.waiting_for_frame()).map(|at| at + self.catch_up());
             let frame = self.painted + MIN_REFILL;
             return Some(whole.map_or(frame, |at| frame.max(at)));
         }
         let token = self.filled + self.every.mul_f64((1.0 - self.tokens).max(0.0));
-        let rest = self.since.filter(|_| self.behind).map(|since| since + self.catch_up());
+        let rest = self.since.filter(|_| self.waiting_for_frame()).map(|since| since + self.catch_up());
         let output = (!self.pending.is_empty()).then(|| rest.map_or(token, |rest| rest.max(token)));
         let release = self.sync_open.filter(|_| self.written_ground).map(|at| at + SYNC_HOLD);
         output.into_iter().chain(release).min()
@@ -1906,6 +1929,7 @@ impl<'a> Paced<'a> {
         }
         self.pending.clear();
         self.viewport_fed = 0;
+        self.frame_end = None;
         self.since = None;
         self.clears = false;
         self.inner.flush()
@@ -2953,6 +2977,37 @@ mod tests {
             out.arrive(at + Duration::from_secs(5) + Duration::from_millis(5) * k);
         }
         assert_eq!(out.every, MIN_REFILL);
+    }
+
+    #[test]
+    fn completed_view_is_painted_while_newer_output_is_in_flight() {
+        let mut screen = Vec::new();
+        let mut out = Paced::new(&mut screen, true);
+        out.viewport = Some(Viewport::new((80, 24)));
+        out.behind = true;
+        out.updates = true;
+        let packet = |end_offset| ServerStream {
+            scroll: None, flags: proto::FLAG_UPDATES, in_ack: 0, out_gen: 1,
+            out_offset: 0, exit_code: 0, end_offset, pn: None, data: &[],
+        };
+
+        out.write_all(b"first ").unwrap();
+        out.remote_pending = true;
+        out.receive_view(1, 6, &packet(11));
+        out.flush_paced(Instant::now()).unwrap();
+        assert_eq!(out.frames, 0);
+
+        out.receive_view(1, 6, &packet(20));
+        out.write_all(b"frame").unwrap();
+        out.receive_view(1, 11, &packet(20));
+        out.flush_paced(Instant::now()).unwrap();
+        assert_eq!(out.frames, 1);
+        assert!(out.pending.is_empty());
+        drop(out);
+        let mut terminal = Terminal::with_size(80, 24);
+        let first_write = screen.windows(SYNC_END.len()).position(|bytes| bytes == SYNC_END).unwrap();
+        terminal.feed(&screen[..first_write + SYNC_END.len()]);
+        assert_eq!(terminal.screen_line(0), "first frame");
     }
 
     #[test]

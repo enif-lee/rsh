@@ -1526,6 +1526,10 @@ impl Terminal {
         ((self.mode() & TermMode::KITTY_KEYBOARD_PROTOCOL).bits() >> shift) as u8
     }
 
+    pub(crate) fn extended_keyboard(&self) -> bool {
+        self.kitty_flags() != 0 || self.extra.modify_other_keys.is_some()
+    }
+
     pub fn scroll_region(&self) -> (usize, usize) {
         self.extra.region
     }
