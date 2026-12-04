@@ -60,11 +60,11 @@ fn hash(parts: &[&[u8]]) -> [u8; 32] {
 
 impl Key {
     pub fn from_token(token: &str) -> Self {
-        let secret = hash(&[b"rsh3 token\0", token.as_bytes()]);
-        let id = hash(&[b"rsh3 key id\0", &secret]);
+        let secret = hash(&[b"rsh4 token\0", token.as_bytes()]);
+        let id = hash(&[b"rsh4 key id\0", &secret]);
         let mut key = Self::from_parts(
-            hash(&[b"rsh3 to server\0", &secret]),
-            hash(&[b"rsh3 to client\0", &secret]),
+            hash(&[b"rsh4 to server\0", &secret]),
+            hash(&[b"rsh4 to client\0", &secret]),
         );
         key.secret = secret;
         key.id = u64::from_be_bytes(id[..8].try_into().expect("8 bytes")) | 1;
@@ -89,8 +89,9 @@ impl Key {
     /// The keys of one attachment: bound to this token, to the X25519
     /// shared secret and to both public keys of the exchange.
     pub fn attach(&self, shared: &[u8; 32], client_pub: &[u8; 32], server_pub: &[u8; 32]) -> Key {
-        let base = hash(&[b"rsh3 attach\0", &self.secret, shared, client_pub, server_pub]);
-        Self::from_parts(hash(&[b"rsh3 attach c2s\0", &base]), hash(&[b"rsh3 attach s2c\0", &base]))
+        debug_assert!(self.id != 0, "attach requires a token key");
+        let base = hash(&[b"rsh4 attach\0", &self.secret, shared, client_pub, server_pub]);
+        Self::from_parts(hash(&[b"rsh4 attach c2s\0", &base]), hash(&[b"rsh4 attach s2c\0", &base]))
     }
 
     /// A fingerprint that tells token keys apart without revealing them;
@@ -148,6 +149,7 @@ pub fn next_nonce() -> ([u8; NONCE_LEN], u64) {
         bytes
     });
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    assert!(counter < u64::MAX, "nonce counter exhausted");
     let mut nonce = [0u8; NONCE_LEN];
     nonce[..16].copy_from_slice(prefix);
     nonce[16..].copy_from_slice(&counter.to_be_bytes());
@@ -157,7 +159,10 @@ pub fn next_nonce() -> ([u8; NONCE_LEN], u64) {
 /// This process's nonce prefix and next counter, for a live upgrade.
 pub fn nonce_state() -> ([u8; 16], u64) {
     let (nonce, counter) = next_nonce();
-    (nonce[..16].try_into().expect("prefix"), counter + 1)
+    (
+        nonce[..16].try_into().expect("prefix"),
+        counter.checked_add(1).expect("nonce counter exhausted"),
+    )
 }
 
 /// Continues the nonce sequence of the process this one replaced, so peers

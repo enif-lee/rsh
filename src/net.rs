@@ -79,12 +79,6 @@ impl AuthStore {
         Ok(Self::parse_text(&text))
     }
 
-    /// Reads a token file whatever its permissions (only to migrate it).
-    pub fn load_any(path: &Path) -> io::Result<Self> {
-        let text = std::fs::read_to_string(path)?;
-        Ok(Self::parse_text(&text))
-    }
-
     fn parse_text(text: &str) -> Self {
         let mut store = Self::new();
         for line in text.lines() {
@@ -114,47 +108,62 @@ impl AuthStore {
             }
             text.push('\n');
         }
-        use std::io::Write;
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
         if let Some(parent) = path.parent() {
             private_dir(parent)?;
         }
-        let lock_path = path.with_extension("lock");
-        let lock = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)?;
-        loop {
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                break;
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let tmp = path.with_extension(format!("tmp.{}-{nanos}", std::process::id()));
-        let res = (|| -> io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, path)
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res
+        let _lock = lock_file(&path.with_extension("lock"))?;
+        write_atomic(path, text.as_bytes())
     }
+}
+
+/// Acquires an exclusive advisory `flock` on `lock_path` (mode 0600), retrying
+/// on `EINTR`. The lock is released when the returned `File` is dropped.
+pub(crate) fn lock_file(lock_path: &Path) -> io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
+    loop {
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(lock);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `path` with mode 0600 via a unique sibling
+/// temporary file, `sync_all`, and `rename`, removing the temp file on error.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}-{nanos}-{seq}", std::process::id()));
+    let res = (|| -> io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Creates `dir` as 0700, or narrows it to 0700 if this user owns it: it
@@ -314,9 +323,8 @@ fn wait_writable(sock: &UdpSocket, waited: &mut Duration) -> bool {
     ready
 }
 
-/// How long a request waits for UDP before it tries TCP: half its time,
-/// at most this.
-const UDP_TRY: Duration = Duration::from_millis(1200);
+/// Head start given to UDP before racing TCP in parallel (Happy Eyeballs).
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(200);
 
 /// Over TCP for a server that answered only that way before (while it
 /// still takes TCP connections), else UDP.
@@ -327,6 +335,20 @@ fn wire_for(sock: Arc<UdpSocket>, peer: SocketAddr) -> io::Result<Wire> {
         }
     }
     Wire::udp(sock, peer)
+}
+
+/// Validates that a received packet matches the expected request kind and nonce/session.
+fn reply_matches(packet: &Packet, accept: &[u8], nonce: &[u8; 24], id: u64) -> bool {
+    if !accept.contains(&packet.kind) {
+        return false;
+    }
+    // Replies carrying the request nonce must match this request so
+    // late replies to an earlier request on a shared socket are skipped.
+    match packet.kind {
+        KIND_READY | KIND_DENIED | KIND_LIST_REPLY => packet.payload.get(..24) == Some(&nonce[..]),
+        KIND_ATTACHED => packet.session == id,
+        _ => true,
+    }
 }
 
 /// Sends one sealed request and waits for a reply of an accepted kind,
@@ -380,17 +402,8 @@ fn request(
                 continue;
             };
             if let Some(packet) = proto::open(key, Dir::ToClient, &buf[..n]) {
-                if accept.contains(&packet.kind) {
-                    // Replies carrying the request nonce must match this request so
-                    // late replies to an earlier request on a shared socket are skipped.
-                    let nonce_ok = match packet.kind {
-                        KIND_READY | KIND_DENIED | KIND_LIST_REPLY => packet.payload.get(..24) == Some(&nonce[..]),
-                        KIND_ATTACHED => packet.session == id,
-                        _ => true,
-                    };
-                    if nonce_ok {
-                        return Ok((packet, nonce));
-                    }
+                if reply_matches(&packet, accept, &nonce, id) {
+                    return Ok((packet, nonce));
                 }
             }
         }
@@ -401,8 +414,10 @@ fn request(
     ))
 }
 
-/// `request` over UDP, and when no answer comes for a while, over TCP to
-/// the same port (a network that lets only TCP through).
+/// `request` over UDP, and if no answer arrives within `HAPPY_EYEBALLS_DELAY`,
+/// races a TCP connection to the same port concurrently while still listening
+/// for UDP so high-RTT UDP paths remain on UDP and UDP-blocked links fall back
+/// in ~200 ms instead of waiting sequentially.
 #[allow(clippy::too_many_arguments)]
 fn request_or_tcp(
     wire: &mut Wire,
@@ -413,31 +428,165 @@ fn request_or_tcp(
     accept: &[u8],
     wait: Duration,
 ) -> io::Result<(Packet, [u8; 24])> {
-    let started = Instant::now();
     // A short wait is a poll (a server starting up): no TCP for it, or one
     // lost or early datagram would put the process on TCP for good.
-    let first = if wire.is_tcp() || wait < Duration::from_secs(1) { wait } else { (wait / 2).min(UDP_TRY) };
-    // No answer, or UDP may not even be sent (a firewall's EPERM).
-    match request(wire, key, kind, id, payload, accept, first) {
-        Err(_) if !wire.is_tcp() && started.elapsed() < wait => {}
-        done => return done,
+    if wire.is_tcp() || wait < Duration::from_secs(1) {
+        return request(wire, key, kind, id, payload, accept, wait);
     }
+    let bytes = proto::seal(key, Dir::ToServer, kind, id, payload);
+    let nonce: [u8; 24] = bytes[13..proto::HEADER_LEN].try_into().expect("nonce");
     let peer = wire.peer();
-    let Ok(tcp) = Wire::tcp(peer) else {
-        // No TCP there: UDP for the rest of the time.
-        return request(wire, key, kind, id, payload, accept, wait.saturating_sub(started.elapsed()));
-    };
-    let udp = std::mem::replace(wire, tcp);
-    match request(wire, key, kind, id, payload, accept, wait.saturating_sub(started.elapsed())) {
-        Ok(done) => {
-            wire::remember_tcp(peer);
-            Ok(done)
+    let started = Instant::now();
+    let deadline = started + wait;
+    let tcp_at = started + (wait / 4).min(HAPPY_EYEBALLS_DELAY);
+    let mut buf = vec![0u8; 65536];
+    let mut udp_interval = Duration::from_millis(200);
+    let mut next_udp = started;
+    let mut udp_ever_sent = false;
+    let mut udp_failed = false;
+    let mut waiting: Option<Spinner> = None;
+    let mut tcp_connecting: Option<std::sync::mpsc::Receiver<io::Result<Wire>>> = None;
+    let mut tcp_started = false;
+    let mut tcp_wire: Option<Wire> = None;
+    let mut tcp_sent = false;
+    let mut tcp_dead = false;
+    let mut tcp_err: Option<io::Error> = None;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
         }
-        Err(err) => {
-            *wire = udp;
-            Err(err)
+        if waiting.is_none() && now.duration_since(started) >= Duration::from_secs(1) && crate::pty::is_tty(2) {
+            waiting = Spinner::new(format!("waiting for a reply from {peer}"));
         }
+        if !udp_failed && now >= next_udp {
+            match wire.send(&bytes) {
+                Ok(()) => {
+                    udp_ever_sent = true;
+                    next_udp = now + udp_interval;
+                    udp_interval = (udp_interval * 2).min(Duration::from_secs(1));
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) || udp_ever_sent => {
+                    // Transient send error or an earlier datagram is already in flight:
+                    // retry later without disabling UDP reception.
+                    next_udp = now + udp_interval;
+                }
+                Err(_) => {
+                    // Initial UDP send failed locally (e.g. EPERM): start TCP immediately.
+                    udp_failed = true;
+                }
+            }
+        }
+        if !tcp_started && (udp_failed || now >= tcp_at) {
+            tcp_started = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(Wire::tcp(peer));
+            });
+            tcp_connecting = Some(rx);
+        }
+        if let Some(rx) = &tcp_connecting {
+            match rx.try_recv() {
+                Ok(Ok(tcp)) => {
+                    tcp_wire = Some(tcp);
+                    tcp_connecting = None;
+                }
+                Ok(Err(err)) => {
+                    tcp_connecting = None;
+                    tcp_dead = true;
+                    tcp_err = Some(err);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    tcp_connecting = None;
+                    tcp_dead = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(tcp) = &mut tcp_wire {
+            if !tcp_sent {
+                match tcp.send(&bytes) {
+                    Ok(()) => tcp_sent = true,
+                    Err(err) => {
+                        tcp.abort();
+                        tcp_wire = None;
+                        tcp_dead = true;
+                        tcp_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(tcp) = &mut tcp_wire {
+            tcp.service(now);
+            if tcp.down() {
+                tcp_wire = None;
+                tcp_dead = true;
+            }
+        }
+        if !udp_failed {
+            while let Some((n, _)) = wire.recv(&mut buf) {
+                if let Some(packet) = proto::open(key, Dir::ToClient, &buf[..n]) {
+                    if reply_matches(&packet, accept, &nonce, id) {
+                        if let Some(mut tcp) = tcp_wire.take() {
+                            tcp.abort();
+                        }
+                        return Ok((packet, nonce));
+                    }
+                }
+            }
+        }
+        if let Some(tcp) = &mut tcp_wire {
+            while let Some((n, _)) = tcp.recv(&mut buf) {
+                if let Some(packet) = proto::open(key, Dir::ToClient, &buf[..n]) {
+                    if reply_matches(&packet, accept, &nonce, id) {
+                        *wire = tcp_wire.take().expect("tcp wire");
+                        wire::remember_tcp(peer);
+                        return Ok((packet, nonce));
+                    }
+                }
+            }
+            if tcp.down() {
+                tcp_wire = None;
+                tcp_dead = true;
+            }
+        }
+        if udp_failed && tcp_dead {
+            return Err(tcp_err.unwrap_or_else(|| {
+                io::Error::new(ErrorKind::ConnectionReset, format!("{peer} closed the TCP connection"))
+            }));
+        }
+        let mut wake = deadline;
+        if !udp_failed {
+            wake = wake.min(next_udp);
+        }
+        if !tcp_started {
+            wake = wake.min(tcp_at);
+        }
+        if tcp_connecting.is_some() {
+            wake = wake.min(now + Duration::from_millis(20));
+        }
+        let wait_for = wake.saturating_duration_since(Instant::now());
+        if wait_for.is_zero() {
+            continue;
+        }
+        let mut fds = [
+            if udp_failed {
+                libc::pollfd { fd: -1, events: 0, revents: 0 }
+            } else {
+                wire.pollfd()
+            },
+            tcp_wire
+                .as_ref()
+                .map_or(libc::pollfd { fd: -1, events: 0, revents: 0 }, Wire::pollfd),
+        ];
+        let ms = wait_for.as_millis().clamp(1, i32::MAX as u128) as i32;
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
     }
+    Err(io::Error::new(
+        ErrorKind::TimedOut,
+        format!("no reply from {peer} (server not running, port blocked, or wrong token)"),
+    ))
 }
 
 /// An indicatif spinner on stderr, cleared when dropped. None while a
@@ -593,8 +742,6 @@ pub fn rename_session(peer: SocketAddr, key: &Key, host: &str, target: &str, nam
     let action = proto::Action::Rename { target: target.into(), name: name.into(), tmux };
     match hello(&sock, peer, key, &new_hello(host, action, (80, 24), &[]))? {
         HelloReply::Ready(done) => Ok(done.attached.label),
-        HelloReply::Denied(reason) if reason == "bad hello" => Err(io::Error::new(ErrorKind::Unsupported,
-            "server does not support session rename; upgrade the server and try again")),
         HelloReply::Denied(reason) => Err(io::Error::new(ErrorKind::PermissionDenied, reason)),
     }
 }
@@ -624,6 +771,6 @@ pub fn new_hello_forwarding(
         command: command.to_vec(),
         forwards: forwards.to_vec(),
         client_pub: [0; 32],
-        features: proto::FEATURE_DEFLATE | proto::FEATURE_ZSTREAM,
+        features: proto::FEATURE_ZSTREAM,
     }
 }

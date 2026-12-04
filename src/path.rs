@@ -198,8 +198,12 @@ impl PathModel {
 
     /// Another path (the client moved): what was learned no longer holds.
     pub fn forget(&mut self, now: Instant) {
+        self.clock = None;
+        self.last_feedback = None;
         self.last = None;
         self.train = None;
+        self.sent.clear();
+        self.sent_log.clear();
         self.owd.clear();
         self.queue_ms = 0.0;
         self.queues.clear();
@@ -207,6 +211,9 @@ impl PathModel {
         self.srtt = None;
         self.last_rtts.clear();
         self.rates.clear();
+        self.loss = 0.0;
+        self.random_loss = 0.0;
+        self.delivery_rate = 0.0;
         self.fast_seen = None;
         self.fast_trains = 0;
         self.train_seen = None;
@@ -546,7 +553,10 @@ impl PathModel {
         let up_since = self.last_rtts.iter().rev().take_while(|&&r| rtt_up(r)).count();
         let unspread = self.fast_seen.is_some_and(|at| now.duration_since(at) <= FAST_SPAN);
         let unspread_after_rise = up_since >= NEAR_RTTS
-            && self.fast_sent.is_some_and(|at| now.duration_since(at) <= Duration::from_millis((2.0 * near) as u64 + 100));
+            && self.fast_sent.is_some_and(|at| {
+                let win_ms = (2.0 * near).clamp(0.0, 60_000.0) as u64 + 100;
+                now.duration_since(at) <= Duration::from_millis(win_ms)
+            });
         let longer = unspread
             && self.rate(now).is_none()
             && self.queue_ms >= 20.0

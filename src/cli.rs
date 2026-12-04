@@ -202,10 +202,6 @@ struct Options {
     /// Tokens this machine's server accepts; never the client's file, so a
     /// token handed out by one host cannot open a shell on another.
     authorized: PathBuf,
-    /// Both files are at their defaults, so the old shared file may be split.
-    default_files: bool,
-    /// Internal bootstrap mode used by rename: never replace a live server.
-    preserve_sessions: bool,
     client_name: Option<String>,
     peer: Option<String>,
     bind: Option<SocketAddr>,
@@ -280,7 +276,7 @@ struct Cli {
     #[arg(long, value_name = "MODE", value_parser = parse_compress)]
     compress: Option<crate::config::Compress>,
     /// Show header stats (fps, RTT, KB/s) and frame diff tint in ordinary interactive sessions ({k}i toggles diff)
-    #[arg(long, alias = "profile-render", conflicts_with = "tmux")]
+    #[arg(long, conflicts_with = "tmux")]
     inspect: bool,
     /// Forward a local port to host:port as seen from the server
     #[arg(short = 'L', value_name = "[bind:]port:host:port", value_parser = Spec::parse)]
@@ -318,9 +314,6 @@ struct Cli {
     version: bool,
     #[arg(long, hide = true)]
     handoff_format: bool,
-    /// Internal bootstrap guard for session-preserving management actions
-    #[arg(long, hide = true, global = true)]
-    preserve_sessions: bool,
 }
 
 #[derive(Subcommand)]
@@ -508,8 +501,6 @@ impl Options {
             host,
             target,
             run: cli.run,
-            default_files: auth.is_none() && cli.authorized.is_none(),
-            preserve_sessions: cli.preserve_sessions,
             auth: auth.unwrap_or_else(|| home().join(".rsh").join("known")),
             authorized: cli.authorized.unwrap_or_else(|| home().join(".rsh").join("authorized")),
             client_name: cli.client,
@@ -542,7 +533,6 @@ fn session(args: &[String], keys: &mut Keys, stdout: &mut dyn Write, tty: bool) 
         }
         Err(err) => return Err(err.render().to_string().trim_start_matches("error: ").trim_end().to_string()),
     };
-    migrate_legacy(&opts);
     match opts.command {
         Sub::Serve => run_serve(&opts, stdout),
         Sub::Upgrade => upgrade_server(&opts, stdout).map(|_| 0),
@@ -629,35 +619,6 @@ fn peer_of(host: &str, store: &AuthStore, ssh: &str, peer: Option<&str>) -> Resu
         format!("{name}:{port}")
     };
     resolve_peer(&addr)
-}
-
-/// Moves the client tokens of the old `~/.rsh/auth`, which held both kinds,
-/// into `known`.
-fn migrate_legacy(opts: &Options) {
-    let legacy = home().join(".rsh").join("auth");
-    if !opts.default_files || !legacy.exists() {
-        return;
-    }
-    let Ok(old) = AuthStore::load_any(&legacy) else {
-        return;
-    };
-    let mut known = AuthStore::load(&opts.auth).unwrap_or_default();
-    // The server's old shared token is dropped, not carried over: clients
-    // that held it are set up again over ssh and get a token of their own.
-    for (name, token) in old.entries() {
-        let port = old.port(&name);
-        if name != "rsh-bootstrap" && known.token(&name).is_none() {
-            known.insert_with_port(name, token, port);
-        }
-    }
-    if known.save(&opts.auth).is_ok() {
-        let _ = fs::rename(&legacy, legacy.with_extension("migrated"));
-        let _ = writeln!(
-            io::stderr(),
-            "rsh: moved the host tokens of ~/.rsh/auth to {}; its server token is no longer accepted",
-            opts.auth.display()
-        );
-    }
 }
 
 fn loopback_for(bind: SocketAddr) -> SocketAddr {
@@ -753,7 +714,7 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
             });
             let handoff = found.as_ref().and_then(|r| r.handoff);
             let mut upgraded = false;
-            if same_path && (handoff == Some(crate::server::HANDOFF_FORMAT) || !opts.preserve_sessions && handoff.is_none()) {
+            if same_path && handoff == Some(crate::server::HANDOFF_FORMAT) {
                 let mut quiet = Vec::new();
                 upgraded = upgrade_server(opts, &mut quiet).is_ok()
                     && net::list_with_server(local, &key, Duration::from_secs(2))
@@ -764,19 +725,13 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
             if upgraded {
                 let _ = writeln!(log, "rsh: server upgraded in place; sessions kept");
             } else {
-                if opts.preserve_sessions {
-                    return Err("cannot upgrade this server while preserving its sessions; existing sessions were left running".into());
-                }
                 let _ = writeln!(log, "rsh: replacing the rsh server on port {} (its sessions end)", bind.port());
                 stop_servers(opts, bind.port(), true)?;
                 start_server(opts, bind, &key)?;
             }
         }
         None => {
-            if opts.preserve_sessions {
-                return Err("cannot verify the running server for a session-preserving upgrade; server was left untouched".into());
-            }
-            // Nothing answers with our token: an older rsh, or none, may hold
+            // Nothing answers with our token: another build, or none, may hold
             // the port. A server of this protocol is left alone.
             stop_servers(opts, bind.port(), false)?;
             start_server(opts, bind, &key)?;
@@ -1039,7 +994,7 @@ fn onboard(host: &str, opts: &Options, store: &mut AuthStore, why: &str) -> Resu
         );
     }
     let (port, token) =
-        crate::remote::install_and_bootstrap(&ssh, &bin, binary.as_ref(), opts.preserve_sessions).map_err(|e| format!("{host}: {e}"))?;
+        crate::remote::install_and_bootstrap(&ssh, &bin, binary.as_ref()).map_err(|e| format!("{host}: {e}"))?;
     store.insert_with_port(host, token, (port != DEFAULT_PORT).then_some(port));
     store.save(&opts.auth).map_err(|err| err.to_string())
 }
@@ -1094,7 +1049,7 @@ fn connect_host(host: &str, opts: &Options, keys: &mut Keys, stdout: &mut dyn Wr
                         );
                         break (key, peer, listing);
                     }
-                    let why = if server.is_empty() { "the server is an older rsh".to_string() } else { format!("the server runs {server}") };
+                    let why = format!("the server runs {server}");
                     onboarded = true;
                     match onboard(host, opts, &mut store, &why) {
                         Ok(()) => continue,
@@ -1254,11 +1209,10 @@ fn attach(
         if tty {
             hello.features |= crate::proto::FEATURE_SCREENS;
         }
-        hello.features |= crate::proto::FEATURE_PATH;
         match opts.compress.unwrap_or(config.compress) {
             crate::config::Compress::Adaptive => {}
             crate::config::Compress::Always => hello.features |= crate::proto::FEATURE_COMPRESS,
-            crate::config::Compress::Off => hello.features &= !(crate::proto::FEATURE_DEFLATE | crate::proto::FEATURE_ZSTREAM),
+            crate::config::Compress::Off => hello.features &= !crate::proto::FEATURE_ZSTREAM,
         }
         let done = match net::hello(&sock, peer, &key, &hello).map_err(|err| failed(&left, format!("{host}: {err}")))? {
             HelloReply::Ready(done) => *done,
@@ -1432,28 +1386,16 @@ fn rename_row(row: &mut Row, name: String) {
 fn renamer(opts: &Options) -> crate::session_ui::Renamer {
     let opts = opts.clone();
     std::sync::Arc::new(move |target, name| {
-        let mut store = load_store(&opts.auth)?;
+        let store = load_store(&opts.auth)?;
         let (host, arg, tmux) = match target {
             Target::Rsh(host, id) => (host, id.to_string(), false),
             Target::Tmux(host, name) => (host, name.clone(), true),
         };
         let explicit = if opts.host.as_ref().is_none_or(|current| current == host) { opts.peer.as_deref() } else { None };
-        let mut peer = peer_of(host, &store, &opts.ssh, explicit)?;
+        let peer = peer_of(host, &store, &opts.ssh, explicit)?;
         let token = store.token(host).ok_or_else(|| format!("{host}: no token"))?;
-        let renamed = net::rename_session(peer, &Key::from_token(token), host, &arg, name, tmux);
-        let name = match renamed {
-            Err(err) if err.kind() == ErrorKind::Unsupported && opts.peer.is_none() => {
-                // Listing alone never upgrades hosts. The first rename on an
-                // older server must do the same onboarding as connecting.
-                let mut preserving = opts.clone();
-                preserving.preserve_sessions = true;
-                onboard(host, &preserving, &mut store, "the server does not support session rename")?;
-                peer = peer_of(host, &store, &opts.ssh, None)?;
-                let token = store.token(host).ok_or_else(|| format!("{host}: no token after update"))?;
-                net::rename_session(peer, &Key::from_token(token), host, &arg, name, tmux).map_err(|err| format!("{host}: {err}"))?
-            }
-            result => result.map_err(|err| format!("{host}: {err}"))?,
-        };
+        let name = net::rename_session(peer, &Key::from_token(token), host, &arg, name, tmux)
+            .map_err(|err| format!("{host}: {err}"))?;
         if tmux {
             let _ = crate::history::History::record(&crate::history::History::path(&opts.auth), &Target::Tmux(host.clone(), name.clone()));
         }
@@ -1539,8 +1481,7 @@ fn numbered(rows: &[Row]) -> Vec<(usize, String)> {
 }
 
 /// Only the live rsh attachment matters, independently of native tmux
-/// clients. The session list supplies this even when the server predates
-/// the UI's attached/detached wording.
+/// clients.
 fn tmux_rsh_attached(tmux: &TmuxInfo, sessions: &[SessionInfo], host: &str) -> bool {
     tmux.session != 0 && sessions.iter().any(|s| s.id == tmux.session && s.host == host && s.alive && s.attached && crate::tmux::is_wrapper(&s.command))
 }
@@ -2157,86 +2098,6 @@ mod tests {
     }
 
     #[test]
-    fn preserving_bootstrap_refuses_replacement_and_keeps_the_server_reachable() {
-        let dir = std::env::temp_dir().join(format!("rsh-preserving-bootstrap-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let authorized = dir.join("authorized");
-        let mut store = AuthStore::new(); store.insert("client:manual", "token"); store.save(&authorized).unwrap();
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let address = socket.local_addr().unwrap();
-        let key = Key::from_token("token");
-        let reply_key = key.clone();
-        let worker = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let mut bytes = [0; 4096];
-                let (n, from) = socket.recv_from(&mut bytes).unwrap();
-                let packet = crate::proto::open(&reply_key, crate::crypto::Dir::ToServer, &bytes[..n]).unwrap();
-                assert_eq!(packet.kind, crate::proto::KIND_LIST);
-                let payload = crate::proto::encode_list(&packet.nonce, &[], "rsh 0.2.0 build old protocol 3 handoff 999", &[]);
-                let reply = crate::proto::seal(&reply_key, crate::crypto::Dir::ToClient, crate::proto::KIND_LIST_REPLY, reply_key.id(), &payload);
-                socket.send_to(&reply, from).unwrap();
-            }
-        });
-        let arguments = args(&["bootstrap", "--authorized", authorized.to_str().unwrap(), "--bind", &address.to_string(), "--preserve-sessions"]);
-        let error = run(&arguments, &mut Cursor::new(Vec::<u8>::new()), &mut Vec::new()).unwrap_err();
-        assert!(error.contains("preserving its sessions"), "{error}");
-        assert!(error.contains("left running"), "{error}");
-        assert!(net::list_with_server(address, &key, Duration::from_secs(1)).unwrap().1.contains("handoff 999"));
-        worker.join().unwrap();
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn rename_updates_an_unsupported_managed_server_and_uses_its_saved_peer() {
-        use crate::proto::{self, KIND_DENIED};
-        use std::os::unix::fs::PermissionsExt;
-        let (server, dir, auth) = setup("rename-update");
-        let key = Key::from_token("secret-token");
-        let socket = net::bind_for(server.addr()).unwrap();
-        let hello = net::new_hello("fixture.example", Action::Named("before".into()), (80, 24), &[]);
-        let HelloReply::Ready(done) = net::hello(&socket, server.addr(), &key, &hello).unwrap() else { panic!("denied") };
-        let id = done.attached.session;
-        let legacy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        legacy.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let address = legacy.local_addr().unwrap();
-        let denied_key = key.clone();
-        let denial = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let mut bytes = [0; 4096];
-                let (n, from) = legacy.recv_from(&mut bytes).unwrap();
-                let packet = proto::open(&denied_key, crate::crypto::Dir::ToServer, &bytes[..n]).unwrap();
-                let reply = proto::seal(&denied_key, crate::crypto::Dir::ToClient, KIND_DENIED, denied_key.id(), &proto::encode_denied(&packet.nonce, "bad hello"));
-                legacy.send_to(&reply, from).unwrap();
-            }
-        });
-        let mut store = load_store(&auth).unwrap();
-        store.insert_with_port("fixture.example", "secret-token", Some(address.port()));
-        store.save(&auth).unwrap();
-        let script = dir.join("ssh");
-        let marker = dir.join("bootstrapped");
-        fs::write(&script, format!("#!/bin/sh\ncase \"$1\" in\n-G) echo 'hostname 127.0.0.1';;\n*) case \"$*\" in\n*RSH-PROBE*) printf '%s\\n' RSH-PROBE {} {};;\n*) echo updated > {}; echo 'RSH CONNECT {} secret-token';;\nesac;;\nesac\n",
-            crate::remote::shell_quote(&format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)), crate::remote::shell_quote(&crate::version::describe()),
-            crate::remote::shell_quote(&marker.display().to_string()), server.addr().port())).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut opts = Options::parse(&args(&["ls", "--auth", auth.to_str().unwrap(), "--ssh", script.to_str().unwrap()])).unwrap();
-        let target = Target::Rsh("fixture.example".into(), id);
-        // Explicit peers are user-managed and must never invoke SSH.
-        opts.peer = Some(address.to_string());
-        let error = renamer(&opts)(&target, "after").unwrap_err();
-        assert!(error.contains("does not support session rename"), "{error}");
-        assert!(!marker.exists());
-        opts.peer = None;
-        assert_eq!(renamer(&opts)(&target, "after").unwrap(), "after");
-        denial.join().unwrap();
-        assert!(marker.exists(), "managed rename ran onboarding");
-        assert_eq!(load_store(&auth).unwrap().port("fixture.example"), Some(server.addr().port()));
-        let listed = net::list_sessions_wait(server.addr(), &key, Duration::from_secs(1)).unwrap();
-        assert!(listed.iter().any(|s| s.id == id && s.label == "after"));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn help_and_row_colors_preserve_plain_text() {
         let error = Cli::try_parse_from(["rsh", "--help"]).err().unwrap();
         let plain = error.render().to_string();
@@ -2480,7 +2341,6 @@ mod tests {
             assert!(text.contains(command), "{command} in {text}");
         }
         assert!(Options::parse(&args(&["--inspect", "host"])).unwrap().inspect);
-        assert!(Options::parse(&args(&["--profile-render", "host"])).unwrap().inspect);
         assert!(Options::parse(&args(&["--inspect", "--tmux", "host"])).is_err());
         let opts = Options::parse(&args(&["host", "--name", "x", "--", "ls", "-l"])).unwrap();
         assert_eq!(opts.host.as_deref(), Some("host"));
@@ -2504,7 +2364,7 @@ mod tests {
         assert_eq!(Options::parse(&args(&["h", "--name=-x"])).unwrap().name.as_deref(), Some("-x"));
         assert!(Options::parse(&args(&["--bogus"])).is_err());
         let serve = Options::parse(&args(&["serve", "upgrade", "--bind", "127.0.0.1:1", "--authorized", "/x"])).unwrap();
-        assert!(serve.command == Sub::Upgrade && serve.bind.is_some() && !serve.default_files);
+        assert!(serve.command == Sub::Upgrade && serve.bind.is_some());
         assert!(Options::parse(&args(&["--bind", "127.0.0.1:1", "bootstrap", "--client", "me@box"])).unwrap().command == Sub::Bootstrap);
         let kill = Options::parse(&args(&["kill", "box", "two"])).unwrap();
         assert_eq!((kill.host.as_deref(), kill.target.as_deref()), (Some("box"), Some("two")));
@@ -2607,5 +2467,30 @@ mod tests {
         assert!(text.contains(&format!("<string>{}</string>", authorized.display())));
         assert!(text.contains("<string>--disconnect-timeout</string>\n    <string>9</string>"));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Bug #33 (3bbb1be): Every subcommand keyword as second positional rewrites
+    /// cleanly to session name, and `loopback_for` preserves family/port and is never unspecified.
+    #[test]
+    fn prop_33_subcommand_rewrite_and_loopback_for() {
+        for sub in ["ls", "kill", "serve", "bootstrap", "test"] {
+            let argv = ["mybox.example", sub].map(String::from);
+            let opts = Options::parse(&argv).expect("parse host + subcmd name");
+            assert!(matches!(opts.command, Sub::Connect), "sub={sub}");
+            assert_eq!(opts.host.as_deref(), Some("mybox.example"));
+            assert_eq!(opts.name.as_deref(), Some(sub));
+        }
+        for bind in [
+            "0.0.0.0:2222".parse::<SocketAddr>().unwrap(),
+            "127.0.0.1:3333".parse::<SocketAddr>().unwrap(),
+            "10.0.0.5:4444".parse::<SocketAddr>().unwrap(),
+            "[::]:5555".parse::<SocketAddr>().unwrap(),
+            "[::1]:6666".parse::<SocketAddr>().unwrap(),
+        ] {
+            let lb = loopback_for(bind);
+            assert_eq!(lb.is_ipv6(), bind.is_ipv6());
+            assert_eq!(lb.port(), bind.port());
+            assert!(!lb.ip().is_unspecified());
+        }
     }
 }

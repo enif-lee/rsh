@@ -365,7 +365,7 @@ impl Viewport {
         self.dirty |= !bytes.is_empty();
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn draw(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         self.draw_into(&mut out);
@@ -2047,5 +2047,71 @@ mod tests {
         view.status(ScrollStatus { serial: 0, offset: 0 });
         tty.feed(&view.draw());
         assert_eq!(tty.screen_line(0), "history");
+    }
+
+    /// Bug #13 (a495e0a): Exhaustive proof over all `u16` button codes (`0..=65535`)
+    /// that only vertical wheel buttons (64, 65 with optional Shift/Meta/Ctrl bits)
+    /// scroll vertically, and horizontal wheel (66, 67) never scrolls.
+    #[test]
+    fn prop_13_wheel_lines_exhaustive_u16() {
+        for button in 0u16..=u16::MAX {
+            let base = button & !(4 | 8 | 16);
+            let expected = match base {
+                64 => Some(3),
+                65 => Some(-3),
+                _ => None,
+            };
+            assert_eq!(wheel_lines(button), expected, "button={button} base={base}");
+        }
+    }
+
+    /// Bug #36 (4e626b3): Exhaustive property for `legacy_backspace` over all
+    /// modifier bitmasks (1..=255) and event types (none, press=1, repeat=2, release=3).
+    #[test]
+    fn prop_36_legacy_backspace_exhaustive() {
+        assert_eq!(legacy_backspace(b"\x1b[127u"), Some(true));
+        for m in 1u16..=255 {
+            let lock_only = ((m - 1) & !(64 | 128)) == 0;
+            let press = format!("\x1b[127;{m}u");
+            let expected_press = lock_only.then_some(true);
+            assert_eq!(legacy_backspace(press.as_bytes()), expected_press, "m={m}");
+            for ev in 1u8..=3 {
+                let seq = format!("\x1b[127;{m}:{ev}u");
+                let expected = if !lock_only {
+                    None
+                } else if ev == 3 {
+                    Some(false)
+                } else {
+                    Some(true)
+                };
+                assert_eq!(legacy_backspace(seq.as_bytes()), expected, "m={m} ev={ev}");
+            }
+        }
+    }
+
+    /// Bug #38 (4e626b3) & Bug #23 (3bbb1be): Narrow history keeps `[scroll +N]`
+    /// and `alert_active` suppresses badge on row 0.
+    #[test]
+    fn prop_23_38_narrow_scroll_badge_and_alert_suppression() {
+        for cols in [35u16, 40, 60, 100] {
+            let mut view = Viewport::new((cols, 5));
+            view.badge = " very-long-session-name:very-long-hostname.example.com ".into();
+            view.feed(b"content\x1b[?25l");
+            view.status(ScrollStatus { serial: 0, offset: 7 });
+            let mut tty = Terminal::with_size(cols, 5);
+            tty.feed(&view.draw());
+            assert!(
+                tty.screen_line(0).contains("[scroll +7]"),
+                "cols={cols} lost scroll indicator: {:?}",
+                tty.screen_line(0)
+            );
+            view.alert_active = true;
+            view.dirty = true;
+            tty.feed(&view.draw());
+            assert!(
+                !tty.screen_line(0).contains("[scroll +7]"),
+                "alert_active failed to suppress badge at cols={cols}"
+            );
+        }
     }
 }

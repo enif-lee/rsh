@@ -171,7 +171,6 @@ struct PendingRename {
     addr: SocketAddr,
     target: String,
     name: String,
-    features: u8,
     started: Instant,
     rx: std::sync::mpsc::Receiver<Result<(), String>>,
 }
@@ -261,7 +260,7 @@ struct ServerScroll {
 impl ServerScroll {
     fn new(now: Instant) -> Self {
         Self { request: Default::default(), status: Default::default(), next_status: None, dirty: false,
-            active: false, skipped: false, mode_reset: Vec::new(), at: now - SCROLL_FRAME_GAP,
+            active: false, skipped: false, mode_reset: Vec::new(), at: now.checked_sub(SCROLL_FRAME_GAP).unwrap_or(now),
             parser: Parser::new(), effects: Effects { suppress_titles: true, relay_size_queries: true, ..Effects::default() }, sync_since: None }
     }
 
@@ -317,13 +316,10 @@ struct Attachment {
     shadow: Option<ScreenSnapshot>,
     /// Reusable scratch buffers for `diff_body_rows` / `plan_row_diff_into`.
     diff_scratch: DiffScratch,
-    /// The client inflates `FLAG_DEFLATE` datagrams (HELLO features).
-    deflate: bool,
     /// The client writes to a terminal, so screen updates may stand in
     /// for the bytes (HELLO features); a pipe gets every byte.
     screens: bool,
-    /// The path as the client's arrival reports show it, when it sends
-    /// them (`FEATURE_PATH`).
+    /// The path as the client's arrival reports show it (UDP attachments).
     path: Option<PathModel>,
     /// The client inflates a generation sent as one deflate stream, and
     /// whether it asked for that on any link (HELLO features).
@@ -356,10 +352,10 @@ struct Attachment {
     /// Output the program wrote: since when the span under way runs, its
     /// bytes, and the last whole span's.
     made: (Instant, usize, usize),
-    /// Stream bytes per deflated byte lately: the first slice to try.
-    ratio: f64,
     /// When the compressor took its level (`LEVEL_DWELL`).
     z_since: Option<Instant>,
+    /// Recent compression ratio (`raw / packed`), for `z_level` and `stream_len`.
+    ratio: f64,
     /// Output goes twice (see `DOUBLE_ON`); from the start, until the
     /// path shows it need not.
     doubling: bool,
@@ -464,26 +460,28 @@ impl Server {
             .filter_map(|s| s.attach.as_ref().map(|a| (a.id, s.id)))
             .collect();
         let auth_stamp = modified(&auth_path);
+        let mut initial_state = State {
+            socket,
+            tcp,
+            keys: keys_of(store),
+            auth_path: Some(auth_path),
+            auth_stamp,
+            auth_checked: Instant::now(),
+            sessions,
+            attach_index,
+            pending: BTreeMap::new(),
+            replies,
+            zombies,
+            drop_incoming: false,
+            drop_udp: false,
+            disconnect_timeout,
+            upgrade: Some((exe, dir)),
+            tmux: TmuxList::default(),
+            tmux_renames: Vec::new(),
+        };
+        initial_state.revoke_stale_attachments();
         let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                socket,
-                tcp,
-                keys: keys_of(store),
-                auth_path: Some(auth_path),
-                auth_stamp,
-                auth_checked: Instant::now(),
-                sessions,
-                attach_index,
-                pending: BTreeMap::new(),
-                replies,
-                zombies,
-                drop_incoming: false,
-                drop_udp: false,
-                disconnect_timeout,
-                upgrade: Some((exe, dir)),
-                tmux: TmuxList::default(),
-                tmux_renames: Vec::new(),
-            }),
+            state: Mutex::new(initial_state),
             stop: AtomicBool::new(false),
         });
         Ok((Self::run(shared)?, resumed))
@@ -795,8 +793,8 @@ fn pick_level(current: Option<u8>, ratio: f64, limited: bool, held: Option<Durat
 
 /// Version of the state `export` writes; a binary that reads another one
 /// is refused before exec (`rsh --handoff-format`).
-pub const HANDOFF_FORMAT: u32 = 3;
-const HANDOFF_MAGIC: &[u8] = b"RSHUP3";
+pub const HANDOFF_FORMAT: u32 = 4;
+const HANDOFF_MAGIC: &[u8] = b"RSHUP4";
 
 fn age_ms(at: Instant, now: Instant) -> u64 {
     now.saturating_duration_since(at).as_millis() as u64
@@ -894,10 +892,53 @@ fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
             output.reset(&session.screen(0));
             output.set_lossless(is_tcp_addr(addr));
             let remote_forwards = r.strs()?;
-            let mut forward = Forwarder::new(false);
-            forward.set_next_id(r.u32()?);
-            session.attach = Some(Attachment {
-                scroll: None,
+            let next_fwd = r.u32()?;
+            let feat = r.u8()?;
+            let forwards_closed = r.u8()? != 0;
+            let (forward, notes) = if forwards_closed || remote_forwards.is_empty() {
+                let mut f = Forwarder::new(false);
+                f.set_next_id(next_fwd);
+                (f, Vec::new())
+            } else {
+                let (mut f, notes) = listen_remote(&remote_forwards);
+                f.set_next_id(next_fwd);
+                (f, notes)
+            };
+            for note in notes {
+                eprintln!("rsh: after upgrade: {note}");
+            }
+            let (scroll, shadow) = if r.u8()? != 0 {
+                let request = proto::ScrollRequest { serial: r.u64()?, reset: r.u64()?, position: r.u64()? as i64 };
+                let offset = r.u32()?;
+                let was_active = r.u8()? != 0;
+                let reset = r.bytes()?.to_vec();
+                let effects = r.bytes()?.to_vec();
+                let previous = r.bytes()?;
+                let shadow = if !previous.is_empty() {
+                    let (cols, rows) = session.term.size();
+                    Some(ScreenSnapshot::from_rendered(cols, rows, previous))
+                } else {
+                    None
+                };
+                session.term.scroll_display(offset.min(i32::MAX as u32) as i32);
+                let mut view = ServerScroll::new(now);
+                view.request = request;
+                view.active = offset == 0 && was_active;
+                view.skipped = true; // A new generation restores the last complete view.
+                view.mode_reset = reset;
+                view.effects.bytes = effects;
+                view.parser.advance(&mut view.effects, &session.tail);
+                view.dirty = true;
+                session.term.capture_events();
+                (Some(view), shadow)
+            } else {
+                (None, None)
+            };
+            let zstream = feat & proto::FEATURE_ZSTREAM != 0;
+            let compress = feat & proto::FEATURE_COMPRESS != 0;
+            let screen = session.screen(0);
+            let mut attach = Attachment {
+                scroll,
                 id: attach_id,
                 key: Key::from_parts(c2s, s2c),
                 token,
@@ -914,13 +955,12 @@ fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
                 syncing_until: None,
                 screen_at: None,
                 mid_sequence: None,
-                shadow: None,
+                shadow,
                 diff_scratch: DiffScratch::default(),
-                deflate: false,
-                screens: false,
-                path: None,
-                zstream: false,
-                compress: false,
+                screens: feat & proto::FEATURE_SCREENS != 0,
+                path: (!is_tcp_addr(addr)).then(|| PathModel::new(now)),
+                zstream,
+                compress,
                 z: None,
                 zraw: Vec::new(),
                 gathering: None,
@@ -933,14 +973,22 @@ fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
                 frames: 0,
                 step_bytes: 0,
                 made: (now, 0, 0),
-                ratio: 4.0,
                 z_since: None,
+                ratio: 4.0,
                 doubling: true,
                 end_offset: None,
                 forward,
-                forwards_closed: false,
+                forwards_closed,
                 remote_forwards,
-            });
+            };
+            if attach.scroll.is_none() && zstream && compress {
+                attach.reset_output(&screen);
+            }
+            let has_scroll = attach.scroll.is_some();
+            session.attach = Some(attach);
+            if has_scroll {
+                session.refresh_scroll(now);
+            }
         }
         sessions.insert(id, session);
     }
@@ -951,85 +999,6 @@ fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
         let addr: SocketAddr = r.str()?.parse().ok()?;
         let at = since(now, r.u64()?);
         replies.push_back((nonce, addr, at, r.bytes()?.to_vec()));
-    }
-    let mut scroll_sessions = Vec::new();
-    while let Some(tag) = r.bytes_fixed(4) {
-        match tag {
-            b"SCRL" => {
-                for _ in 0..r.u16()? {
-                    let sid = r.u64()?;
-                    let session = sessions.get_mut(&sid)?;
-                    let request = proto::ScrollRequest { serial: r.u64()?, reset: r.u64()?, position: r.u64()? as i64 };
-                    let offset = r.u32()?;
-                    let was_active = r.u8()? != 0;
-                    let _skipped = r.u8()? != 0;
-                    let reset = r.bytes()?.to_vec();
-                    let effects = r.bytes()?.to_vec();
-                    let previous = r.bytes()?;
-                    if !previous.is_empty() {
-                        let (cols, rows) = session.term.size();
-                        session.attach.as_mut()?.shadow = Some(ScreenSnapshot::from_rendered(cols, rows, previous));
-                    }
-                    session.term.scroll_display(offset.min(i32::MAX as u32) as i32);
-                    let mut scroll = ServerScroll::new(now);
-                    scroll.request = request;
-                    scroll.active = offset == 0 && was_active;
-                    scroll.skipped = true; // A new generation restores the last complete view.
-                    scroll.mode_reset = reset;
-                    scroll.effects.bytes = effects;
-                    scroll.parser.advance(&mut scroll.effects, &session.tail);
-                    scroll.dirty = true;
-                    session.term.capture_events();
-                    session.attach.as_mut()?.scroll = Some(scroll);
-                    scroll_sessions.push(sid);
-                }
-            }
-            b"FEAT" => {
-                for _ in 0..r.u16()? {
-                    let sid = r.u64()?;
-                    let feat = r.u8()?;
-                    let forwards_closed = r.u8()? != 0;
-                    if let Some(session) = sessions.get_mut(&sid) {
-                        let screen = session.screen(0);
-                        if let Some(attach) = session.attach.as_mut() {
-                            attach.deflate = feat & proto::FEATURE_DEFLATE != 0;
-                            attach.screens = feat & proto::FEATURE_SCREENS != 0;
-                            attach.zstream = feat & proto::FEATURE_ZSTREAM != 0;
-                            attach.compress = feat & proto::FEATURE_COMPRESS != 0;
-                            if feat & proto::FEATURE_PATH != 0 && !is_tcp_addr(attach.addr) {
-                                attach.path = Some(PathModel::new(now));
-                            }
-                            if forwards_closed {
-                                attach.forward.close_all();
-                                attach.forwards_closed = true;
-                            }
-                            if attach.scroll.is_none() && attach.zstream && attach.compress {
-                                attach.reset_output(&screen);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => return None,
-        }
-    }
-    for session in sessions.values_mut() {
-        if let Some(attach) = session.attach.as_mut() {
-            if !attach.forwards_closed && !attach.remote_forwards.is_empty() {
-                let next = attach.forward.next_id();
-                let (mut forward, notes) = listen_remote(&attach.remote_forwards);
-                forward.set_next_id(next);
-                attach.forward = forward;
-                for note in notes {
-                    eprintln!("rsh: after upgrade: {note}");
-                }
-            }
-        }
-    }
-    for sid in scroll_sessions {
-        if let Some(session) = sessions.get_mut(&sid) {
-            session.refresh_scroll(now);
-        }
     }
     Some(Handoff {
         socket,
@@ -1128,7 +1097,33 @@ impl State {
                         .str(&a.addr.to_string())
                         .u64(age_ms(a.last_heard, now));
                     a.window.save(&mut w);
-                    w.u64(a.input.next).u32(a.output.gen).strs(&a.remote_forwards).u32(a.forward.next_id());
+                    let mut feat = 0u8;
+                    if a.screens { feat |= proto::FEATURE_SCREENS; }
+                    if a.zstream { feat |= proto::FEATURE_ZSTREAM; }
+                    if a.compress { feat |= proto::FEATURE_COMPRESS; }
+                    w.u64(a.input.next)
+                        .u32(a.output.gen)
+                        .strs(&a.remote_forwards)
+                        .u32(a.forward.next_id())
+                        .u8(feat)
+                        .u8(u8::from(a.forwards_closed));
+                    match &a.scroll {
+                        None => {
+                            w.u8(0);
+                        }
+                        Some(view) => {
+                            let previous = a.shadow.as_ref().map(ScreenSnapshot::render_0).unwrap_or_default();
+                            w.u8(1)
+                                .u64(view.request.serial)
+                                .u64(view.request.reset)
+                                .u64(view.request.position as u64)
+                                .u32(s.term.display_offset() as u32)
+                                .u8(u8::from(view.active))
+                                .bytes(&view.mode_reset)
+                                .bytes(&view.effects.bytes)
+                                .bytes(&previous);
+                        }
+                    }
                 }
             }
         }
@@ -1139,30 +1134,6 @@ impl State {
         w.u16(self.replies.len() as u16);
         for (nonce, addr, at, reply) in &self.replies {
             w.rest(nonce).str(&addr.to_string()).u64(age_ms(*at, now)).bytes(reply);
-        }
-        // Optional trailing extension: old handoff-3 readers ignore it;
-        // a new reader still accepts exports without this extension.
-        let views: Vec<_> = self.sessions.values().filter_map(|s| s.attach.as_ref()?.scroll.as_ref().map(|view| (s, view))).collect();
-        w.rest(b"SCRL").u16(views.len() as u16);
-        for (session, view) in views {
-            w.u64(session.id).u64(view.request.serial).u64(view.request.reset)
-                .u64(view.request.position as u64).u32(session.term.display_offset() as u32)
-                .u8(u8::from(view.active)).u8(u8::from(view.skipped)).bytes(&view.mode_reset).bytes(&view.effects.bytes);
-            let previous = session.attach.as_ref().and_then(|a| a.shadow.as_ref()).map(ScreenSnapshot::render_0).unwrap_or_default();
-            w.bytes(&previous);
-        }
-        // Optional trailing extension preserving negotiated attachment features
-        // and idle-closed forwarding state across live upgrades.
-        let attached: Vec<_> = self.sessions.values().filter_map(|s| s.attach.as_ref().map(|a| (s.id, a))).collect();
-        w.rest(b"FEAT").u16(attached.len() as u16);
-        for (sid, a) in attached {
-            let mut feat = 0u8;
-            if a.deflate { feat |= proto::FEATURE_DEFLATE; }
-            if a.screens { feat |= proto::FEATURE_SCREENS; }
-            if a.path.is_some() { feat |= proto::FEATURE_PATH; }
-            if a.zstream { feat |= proto::FEATURE_ZSTREAM; }
-            if a.compress { feat |= proto::FEATURE_COMPRESS; }
-            w.u64(sid).u8(feat).u8(u8::from(a.forwards_closed));
         }
         (w.finish(), fds)
     }
@@ -1179,13 +1150,19 @@ impl State {
         eprintln!("rsh: upgrade failed, still serving: {err}");
     }
 
-    fn receive(&mut self, buf: &mut [u8], now: Instant) {
+    fn receive(&mut self, buf: &mut [u8], mut now: Instant) {
         for _ in 0..256 {
             match self.socket.recv_from(buf) {
                 Ok((n, addr)) => {
                     // Nothing a client sends is this large; drop it before
-                    // spending any cryptography on it.
-                    if !self.drop_incoming && !self.drop_udp && n <= proto::MAX_REQUEST {
+                    // spending any cryptography on it. Also ignore UDP from
+                    // the synthetic TCP pseudo-prefix so it cannot spoof TCP.
+                    if !self.drop_incoming
+                        && !self.drop_udp
+                        && !crate::wire::is_tcp_addr(addr)
+                        && n <= proto::MAX_REQUEST
+                    {
+                        now = now.max(Instant::now());
                         self.dispatch(&buf[..n], addr, now);
                     }
                 }
@@ -1195,6 +1172,7 @@ impl State {
         }
         for (packet, addr) in self.tcp.receive(now) {
             if !self.drop_incoming && packet.len() <= proto::MAX_REQUEST {
+                now = now.max(Instant::now());
                 self.dispatch(&packet, addr, now);
             }
         }
@@ -1353,11 +1331,9 @@ impl State {
         let (key, token) = (pending.key.clone(), pending.token);
         let hello = pending.hello.clone();
         if let Action::Rename { target, name, tmux: true } = &hello.action {
-            let features = hello.features & proto::FEATURE_SCROLL;
             let cleaned = Some(crate::tmux::clean_name(name)).filter(|s| !s.is_empty());
             if cleaned.as_deref() != Some(name.as_str()) {
                 let outcome = Attached {
-                    features,
                     session: 0,
                     label: String::new(),
                     created: false,
@@ -1373,7 +1349,6 @@ impl State {
             }
             if self.tmux_renames.len() >= MAX_TMUX_RENAMES {
                 let outcome = Attached {
-                    features,
                     session: 0,
                     label: String::new(),
                     created: false,
@@ -1399,7 +1374,6 @@ impl State {
                 addr,
                 target: target.clone(),
                 name: name.clone(),
-                features,
                 started: now,
                 rx,
             });
@@ -1418,7 +1392,6 @@ impl State {
     #[allow(clippy::too_many_arguments)]
     fn carry_out(&mut self, attach_id: u64, key: &Key, token: u64, hello: &Hello, packet: &Packet, addr: SocketAddr, now: Instant) -> Attached {
         let refuse = |reason: String| Attached {
-            features: hello.features & proto::FEATURE_SCROLL,
             session: 0,
             label: String::new(),
             created: false,
@@ -1546,9 +1519,8 @@ impl State {
             mid_sequence: None,
             shadow,
             diff_scratch: DiffScratch::default(),
-            deflate: hello.features & proto::FEATURE_DEFLATE != 0,
             screens: hello.features & proto::FEATURE_SCREENS != 0,
-            path: (hello.features & proto::FEATURE_PATH != 0).then(|| PathModel::new(now)),
+            path: (!is_tcp_addr(addr)).then(|| PathModel::new(now)),
             zstream: hello.features & proto::FEATURE_ZSTREAM != 0,
             compress: hello.features & proto::FEATURE_COMPRESS != 0,
             z: None,
@@ -1563,8 +1535,8 @@ impl State {
             frames: 0,
             step_bytes: 0,
             made: (now, 0, 0),
-            ratio: 4.0,
             z_since: None,
+            ratio: 4.0,
             doubling: true,
             end_offset: None,
             forward,
@@ -1575,7 +1547,6 @@ impl State {
         session.last_client = now;
         self.attach_index.insert(attach_id, id);
         Attached {
-            features: hello.features & proto::FEATURE_SCROLL,
             session: id,
             label: session.label.clone(),
             created,
@@ -1586,6 +1557,10 @@ impl State {
     }
 
     fn create(&mut self, hello: &Hello, label: &str, cols: u16, rows: u16, now: Instant) -> io::Result<u64> {
+        const MAX_SESSIONS: usize = 4096;
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(io::Error::other("too many sessions"));
+        }
         // Short enough to type after `rsh kill`; packets are authenticated
         // by their keys, so the id need not be secret.
         let mut id = 100_000 + random_u64() % 900_000;
@@ -1669,7 +1644,6 @@ impl State {
         }
         for (req, res) in ready {
             let mut outcome = Attached {
-                features: req.features,
                 session: 0,
                 label: String::new(),
                 created: false,
@@ -1810,8 +1784,12 @@ impl State {
                 attach.output.set_lossless(is_tcp_addr(addr));
                 attach.output.forget_capacity();
                 attach.link_free = None;
-                if let Some(path) = attach.path.as_mut() {
+                if is_tcp_addr(addr) {
+                    attach.path = None;
+                } else if let Some(path) = attach.path.as_mut() {
                     path.forget(now);
+                } else {
+                    attach.path = Some(PathModel::new(now));
                 }
                 attach.addr = addr;
                 attach.heard_at_addr = now;
@@ -2092,9 +2070,7 @@ impl State {
         let mut sent = false;
         let mut batch = Vec::new();
         loop {
-            // A generation that is one deflate stream needs no more of it.
-            let squeeze = attach.deflate && attach.z.is_none() && (attach.syncing_until.is_some() || attach.output.srtt().is_some_and(|srtt| srtt >= DEFLATE_RTT));
-            let chunk = attach.output.next_chunk_max(now, if squeeze { proto::SQUEEZED } else { proto::CHUNK });
+            let chunk = attach.output.next_chunk(now);
             let ack_due = attach.reply_due || attach.ack_at.is_some_and(|at| now >= at);
             if chunk.is_none() && attach.output.all_sent() && gathered(attach) && attach.stage(false) > 0 {
                 // What gathered while the stream was busy goes now.
@@ -2103,40 +2079,14 @@ impl State {
             if chunk.is_none() && (sent || !ack_due) {
                 break;
             }
-            let (offset, mut data) = chunk.unwrap_or((attach.output.end(), Vec::new()));
-            let mut raw_len = data.len();
+            let (offset, data) = chunk.unwrap_or((attach.output.end(), Vec::new()));
+            let raw_len = data.len();
             let mut flags = if exit_code.is_some() { FLAG_EXITED } else { 0 };
             if attach.z.is_some() {
                 flags |= proto::FLAG_ZSTREAM;
             }
             if attach.syncing_until.is_some() || attach.scroll.is_some() {
                 flags |= proto::FLAG_UPDATES;
-            }
-            if squeeze && data.len() > 64 {
-                // As much as compresses into one datagram: first what the
-                // recent ratio says fits, halving until it does; at worst a
-                // plain chunk.
-                let taken = data.len();
-                let guess = (proto::CHUNK as f64 * attach.ratio * 0.9) as usize;
-                let mut keep = taken.min(guess.max(proto::CHUNK));
-                loop {
-                    let packed = proto::deflate(&data[..keep]);
-                    if packed.len() <= proto::CHUNK && packed.len() < keep {
-                        attach.ratio = (keep as f64 / packed.len() as f64).clamp(1.0, 16.0);
-                        attach.output.take_back(offset, taken, keep);
-                        raw_len = keep;
-                        data = packed;
-                        flags |= proto::FLAG_DEFLATE;
-                        break;
-                    }
-                    if keep <= proto::CHUNK {
-                        attach.output.take_back(offset, taken, keep);
-                        raw_len = keep;
-                        data.truncate(keep);
-                        break;
-                    }
-                    keep = (keep / 2).max(proto::CHUNK);
-                }
             }
             let udp = !is_tcp_addr(attach.addr);
             // Each datagram a number of its own (copies too), for the path
@@ -2192,16 +2142,13 @@ impl State {
             // The copy after the original: numbers go out in order, which
             // the path model reads trains by.
             batch.push(sealed);
-            // An independently deflated datagram cannot be cut to a prefix.
             let small = stream.data.len() < proto::CHUNK && (attach.syncing_until.is_none() || attach.update_len <= proto::CHUNK);
             let full_probe = udp
                 && small
-                && flags & proto::FLAG_DEFLATE == 0
                 && !stream.data.is_empty()
                 && attach.path.as_ref().is_some_and(|path| path.needs_full_probe(now));
             let probe = udp
                 && small
-                && flags & proto::FLAG_DEFLATE == 0
                 && !stream.data.is_empty()
                 && attach.path.as_mut().is_some_and(|path| path.probe_due(now));
             if !stream.data.is_empty() && (attach.doubling && room || probe) {
@@ -2372,6 +2319,10 @@ impl State {
                 BTreeMap::new()
             }
         };
+        self.revoke_stale_attachments();
+    }
+
+    fn revoke_stale_attachments(&mut self) {
         self.pending.retain(|_, p| self.keys.contains_key(&p.token));
         for session in self.sessions.values_mut() {
             if session.attach.as_ref().is_some_and(|a| !self.keys.contains_key(&a.token)) {
@@ -3841,7 +3792,7 @@ mod server_scroll_tests {
             hello.features = proto::FEATURE_SCROLL | proto::FEATURE_SCREENS;
             let packet = Packet { kind: KIND_CONFIRM, session: 1, counter: 0, nonce: [0; 24], payload: vec![] };
             let attached = state.carry_out(1, &Key::from_token("test"), 0, &hello, &packet, "127.0.0.1:12345".parse().unwrap(), now);
-            assert_eq!(attached.features, proto::FEATURE_SCROLL);
+            assert!(attached.denied.is_empty());
             let session = state.sessions.get_mut(&attached.session).unwrap();
             session.term = history(12);
             session.term.capture_events();
@@ -4206,16 +4157,13 @@ mod server_scroll_tests {
     #[test]
     fn handoff_preserves_negotiated_features_and_closed_forwards() {
         let (server, id) = fixture();
-        let now = Instant::now();
         let exported = {
             let mut state = server.state();
             let session = state.sessions.get_mut(&id).unwrap();
             let attach = session.attach.as_mut().unwrap();
-            attach.deflate = true;
             attach.screens = true;
             attach.zstream = true;
             attach.compress = true;
-            attach.path = Some(PathModel::new(now));
             attach.forwards_closed = true;
             let (bytes, _fds) = state.export();
             bytes
@@ -4223,7 +4171,6 @@ mod server_scroll_tests {
         let restored = import_with(&exported, false).expect("import handoff");
         let session = restored.sessions.get(&id).expect("session restored");
         let attach = session.attach.as_ref().expect("attach restored");
-        assert!(attach.deflate);
         assert!(attach.screens);
         assert!(attach.zstream);
         assert!(attach.compress);
@@ -4231,5 +4178,44 @@ mod server_scroll_tests {
         assert!(attach.forwards_closed);
         // Avoid double-closing fds owned by `server`: leak restored fds safely via forget.
         std::mem::forget(restored);
+    }
+
+    /// Bug #24 (3bbb1be) + Counterexample: `revoke_stale_attachments` immediately
+    /// kicks imported attachments whose token was revoked during live upgrade.
+    #[test]
+    fn prop_24_handoff_all_feature_masks_and_post_upgrade_revocation() {
+        let (server, id) = fixture();
+        // Exhaustively test all 16 combinations (screens, zstream, compress, forwards_closed)
+        for mask in 0u8..16 {
+            let closed = mask & 8 != 0;
+            let exported = {
+                let mut state = server.state();
+                let attach = state.sessions.get_mut(&id).unwrap().attach.as_mut().unwrap();
+                attach.screens = mask & 1 != 0;
+                attach.zstream = mask & 2 != 0;
+                attach.compress = mask & 4 != 0;
+                attach.forwards_closed = closed;
+                state.export().0
+            };
+            let restored = import_with(&exported, false).expect("import handoff");
+            let attach = restored.sessions.get(&id).unwrap().attach.as_ref().unwrap();
+            assert_eq!(attach.screens, mask & 1 != 0);
+            assert_eq!(attach.zstream, mask & 2 != 0);
+            assert_eq!(attach.compress, mask & 4 != 0);
+            assert!(attach.path.is_some());
+            assert_eq!(attach.forwards_closed, closed);
+            std::mem::forget(restored);
+        }
+        // Post-upgrade revoked token check: if keys no longer contain attach.token,
+        // `revoke_stale_attachments()` kicks it immediately without waiting for file mtime change.
+        let mut state = server.state();
+        assert!(state.sessions.get(&id).unwrap().attach.is_some());
+        state.keys.clear();
+        state.revoke_stale_attachments();
+        assert!(
+            state.sessions.get(&id).unwrap().attach.is_none(),
+            "revoked attachment must be kicked immediately after live upgrade"
+        );
+        assert!(state.attach_index.is_empty());
     }
 }

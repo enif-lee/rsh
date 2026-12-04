@@ -409,8 +409,7 @@ pub fn client_name() -> String {
         .collect()
 }
 
-pub fn install_and_bootstrap(ssh: &Ssh, bin: &str, binary: Option<&Binary>, preserve_sessions: bool) -> Result<(u16, String), String> {
-    let preserving = if preserve_sessions { " --preserve-sessions" } else { "" };
+pub fn install_and_bootstrap(ssh: &Ssh, bin: &str, binary: Option<&Binary>) -> Result<(u16, String), String> {
     let client = shell_quote(&client_name());
     // The upload goes to a name of its own and replaces rsh only when it
     // arrived whole: an interrupted copy must never become the binary.
@@ -418,10 +417,10 @@ pub fn install_and_bootstrap(ssh: &Ssh, bin: &str, binary: Option<&Binary>, pres
         Some(binary) => format!(
             "set -e; b={bin}; t=\"$b.new.$$\"; trap 'rm -f \"$t\"' EXIT HUP INT TERM; mkdir -p \"$(dirname \"$b\")\"; cat > \"$t\"; \
              if [ \"$(wc -c < \"$t\" | tr -d ' ')\" != {size} ]; then rm -f \"$t\"; echo 'rsh: upload incomplete' >&2; exit 1; fi; \
-             chmod 755 \"$t\"; mv -f \"$t\" \"$b\"; trap - EXIT HUP INT TERM; exec \"$b\" bootstrap --client {client}{preserving}",
+             chmod 755 \"$t\"; mv -f \"$t\" \"$b\"; trap - EXIT HUP INT TERM; exec \"$b\" bootstrap --client {client}",
             size = binary.bytes.len()
         ),
-        None => format!("exec {bin} bootstrap --client {client}{preserving}"),
+        None => format!("exec {bin} bootstrap --client {client}"),
     };
     let output = ssh
         .run(&script, binary.map(|b| b.bytes.as_slice()))
@@ -491,5 +490,43 @@ mod tests {
         assert_eq!(remote_bin(Some("/opt/rsh")), "/opt/rsh");
         let named = Ssh::new("ssh -F /dev/null -o HostName=10.1.2.3", "alias", None);
         assert_eq!(named.hostname().as_deref(), Some("10.1.2.3"));
+    }
+
+    /// Bug #29 (3bbb1be): `split_ssh_command` quoting round-trip property and fail-closed errors.
+    #[test]
+    fn prop_29_split_ssh_command_roundtrip_and_errors() {
+        let mut x = 0x29_3bbb1be_u64;
+        let mut next = || {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        const ALPH: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_./";
+        for _ in 0..200 {
+            let count = 1 + (next() as usize % 5);
+            let words: Vec<String> = (0..count)
+                .map(|_| {
+                    let len = 1 + (next() as usize % 12);
+                    (0..len).map(|_| ALPH[next() as usize % ALPH.len()] as char).collect()
+                })
+                .collect();
+            let line = words
+                .iter()
+                .enumerate()
+                .map(|(i, w)| match i % 3 {
+                    0 => format!("'{w}'"),
+                    1 => format!("\"{w}\""),
+                    _ => w.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("  ");
+            let (prog, args) = split_ssh_command(&line).expect("parse valid ssh command");
+            assert_eq!(prog, words[0]);
+            assert_eq!(args, &words[1..]);
+        }
+        assert!(split_ssh_command("ssh 'unclosed").is_err());
+        assert!(split_ssh_command("ssh \"unclosed").is_err());
+        assert!(split_ssh_command("ssh trailing\\").is_err());
     }
 }

@@ -18,6 +18,9 @@ pub const OP_OPEN: u8 = 1;
 pub const OP_RESET: u8 = 3;
 
 pub const FLAG_FIN_SEEN: u8 = 1;
+/// Set on empty ACK replies sent while receive buffer is backpressured so the
+/// peer does not treat them as 3 duplicate ACKs / packet loss.
+const FLAG_BACKPRESSURE: u8 = 2;
 
 const NO_FIN: u64 = u64::MAX;
 /// Bytes buffered per channel in each direction before reading stops.
@@ -216,7 +219,7 @@ struct Channel {
     fin_in: Option<u64>,
     fin_in_done: bool,
     reset_sent: bool,
-    last_open: Instant,
+    last_open: Option<Instant>,
     started: Instant,
     reply_due: bool,
     backpressured: bool,
@@ -237,7 +240,7 @@ impl Channel {
             fin_in: None,
             fin_in_done: false,
             reset_sent: false,
-            last_open: now - OPEN_RETRY,
+            last_open: None,
             started: now,
             reply_due: false,
             backpressured: false,
@@ -470,35 +473,49 @@ impl Forwarder {
         }
     }
 
+    fn push_reset(&mut self, channel: u32) {
+        if self.resets.len() < 1024 {
+            self.resets.push(channel);
+        }
+    }
+
     /// Applies a message from the peer. `connect` is whether this side may
     /// open outgoing connections for the peer (the server, for -L).
     pub fn receive(&mut self, msg: &Message, now: Instant, allowed: &dyn Fn(&str) -> bool) {
         match msg.op {
             OP_OPEN => {
+                // Peer-initiated channels must be non-zero and use the opposite parity
+                // from locally allocated IDs so a peer cannot collide with `next_id`.
+                if msg.channel == 0 || (msg.channel & 1) == (self.next_id & 1) {
+                    self.push_reset(msg.channel);
+                    return;
+                }
                 if let Some(channel) = self.channels.get_mut(&msg.channel) {
                     channel.reply_due = true;
                     return;
                 }
                 if self.closed.contains(&msg.channel) {
-                    self.resets.push(msg.channel);
+                    self.push_reset(msg.channel);
                     return;
                 }
                 let target = String::from_utf8_lossy(msg.data).into_owned();
-                let mut channel = Channel::new(None, State::Connecting, target.clone(), now);
                 if self.channels.len() >= MAX_CHANNELS || !allowed(&target) {
-                    channel.state = State::Closed;
-                } else if let Some(rx) = connect_in_background(target) {
-                    channel.connecting = Some(rx);
-                } else {
-                    channel.state = State::Closed;
+                    self.push_reset(msg.channel);
+                    return;
                 }
+                let Some(rx) = connect_in_background(target.clone()) else {
+                    self.push_reset(msg.channel);
+                    return;
+                };
+                let mut channel = Channel::new(None, State::Connecting, target, now);
+                channel.connecting = Some(rx);
                 channel.reply_due = true;
                 self.channels.insert(msg.channel, channel);
             }
             OP_DATA | OP_RESET => {
                 let Some(channel) = self.channels.get_mut(&msg.channel) else {
                     if msg.op == OP_DATA {
-                        self.resets.push(msg.channel);
+                        self.push_reset(msg.channel);
                     }
                     return;
                 };
@@ -516,7 +533,7 @@ impl Forwarder {
                 if channel.state == State::Opening {
                     channel.state = State::Open;
                 }
-                channel.tx.on_ack(0, msg.ack, now, !msg.data.is_empty());
+                channel.tx.on_ack(0, msg.ack, now, !msg.data.is_empty() || msg.flags & FLAG_BACKPRESSURE != 0);
                 if channel.fin_out.is_some() && msg.flags & FLAG_FIN_SEEN != 0 {
                     channel.fin_out_seen = true;
                 }
@@ -556,26 +573,37 @@ impl Forwarder {
                         channel.state = State::Closed;
                         continue;
                     }
-                    if now.duration_since(channel.last_open) >= OPEN_RETRY {
-                        channel.last_open = now;
+                    if channel.last_open.is_none_or(|at| now.duration_since(at) >= OPEN_RETRY) {
+                        channel.last_open = Some(now);
                         let target = channel.target.clone();
                         out.push(message(id, OP_OPEN, 0, channel, 0, target.as_bytes()));
                     }
                     continue;
                 }
-                State::Connecting => continue,
+                State::Connecting => {
+                    if now.duration_since(channel.started) > OPEN_TIMEOUT * 2 {
+                        channel.state = State::Closed;
+                    }
+                    continue;
+                }
                 _ => {}
             }
-            let flags = if channel.fin_in.is_some_and(|fin| channel.rx.next >= fin) { FLAG_FIN_SEEN } else { 0 };
+            let mut flags = if channel.fin_in.is_some_and(|fin| channel.rx.next >= fin) { FLAG_FIN_SEEN } else { 0 };
+            if channel.backpressured {
+                flags |= FLAG_BACKPRESSURE;
+            }
             let mut sent = false;
             while let Some((offset, data)) = channel.tx.next_chunk(now) {
                 out.push(message(id, OP_DATA, flags, channel, offset, &data));
                 sent = true;
             }
             let fin_unacked = channel.fin_out.is_some() && !channel.fin_out_seen && channel.tx.pending() == 0;
-            if !sent && (channel.reply_due || (fin_unacked && now.duration_since(channel.last_open) >= OPEN_RETRY)) {
+            if !sent
+                && (channel.reply_due
+                    || (fin_unacked && channel.last_open.is_none_or(|at| now.duration_since(at) >= OPEN_RETRY)))
+            {
                 if fin_unacked {
-                    channel.last_open = now;
+                    channel.last_open = Some(now);
                 }
                 let offset = channel.tx.end();
                 out.push(message(id, OP_DATA, flags, channel, offset, &[]));

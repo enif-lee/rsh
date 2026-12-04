@@ -19,7 +19,7 @@ use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{
     self, CharsetIndex, ClearMode, Color as AnsiColor, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
-    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedColor, NamedPrivateMode, PrivateMode, Processor, Rgb,
+    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedPrivateMode, PrivateMode, Processor, Rgb,
     ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
 };
 use alacritty_terminal::vte::{Params, Parser, Perform};
@@ -790,6 +790,9 @@ enum Skip {
     Esc,
     In,
     InEsc,
+    /// The tail of a CSI sequence longer than `MAX_SEQUENCE`; exits on a
+    /// CSI final byte (`0x40..=0x7e`), CAN/SUB, or a nested ESC.
+    InCsi,
 }
 
 /// What one byte did in the probe parser.
@@ -872,6 +875,10 @@ pub struct Terminal {
     ground: bool,
     /// An ESC started a sequence that has not ended.
     in_sequence: bool,
+    /// Previous stepped byte was ESC (tracks whether current sequence is a CSI).
+    after_esc: bool,
+    /// Active unfinished sequence is a CSI (`ESC [`).
+    seq_is_csi: bool,
     /// The program is inside synchronized output (it began a frame and has
     /// not ended it).
     synchronized: bool,
@@ -944,6 +951,8 @@ impl Terminal {
             pass: Vec::new(),
             ground: true,
             in_sequence: false,
+            after_esc: false,
+            seq_is_csi: false,
             synchronized: false,
             probe_soft_reset: false,
             run: 0,
@@ -989,10 +998,51 @@ impl Terminal {
     }
 
     fn feed_observed(&mut self, bytes: &[u8], mut observe: impl FnMut(&[u8], bool)) -> usize {
-        let mut pass = std::mem::take(&mut self.pass);
-        pass.reserve(bytes.len());
         let mut cut = 0;
         let mut index = 0;
+        // Zero-copy fast path: when starting at ground with no skipped sequence,
+        // scan the longest contiguous prefix of ground-preserving units (printable
+        // ASCII, common C0, valid printable UTF-8, and simple digit-only CSIs)
+        // and feed the slice directly without copying through `self.pass`.
+        if self.skip == Skip::Off && self.ground {
+            let mut end = 0;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if (0x20..0x7f).contains(&b) || matches!(b, b'\r' | b'\n' | b'\t' | 0x08) {
+                    end += 1;
+                } else if b == 0x1b && bytes.get(end + 1) == Some(&b'[') {
+                    if let Some(len) = simple_csi(&bytes[end + 2..]) {
+                        end += 2 + len;
+                    } else {
+                        break;
+                    }
+                } else if b >= 0xc2 {
+                    if let Some(len) = printable_char(&bytes[end..]) {
+                        end += len;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if end > 0 {
+                let fast = &bytes[..end];
+                observe(fast, false);
+                self.flush_slice(fast);
+                self.run = 0;
+                cut = end;
+                index = end;
+                if index == bytes.len() {
+                    if std::mem::take(&mut self.extra.history_cleared) {
+                        self.kept.clear();
+                    }
+                    return cut;
+                }
+            }
+        }
+        let mut pass = std::mem::take(&mut self.pass);
+        pass.reserve(bytes.len() - index);
         while index < bytes.len() {
             let byte = bytes[index];
             match self.skip {
@@ -1073,9 +1123,27 @@ impl Terminal {
                 Skip::In | Skip::InEsc if matches!(byte, 0x07 | 0x18 | 0x1a) || (self.skip == Skip::InEsc && byte == b'\\') => {
                     self.skip = Skip::Off;
                     self.ground = true;
+                    self.in_sequence = false;
                 }
                 Skip::In | Skip::InEsc => {
                     self.skip = if byte == 0x1b { Skip::InEsc } else { Skip::In };
+                    index += 1;
+                    continue;
+                }
+                Skip::InCsi if byte == 0x1b => {
+                    self.skip = Skip::Esc;
+                    self.ground = false;
+                    self.in_sequence = false;
+                    self.run = 0;
+                    index += 1;
+                    continue;
+                }
+                Skip::InCsi if (0x40..=0x7e).contains(&byte) || matches!(byte, 0x18 | 0x1a) => {
+                    self.skip = Skip::Off;
+                    self.ground = true;
+                    self.in_sequence = false;
+                }
+                Skip::InCsi => {
                     index += 1;
                     continue;
                 }
@@ -1088,13 +1156,16 @@ impl Terminal {
                 if self.run > MAX_SEQUENCE {
                     // VTE dispatches an OSC even on CAN. Drop the unfinished
                     // parser state first, so truncation cannot execute it.
+                    let is_csi = self.seq_is_csi;
                     observe(&pass, false);
                     self.flush(&mut pass);
                     observe(&[], true);
                     self.parser = Processor::new();
                     self.step(0x18, &mut pass);
-                    self.skip = Skip::In;
+                    self.skip = if is_csi { Skip::InCsi } else { Skip::In };
                     self.ground = false;
+                    self.seq_is_csi = false;
+                    self.after_esc = false;
                     self.run = 0;
                 }
             }
@@ -1119,17 +1190,21 @@ impl Terminal {
         cut
     }
 
-    fn flush(&mut self, pass: &mut Vec<u8>) {
+    fn flush_slice(&mut self, bytes: &[u8]) {
         let mut handler = Tracked {
             term: self.term.get_mut(),
             extra: &mut self.extra,
         };
-        self.parser.advance(&mut handler, pass);
+        self.parser.advance(&mut handler, bytes);
         // Synchronized output is the user's terminal's to hold; this copy
         // applies everything at once.
         if self.parser.sync_timeout().sync_timeout().is_some() {
             self.parser.stop_sync(&mut handler);
         }
+    }
+
+    fn flush(&mut self, pass: &mut Vec<u8>) {
+        self.flush_slice(pass);
         pass.clear();
     }
 
@@ -1138,17 +1213,29 @@ impl Terminal {
         self.probe.advance(&mut probe, &[byte]);
         pass.push(byte);
         let cancel = matches!(byte, 0x18 | 0x1a);
+        let was_after_esc = self.after_esc;
         if byte == 0x1b {
+            self.after_esc = true;
             self.in_sequence = true;
+            self.seq_is_csi = false;
             self.ground = false;
         } else if probe.ended || (probe.executed && (cancel || !self.in_sequence)) {
+            self.after_esc = false;
             self.in_sequence = false;
+            self.seq_is_csi = false;
             self.ground = true;
             self.probe_soft_reset |= probe.soft_reset;
             if let Some(sync) = probe.sync {
                 self.synchronized = sync;
             }
         } else {
+            // C0/DEL executed in Escape state do not leave Escape state in VT500/VTE.
+            if byte >= 0x20 && byte != 0x7f {
+                self.after_esc = false;
+                if was_after_esc {
+                    self.seq_is_csi = byte == b'[';
+                }
+            }
             self.ground = false;
         }
     }
@@ -1393,21 +1480,7 @@ impl Terminal {
 
     /// Diagnostic background only: leave the application grid unchanged.
     pub(crate) fn render_inspected_row(&self, row: usize, background: (u8, u8, u8)) -> Vec<u8> {
-        let term = self.term.borrow();
-        let grid = term.grid();
-        let mut line = grid[Line(row as i32 - grid.display_offset() as i32)].clone();
-        let bg = AnsiColor::Spec(Rgb {
-            r: background.0,
-            g: background.1,
-            b: background.2,
-        });
-        for col in 0..term.columns() {
-            line[Column(col)].bg = bg;
-            line[Column(col)].flags.remove(Flags::INVERSE);
-        }
-        let mut out = String::new();
-        render_row(&mut out, &line, term.columns());
-        out.into_bytes()
+        self.render_inspected_partial_row(row, background, background, &[])
     }
 
     pub(crate) fn render_inspected_partial_row(
@@ -1442,7 +1515,7 @@ impl Terminal {
 
     /// Copy-mode screen without transferring any history to the client.
     pub(crate) fn render_view(&self) -> Vec<u8> {
-        let mut out = String::from("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?1049l\x1b[H\x1b[2J");
+        let mut out = String::from("\x18\x1b[?2026h\x1b]8;;\x1b\\\x1b[0m\x1b(B\x0f\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?1049l\x1b[H\x1b[2J");
         for (row, bytes) in self.display_rows().iter().enumerate() {
             let _ = write!(out, "\x1b[{};1H", row + 1);
             out.push_str(&String::from_utf8_lossy(bytes));
@@ -1634,7 +1707,7 @@ impl Terminal {
     /// screen if in use, the scroll region, the modes and the cursor.
     pub fn render(&self, scrollback: usize) -> Vec<u8> {
         let mut out = String::new();
-        out.push_str("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[r\x1b[?6l\x1b[?7h\x1b[4l\x1b[?1049l\x1b[H\x1b[2J");
+        out.push_str("\x18\x1b[?2026h\x1b]8;;\x1b\\\x1b[0m\x1b(B\x0f\x1b[r\x1b[?6l\x1b[?7h\x1b[4l\x1b[?1049l\x1b[H\x1b[2J");
         let flags = KeyboardModes::from_bits_truncate(self.kitty_flags());
         let rows = {
             let mut term = self.term.borrow_mut();
@@ -1691,62 +1764,22 @@ impl Terminal {
     fn render_modes(&self, out: &mut String) {
         out.push_str(&self.modes_text());
         let title: String = self.title().chars().take(1024).collect();
-        if !title.is_empty() {
-            let _ = write!(out, "\x1b]2;{title}\x07");
-        }
+        let _ = write!(out, "\x1b]2;{title}\x07");
     }
 
     /// The modes as `render` sets them, without the title.
     fn modes_text(&self) -> String {
         let mut out = String::new();
-        let mode = self.mode();
-        for (flag, number) in [
-            (TermMode::APP_CURSOR, 1),
-            (TermMode::MOUSE_REPORT_CLICK, 1000),
-            (TermMode::MOUSE_DRAG, 1002),
-            (TermMode::MOUSE_MOTION, 1003),
-            (TermMode::FOCUS_IN_OUT, 1004),
-            (TermMode::UTF8_MOUSE, 1005),
-            (TermMode::SGR_MOUSE, 1006),
-            (TermMode::BRACKETED_PASTE, 2004),
-        ] {
-            if mode.contains(flag) {
-                let _ = write!(out, "\x1b[?{number}h");
-            }
-        }
-        for number in &self.extra.modes {
-            let _ = write!(out, "\x1b[?{number}h");
-        }
-        if self.extra.alternate_scroll {
-            out.push_str("\x1b[?1007h");
-        }
-        if !mode.contains(TermMode::LINE_WRAP) {
-            out.push_str("\x1b[?7l");
-        }
-        if mode.contains(TermMode::INSERT) {
-            out.push_str("\x1b[4h");
-        }
-        if mode.contains(TermMode::LINE_FEED_NEW_LINE) {
-            out.push_str("\x1b[20h");
-        }
-        if mode.contains(TermMode::APP_KEYPAD) {
-            out.push_str("\x1b=");
-        }
-        if mode.contains(TermMode::ORIGIN) {
-            out.push_str("\x1b[?6h");
-        }
-        if !mode.contains(TermMode::SHOW_CURSOR) {
-            out.push_str("\x1b[?25l");
-        }
-        if self.extra.cursor_style != 0 {
-            let _ = write!(out, "\x1b[{} q", self.extra.cursor_style);
-        }
-        if self.kitty_flags() != 0 {
-            let _ = write!(out, "\x1b[>{}u", self.kitty_flags());
-        }
-        if let Some(level) = self.extra.modify_other_keys {
-            let _ = write!(out, "\x1b[>4;{level}m");
-        }
+        push_modes_text(
+            &mut out,
+            self.mode(),
+            &self.extra.modes,
+            self.extra.alternate_scroll,
+            self.kitty_flags(),
+            self.extra.modify_other_keys,
+            self.extra.cursor_style,
+            false,
+        );
         out
     }
 
@@ -1950,9 +1983,12 @@ impl Terminal {
         };
         let _ = (cols, rows);
         let mut out = String::from("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[?6l\x1b[4l\x1b[?7l");
+        if !prev.at_ground() {
+            out.push_str("\x1b]8;;\x1b\\");
+        }
         out.push_str(&best_body);
         out.push_str(&modes);
-        if !prev.title().is_empty() {
+        if !prev.at_ground() || !prev.title().is_empty() {
             out.push_str("\x1b]2;\x07");
         }
         out.push_str("\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?25l\x1b[?2026l");
@@ -2125,9 +2161,14 @@ impl Terminal {
             body
         };
         let mut out = String::from("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[?6l\x1b[4l\x1b[?7l");
+        if !prev.at_ground {
+            // VTE dispatches an unfinished OSC even on CAN (0x18), which may open
+            // a partial OSC 8 hyperlink or mutate the title before diff bytes run.
+            out.push_str("\x1b]8;;\x1b\\");
+        }
         out.push_str(&best_body);
         out.push_str(&modes);
-        if !prev.title.is_empty() {
+        if !prev.at_ground || !prev.title.is_empty() {
             out.push_str("\x1b]2;\x07");
         }
         out.push_str("\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?25l\x1b[?2026l");
@@ -2146,6 +2187,11 @@ impl Terminal {
         // non-ASCII cells wider than here (`WIDE_RUN`) must not wrap or
         // scroll with it at the right edge.
         let mut out = String::from("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[?6l\x1b[4l\x1b[?7l");
+        if !prev.at_ground {
+            // VTE dispatches an unfinished OSC even on CAN (0x18), which may open
+            // a partial OSC 8 hyperlink or mutate the title before diff bytes run.
+            out.push_str("\x1b]8;;\x1b\\");
+        }
         out.push_str(best_body);
         let (top, bottom) = self.extra.region;
         if top != 0 || bottom != rows {
@@ -2168,7 +2214,7 @@ impl Terminal {
         }
         out.push_str(modes);
         let title: String = self.title().chars().take(1024).collect();
-        if !title.chars().eq(prev.title.chars().take(1024)) {
+        if !prev.at_ground || !title.chars().eq(prev.title.chars().take(1024)) {
             let _ = write!(out, "\x1b]2;{title}\x07");
         }
         out.push_str(&String::from_utf8_lossy(&self.cursor_sequence()));
@@ -2230,21 +2276,7 @@ impl Terminal {
                 attr = Some(ours);
             }
             if cell.extra.is_some() || link.is_some() {
-                let cell_link = cell.hyperlink();
-                let same_link = match (&cell_link, &link) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.id() == b.id() && a.uri() == b.uri(),
-                    _ => false,
-                };
-                if !same_link {
-                    match &cell_link {
-                        Some(hl) => {
-                            let _ = write!(out, "\x1b]8;id={};{}\x1b\\", hl.id(), hl.uri());
-                        }
-                        None => out.push_str("\x1b]8;;\x1b\\"),
-                    }
-                    link = cell_link;
-                }
+                sync_hyperlink(&mut out, &mut link, cell);
             }
             push_cell(&mut out, cell);
             col += if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
@@ -2295,16 +2327,11 @@ impl Terminal {
         if cursor.input_needs_wrap && term.mode().contains(TermMode::LINE_WRAP) {
             // The cursor sits past the last column; the only way to get a
             // terminal there is to print that column's character again.
-            let line = &grid[cursor.point.line];
-            let mut col = term.columns() - 1;
-            if col > 0 && line[Column(col)].flags.contains(Flags::WIDE_CHAR_SPACER) {
-                col -= 1;
-            }
-            let cell = &line[Column(col)];
-            let _ = write!(out, "\x1b[{};{}H\x1b[0m{}", row + 1, col + 1, sgr_string(&Attr::of(cell)));
-            push_cell(&mut out, cell);
+            let cols = usize::from(self.size().0).min(term.columns());
+            push_pending_wrap_cell(&mut out, row, cols, &grid[cursor.point.line]);
         } else {
-            let _ = write!(out, "\x1b[{};{}H", row + 1, cursor.point.column.0 + 1);
+            let col = cursor.point.column.0.min(usize::from(self.size().0).saturating_sub(1));
+            let _ = write!(out, "\x1b[{};{}H", row + 1, col + 1);
         }
         out.push_str("\x1b[0m");
         out.push_str(&sgr_string(&Attr::of(&cursor.template)));
@@ -2318,35 +2345,14 @@ impl Terminal {
     /// Bytes that turn off every mode the program enabled, used when the
     /// client hands its tty back to the local shell.
     pub fn reset_sequence(&self) -> Vec<u8> {
-        let mode = self.mode();
-        let mut out = String::from("\x1b[?2026l\x1b[0m\x1b[r");
-        // Pops more entries than any program pushes: the stack empties.
-        let kitty = if self.extra.kitty_used { "\x1b[<99u" } else { "" };
-        out.push_str(kitty);
-        if mode.contains(TermMode::ALT_SCREEN) {
-            out.push_str("\x1b[?1049l");
-            out.push_str(kitty);
-        }
-        out.push_str("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l");
-        out.push_str("\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[?25h\x1b(B\x0f");
-        if self.extra.alternate_scroll {
-            out.push_str("\x1b[?1007l");
-        }
-        if self.extra.modify_other_keys.is_some() {
-            out.push_str("\x1b[>4m");
-        }
-        if self.extra.cursor_style != 0 {
-            out.push_str("\x1b[0 q");
-        }
-        for number in &self.extra.modes {
-            if !matches!(number, 1015 | 1016) {
-                let _ = write!(out, "\x1b[?{number}l");
-            }
-        }
-        if !mode.contains(TermMode::LINE_WRAP) {
-            out.push_str("\x1b[?7h");
-        }
-        out.into_bytes()
+        format_reset_sequence(
+            self.mode(),
+            &self.extra.modes,
+            self.extra.alternate_scroll,
+            self.extra.kitty_used,
+            self.extra.modify_other_keys.is_some(),
+            self.extra.cursor_style,
+        )
     }
 }
 
@@ -2636,39 +2642,20 @@ impl ScreenSnapshot {
     }
 
     pub(crate) fn reset_sequence(&self) -> Vec<u8> {
-        let mut out = String::from("\x1b[?2026l\x1b[0m\x1b[r");
-        let kitty = if self.kitty_used { "\x1b[<99u" } else { "" };
-        out.push_str(kitty);
-        if self.mode.contains(TermMode::ALT_SCREEN) {
-            out.push_str("\x1b[?1049l");
-            out.push_str(kitty);
-        }
-        out.push_str("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l");
-        out.push_str("\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[?25h\x1b(B\x0f");
-        if self.alternate_scroll {
-            out.push_str("\x1b[?1007l");
-        }
-        if self.modify_other_keys.is_some() {
-            out.push_str("\x1b[>4m");
-        }
-        if self.cursor_style != 0 {
-            out.push_str("\x1b[0 q");
-        }
-        for number in &self.extra_modes {
-            if !matches!(number, 1015 | 1016) {
-                let _ = write!(out, "\x1b[?{number}l");
-            }
-        }
-        if !self.mode.contains(TermMode::LINE_WRAP) {
-            out.push_str("\x1b[?7h");
-        }
-        out.into_bytes()
+        format_reset_sequence(
+            self.mode,
+            &self.extra_modes,
+            self.alternate_scroll,
+            self.kitty_used,
+            self.modify_other_keys.is_some(),
+            self.cursor_style,
+        )
     }
 
-    /// Serializes the snapshot as a full screen repaint (used only during live
-    /// server handoff `SCRL` export).
+    /// Serializes the snapshot as a full screen repaint (used during live
+    /// server handoff export).
     pub(crate) fn render_0(&self) -> Vec<u8> {
-        let mut out = String::from("\x18\x1b[?2026h\x1b[0m\x1b(B\x0f\x1b[r\x1b[?6l\x1b[?7h\x1b[4l\x1b[?1049l\x1b[H\x1b[2J");
+        let mut out = String::from("\x18\x1b[?2026h\x1b]8;;\x1b\\\x1b[0m\x1b(B\x0f\x1b[r\x1b[?6l\x1b[?7h\x1b[4l\x1b[?1049l\x1b[H\x1b[2J");
         if self.alt_screen {
             out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
         }
@@ -2681,53 +2668,16 @@ impl ScreenSnapshot {
         if top != 0 || bottom != self.rows.len() {
             let _ = write!(out, "\x1b[{};{}r", top + 1, bottom);
         }
-        for (flag, number) in [
-            (TermMode::APP_CURSOR, 1),
-            (TermMode::MOUSE_REPORT_CLICK, 1000),
-            (TermMode::MOUSE_DRAG, 1002),
-            (TermMode::MOUSE_MOTION, 1003),
-            (TermMode::FOCUS_IN_OUT, 1004),
-            (TermMode::UTF8_MOUSE, 1005),
-            (TermMode::SGR_MOUSE, 1006),
-            (TermMode::BRACKETED_PASTE, 2004),
-        ] {
-            if self.mode.contains(flag) {
-                let _ = write!(out, "\x1b[?{number}h");
-            }
-        }
-        for number in &self.extra_modes {
-            let _ = write!(out, "\x1b[?{number}h");
-        }
-        if self.alternate_scroll {
-            out.push_str("\x1b[?1007h");
-        }
-        if self.mode.contains(TermMode::LINE_WRAP) {
-            out.push_str("\x1b[?7h");
-        }
-        if self.mode.contains(TermMode::INSERT) {
-            out.push_str("\x1b[4h");
-        }
-        if self.mode.contains(TermMode::LINE_FEED_NEW_LINE) {
-            out.push_str("\x1b[20h");
-        }
-        if self.mode.contains(TermMode::APP_KEYPAD) {
-            out.push_str("\x1b=");
-        }
-        if self.mode.contains(TermMode::ORIGIN) {
-            out.push_str("\x1b[?6h");
-        }
-        if !self.cursor_visible {
-            out.push_str("\x1b[?25l");
-        }
-        if self.cursor_style != 0 {
-            let _ = write!(out, "\x1b[{} q", self.cursor_style);
-        }
-        if self.kitty_flags != 0 {
-            let _ = write!(out, "\x1b[>{}u", self.kitty_flags);
-        }
-        if let Some(level) = self.modify_other_keys {
-            let _ = write!(out, "\x1b[>4;{level}m");
-        }
+        push_modes_text(
+            &mut out,
+            self.mode,
+            &self.extra_modes,
+            self.alternate_scroll,
+            self.kitty_flags,
+            self.modify_other_keys,
+            self.cursor_style,
+            true,
+        );
         if !self.title.is_empty() {
             let _ = write!(out, "\x1b]2;{}\x07", self.title);
         }
@@ -2738,24 +2688,13 @@ impl ScreenSnapshot {
         };
         if self.pending_wrap && self.mode.contains(TermMode::LINE_WRAP) && self.cols > 0 {
             if let Some(snap) = self.rows.get(self.cursor.0) {
-                let mut col = self.cols - 1;
-                if col > 0 && snap.line[Column(col)].flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    col -= 1;
-                }
-                let cell = &snap.line[Column(col)];
-                let _ = write!(
-                    out,
-                    "\x1b[{};{}H\x1b[0m{}",
-                    cursor_row + 1,
-                    col + 1,
-                    sgr_string(&Attr::of(cell))
-                );
-                push_cell(&mut out, cell);
+                push_pending_wrap_cell(&mut out, cursor_row, self.cols, &snap.line);
                 out.push_str("\x1b[0m\x1b[?2026l");
                 return out.into_bytes();
             }
         }
-        let _ = write!(out, "\x1b[{};{}H\x1b[?2026l", cursor_row + 1, self.cursor.1 + 1);
+        let col = self.cursor.1.min(usize::from(self.size.0).saturating_sub(1));
+        let _ = write!(out, "\x1b[{};{}H\x1b[?2026l", cursor_row + 1, col + 1);
         out.into_bytes()
     }
 
@@ -2765,6 +2704,127 @@ impl ScreenSnapshot {
             .get(row)
             .map(|r| row_text(&r.line, self.cols))
             .unwrap_or_default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_modes_text(
+    out: &mut String,
+    mode: TermMode,
+    extra_modes: &[u16],
+    alternate_scroll: bool,
+    kitty_flags: u8,
+    modify_other_keys: Option<u8>,
+    cursor_style: u8,
+    emit_wrap_on: bool,
+) {
+    for (flag, number) in [
+        (TermMode::APP_CURSOR, 1),
+        (TermMode::MOUSE_REPORT_CLICK, 1000),
+        (TermMode::MOUSE_DRAG, 1002),
+        (TermMode::MOUSE_MOTION, 1003),
+        (TermMode::FOCUS_IN_OUT, 1004),
+        (TermMode::UTF8_MOUSE, 1005),
+        (TermMode::SGR_MOUSE, 1006),
+        (TermMode::BRACKETED_PASTE, 2004),
+    ] {
+        if mode.contains(flag) {
+            let _ = write!(out, "\x1b[?{number}h");
+        }
+    }
+    for number in extra_modes {
+        let _ = write!(out, "\x1b[?{number}h");
+    }
+    if alternate_scroll {
+        out.push_str("\x1b[?1007h");
+    }
+    if emit_wrap_on {
+        if mode.contains(TermMode::LINE_WRAP) {
+            out.push_str("\x1b[?7h");
+        }
+    } else if !mode.contains(TermMode::LINE_WRAP) {
+        out.push_str("\x1b[?7l");
+    }
+    if mode.contains(TermMode::INSERT) {
+        out.push_str("\x1b[4h");
+    }
+    if mode.contains(TermMode::LINE_FEED_NEW_LINE) {
+        out.push_str("\x1b[20h");
+    }
+    if mode.contains(TermMode::APP_KEYPAD) {
+        out.push_str("\x1b=");
+    }
+    if mode.contains(TermMode::ORIGIN) {
+        out.push_str("\x1b[?6h");
+    }
+    if !mode.contains(TermMode::SHOW_CURSOR) {
+        out.push_str("\x1b[?25l");
+    }
+    if cursor_style != 0 {
+        let _ = write!(out, "\x1b[{cursor_style} q");
+    }
+    if kitty_flags != 0 {
+        let _ = write!(out, "\x1b[>{kitty_flags}u");
+    }
+    if let Some(level) = modify_other_keys {
+        let _ = write!(out, "\x1b[>4;{level}m");
+    }
+}
+
+fn format_reset_sequence(
+    mode: TermMode,
+    extra_modes: &[u16],
+    alternate_scroll: bool,
+    kitty_used: bool,
+    modify_other_keys: bool,
+    cursor_style: u8,
+) -> Vec<u8> {
+    let mut out = String::from("\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[r");
+    // Pops more entries than any program pushes: the stack empties.
+    let kitty = if kitty_used { "\x1b[<99u" } else { "" };
+    out.push_str(kitty);
+    if mode.contains(TermMode::ALT_SCREEN) {
+        out.push_str("\x1b[?1049l");
+        out.push_str(kitty);
+    }
+    out.push_str("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l");
+    out.push_str("\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[?25h\x1b(B\x0f");
+    if alternate_scroll {
+        out.push_str("\x1b[?1007l");
+    }
+    if modify_other_keys {
+        out.push_str("\x1b[>4m");
+    }
+    if cursor_style != 0 {
+        out.push_str("\x1b[0 q");
+    }
+    for number in extra_modes {
+        if !matches!(number, 1015 | 1016) {
+            let _ = write!(out, "\x1b[?{number}l");
+        }
+    }
+    if !mode.contains(TermMode::LINE_WRAP) {
+        out.push_str("\x1b[?7h");
+    }
+    out.into_bytes()
+}
+
+fn push_pending_wrap_cell(out: &mut String, row: usize, cols: usize, line: &Row<GridCell>) {
+    let mut col = cols.saturating_sub(1);
+    if col > 0 && line[Column(col)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        col -= 1;
+    }
+    let cell = &line[Column(col)];
+    let _ = write!(out, "\x1b[{};{}H\x1b[0m{}", row + 1, col + 1, sgr_string(&Attr::of(cell)));
+    let has_link = if let Some(l) = cell.hyperlink() {
+        let _ = write!(out, "\x1b]8;id={};{}\x1b\\", l.id(), l.uri());
+        true
+    } else {
+        false
+    };
+    push_cell(out, cell);
+    if has_link {
+        out.push_str("\x1b]8;;\x1b\\");
     }
 }
 
@@ -2991,7 +3051,7 @@ fn drawn_text(line: &str) -> String {
                     if ('\x40'..='\x7e').contains(&c) {
                         if c == 'G' {
                             let col: usize = params.parse().unwrap_or(1);
-                            while out.chars().count() + 1 < col {
+                            while unicode_width::UnicodeWidthStr::width(out.as_str()) + 1 < col {
                                 out.push(' ');
                             }
                         }
@@ -3035,13 +3095,35 @@ fn render_screen(out: &mut String, grid: &Grid<GridCell>) {
 
 #[inline(always)]
 fn is_default_blank(cell: &GridCell) -> bool {
-    matches!(cell.c, ' ' | '\t')
-        && cell.fg == AnsiColor::Named(NamedColor::Foreground)
-        && cell.bg == AnsiColor::Named(NamedColor::Background)
-        && (cell.flags - Flags::WRAPLINE).is_empty()
+    cell_char(cell) == ' '
+        && color(cell.fg) == Color::Default
+        && color(cell.bg) == Color::Default
+        && (cell.flags & STYLE_FLAGS).is_empty()
         && cell.zerowidth().is_none()
         && cell.hyperlink().is_none()
-        && cell.underline_color().is_none()
+        && cell.underline_color().is_none_or(|c| color(c) == Color::Default)
+}
+
+fn sync_hyperlink(out: &mut String, active: &mut Option<alacritty_terminal::term::cell::Hyperlink>, cell: &GridCell) {
+    let cell_link = cell.hyperlink();
+    let same = match (&cell_link, &*active) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.id() == b.id() && a.uri() == b.uri(),
+        _ => false,
+    };
+    if !same {
+        match &cell_link {
+            Some(hl) => {
+                out.push_str("\x1b]8;id=");
+                out.push_str(hl.id());
+                out.push(';');
+                out.push_str(hl.uri());
+                out.push_str("\x1b\\");
+            }
+            None => out.push_str("\x1b]8;;\x1b\\"),
+        }
+        *active = cell_link;
+    }
 }
 
 /// One row, from column 1 where the cursor is: cells, links, the line's end.
@@ -3063,20 +3145,8 @@ fn render_row(out: &mut String, row: &Row<GridCell>, cols: usize) {
             let _ = write!(out, "\x1b[{}G", col + 1);
             drift = false;
         }
-        let cell_link = cell.hyperlink();
-        let link_changed = match (&cell_link, &link) {
-            (None, None) => false,
-            (Some(a), Some(b)) => a.id() != b.id() || a.uri() != b.uri(),
-            _ => true,
-        };
-        if link_changed {
-            match &cell_link {
-                Some(l) => {
-                    let _ = write!(out, "\x1b]8;id={};{}\x1b\\", l.id(), l.uri());
-                }
-                None => out.push_str("\x1b]8;;\x1b\\"),
-            }
-            link = cell_link;
+        if cell.extra.is_some() || link.is_some() {
+            sync_hyperlink(out, &mut link, cell);
         }
         let ours = Attr::of(cell);
         if ours != attr {
@@ -3302,25 +3372,7 @@ fn emit_cells(
             }
         }
         if cell.extra.is_some() || link.is_some() {
-            let cell_link = cell.hyperlink();
-            let same_link = match (&cell_link, &link) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.id() == b.id() && a.uri() == b.uri(),
-                _ => false,
-            };
-            if !same_link {
-                match &cell_link {
-                    Some(hl) => {
-                        out.push_str("\x1b]8;id=");
-                        out.push_str(hl.id());
-                        out.push(';');
-                        out.push_str(hl.uri());
-                        out.push_str("\x1b\\");
-                    }
-                    None => out.push_str("\x1b]8;;\x1b\\"),
-                }
-                link = cell_link;
-            }
+            sync_hyperlink(out, &mut link, cell);
         }
         let ours = Attr::of(cell);
         if ours != *pen {
@@ -4468,11 +4520,12 @@ impl Handler for Tracked<'_> {
 
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
         let rows = self.term.screen_lines();
-        let end = bottom.unwrap_or(rows);
+        let top = top.max(1);
+        let end = bottom.unwrap_or(rows).min(rows);
         if top < end {
-            self.extra.region = ((top.max(1) - 1).min(rows), end.min(rows));
+            self.extra.region = (top - 1, end);
+            self.term.set_scrolling_region(top, Some(end));
         }
-        self.term.set_scrolling_region(top, bottom);
     }
 
     fn set_active_charset(&mut self, index: CharsetIndex) {
@@ -5702,6 +5755,85 @@ mod tests {
         tty2.feed(&diff_view_clear);
         snap2.update_display_view(&s2);
         assert!(s2.same_display_view(&tty2));
+    }
+
+    /// Formal finite-domain proof of the row-hash / cell-equality contract:
+    /// For ALL pairs `(a, b)` over representative chars, spacer/wrap/style flags,
+    /// NamedColor variants (including >= 16 like DimForeground/BrightForeground),
+    /// and extra fields (`underline_color`, `zerowidth`), `same_cell(a, b) => hash(a) == hash(b)`.
+    #[test]
+    fn proof_same_cell_implies_same_hash_exhaustive() {
+        use alacritty_terminal::vte::ansi::NamedColor;
+        use std::hash::Hasher;
+
+        let chars = [' ', '\t', 'a', '한'];
+        let flags_list = [
+            Flags::empty(),
+            Flags::WRAPLINE,
+            Flags::LEADING_WIDE_CHAR_SPACER,
+            Flags::WIDE_CHAR_SPACER,
+            Flags::BOLD,
+            Flags::INVERSE,
+            Flags::LEADING_WIDE_CHAR_SPACER | Flags::WRAPLINE,
+        ];
+        let colors = [
+            AnsiColor::Named(NamedColor::Foreground),
+            AnsiColor::Named(NamedColor::Background),
+            AnsiColor::Named(NamedColor::BrightForeground),
+            AnsiColor::Named(NamedColor::DimForeground),
+            AnsiColor::Named(NamedColor::Red),
+            AnsiColor::Indexed(42),
+            AnsiColor::Spec(Rgb { r: 1, g: 2, b: 3 }),
+        ];
+
+        let mut cells = Vec::new();
+        for &c in &chars {
+            for &flags in &flags_list {
+                for &fg in &colors {
+                    for &bg in &[colors[1], colors[3], colors[4]] {
+                        let mut cell = GridCell { c, fg, bg, flags, extra: None };
+                        cells.push(cell.clone());
+                        // Also test `extra.is_some()` with default-mapped underline color
+                        cell.set_underline_color(Some(AnsiColor::Named(NamedColor::Foreground)));
+                        cells.push(cell);
+                    }
+                }
+            }
+        }
+
+        let hash_one = |cell: &GridCell| -> u64 {
+            let mut h = RowHasher(0);
+            hash_cell_into(&mut h, cell);
+            h.finish()
+        };
+
+        let hashes: Vec<u64> = cells.iter().map(hash_one).collect();
+        for i in 0..cells.len() {
+            for j in i..cells.len() {
+                if same_cell(&cells[i], &cells[j]) {
+                    assert_eq!(
+                        hashes[i], hashes[j],
+                        "HASH/EQ INVARIANT VIOLATED: same_cell == true but hashes differ:\n  a={:?}\n  b={:?}",
+                        cells[i], cells[j]
+                    );
+                }
+            }
+        }
+    }
+
+    /// Formal upper-bound proof for `SgrBuf` fixed 96-byte capacity:
+    /// worst-case SGR (all flags + underline style + 24-bit RGB fg, bg, underline color).
+    #[test]
+    fn proof_sgr_buf_worst_case_fits_capacity() {
+        let worst = Attr {
+            fg: Color::Rgb(255, 255, 255),
+            bg: Color::Rgb(255, 255, 255),
+            underline_color: Color::Rgb(255, 255, 255),
+            flags: BOLD | DIM | ITALIC | REVERSE | HIDDEN | STRIKE | (5 << UNDERLINE_SHIFT),
+        };
+        let sgr = format_sgr_full(&worst);
+        assert!(sgr.as_str().len() <= 96, "SgrBuf exceeded capacity: {}", sgr.as_str().len());
+        assert!(sgr.as_str().len() <= 80, "unexpected worst-case SGR length: {}", sgr.as_str().len());
     }
 }
 

@@ -95,7 +95,6 @@ pub enum Target {
 }
 
 pub struct Attached {
-    pub features: u8,
     pub host: String,
     pub peer: SocketAddr,
     /// The attachment's own keys, from the handshake.
@@ -113,7 +112,6 @@ pub struct Attached {
 impl Attached {
     pub fn new(host: &str, peer: SocketAddr, token_key: &Key, done: crate::net::Handshake) -> Self {
         Self {
-            features: done.attached.features,
             host: host.to_string(),
             peer,
             key: done.key,
@@ -365,7 +363,7 @@ impl Escape {
                     Some('.') => Some(Command::Detach),
                     Some('h' | '?') => Some(Command::Help),
                     Some('r') => Some(Command::Redraw),
-                    Some('i' | 'p') => Some(Command::Inspect),
+                    Some('i') => Some(Command::Inspect),
                     Some('l') => Some(Command::List),
                     Some('m') => Some(Command::Rename),
                     Some(',') => Some(Command::Settings),
@@ -651,8 +649,7 @@ impl Link {
         // with the next packet.
         let base = ClientStream { feedback: &[], scroll: self.scroll, ..stream.clone() }.encoded_len();
         let budget = 1280usize - 48 - proto::SEAL_OVERHEAD; // IPv6 + UDP.
-        let fixed = if self.scroll.is_some() { 0 } else { 8 }; // feedback length + clock.
-        let most = budget.saturating_sub(base + fixed) / 8;
+        let most = budget.saturating_sub(base + 8) / 8; // feedback length + clock.
         let most = most.min(ARRIVALS_MAX);
         let report = if self.arrivals.is_empty() || most == 0 {
             Vec::new()
@@ -701,12 +698,12 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
     };
     let start = Instant::now();
     let mut link = Link {
-        scroll: None, scroll_ack: 0, scroll_status_counter: None, scroll_sent: 0, scroll_sent_at: Instant::now() - proto::MIN_RTO,
+        scroll: None, scroll_ack: 0, scroll_status_counter: None, scroll_sent: 0, scroll_sent_at: start.checked_sub(proto::MIN_RTO).unwrap_or(start),
         window: ReplayWindow::new(),
         wire,
         key: attached.key.clone(),
         attach: attached.attach,
-        last_sent: start - HEARTBEAT,
+        last_sent: start.checked_sub(HEARTBEAT).unwrap_or(start),
         owed: None,
         acked: (0, 0),
         arrivals: Vec::new(),
@@ -714,15 +711,12 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         traffic: 0,
     };
     let mut ping: Option<([u8; 24], Instant)> = None;
-    let mut last_ping = start - HEARTBEAT;
+    let mut last_ping = start.checked_sub(HEARTBEAT).unwrap_or(start);
     let mut stats = HeaderStats::new(start, 0, 0);
     let tty = matches!(input, Input::Tty(_));
     let managed = tty && opts.tmux.is_none();
     let mut size = opts.size;
     if managed {
-        if attached.features & proto::FEATURE_SCROLL == 0 {
-            return Err(io::Error::other("server does not support server-managed scrolling; update the rsh server"));
-        }
         link.scroll = Some(proto::ScrollRequest::default());
         let mut viewport = Viewport::new(size);
         viewport.set_inspecting(opts.inspect);
@@ -760,7 +754,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
     let mut prediction_mode = if tty { Mode::from_env() } else { Mode::Never };
     let mut last_heard = start;
     let mut last_hop = start;
-    let mut stale_acked = start - STALE_ACK_GAP;
+    let mut stale_acked = start.checked_sub(STALE_ACK_GAP).unwrap_or(start);
     // Duplicate acks sent for the gap at (generation, offset): three start
     // a fast retransmit; a few more cover lost ones.
     let mut dup_acked = (0u32, 0u64, 0u8);
@@ -966,28 +960,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                 continue;
             }
             last_heard = now;
-            if let Some(pn) = stream.pn {
-                link.arrived(pn, arrived);
-                if link.arrivals.len() >= ARRIVALS_MAX {
-                    force_send = true;
-                }
-            }
-            // A compressed datagram stands for more stream bytes than it holds.
-            let inflated;
-            let data: &[u8] = if stream.flags & proto::FLAG_DEFLATE != 0 {
-                match proto::inflate(stream.data) {
-                    Some(bytes) => {
-                        inflated = bytes;
-                        &inflated
-                    }
-                    None => continue,
-                }
-            } else {
-                stream.data
-            };
-            if link.scroll.is_some() && stream.scroll.is_none() {
-                return Err(io::Error::other("server lost scrolling support during replacement; update the server and reattach"));
-            }
+            let data: &[u8] = stream.data;
             if let Some(status) = stream.scroll.and_then(|status| link.scroll_status(packet.counter, status)) {
                 out.queue_view_status(stream.out_gen, stream.end_offset, status);
             }
@@ -1001,6 +974,13 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                 }
                 let (same, before, ahead) = (stream.out_gen == rx.gen, rx.next, rx.held());
                 let new = rx.accept(stream.out_gen, stream.out_offset, data, usize::MAX);
+                // Record arrival for SACK/RACK before any immediate dup-ACK
+                // sends, skipping packets dropped due to MAX_AHEAD.
+                if !rx.last_dropped() {
+                    if let Some(pn) = stream.pn {
+                        link.arrived(pn, arrived);
+                    }
+                }
                 // A generation sent as one deflate stream is inflated in order.
                 let new = if stream.flags & proto::FLAG_ZSTREAM != 0 && stream.out_gen == rx.gen && !new.is_empty() {
                     if zgen.as_ref().map(|(gen, _)| *gen) != Some(rx.gen) {
@@ -1077,6 +1057,11 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     last_output = now;
                     wake.active(now);
                 }
+            } else if let Some(pn) = stream.pn {
+                link.arrived(pn, arrived);
+            }
+            if link.arrivals.len() >= ARRIVALS_MAX {
+                force_send = true;
             }
             if rx.gen != gen {
                 force_send = true;
@@ -1085,7 +1070,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                 behind = rx.next < stream.end_offset;
                 updates = stream.flags & proto::FLAG_UPDATES != 0;
             }
-            if stream.flags & FLAG_EXITED != 0 {
+            if stream.flags & FLAG_EXITED != 0 && stream.out_gen == rx.gen {
                 exit = Some((stream.exit_code, stream.out_gen, stream.end_offset));
             }
             out.receive_view(rx.gen, rx.next, &stream);
@@ -1115,7 +1100,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     if out.viewport.as_ref().unwrap().partial_expired {
                         // The viewport already waited for this incomplete
                         // unit. Escape must not start a second 50 ms wait.
-                        escape.partial_since = Some(now - PARTIAL_WAIT);
+                        escape.partial_since = Some(now.checked_sub(PARTIAL_WAIT).unwrap_or(now));
                     }
                 }
                 while !incoming.is_empty() {
@@ -1400,7 +1385,12 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         }
         // The start of a sequence nothing completed is typed text after all.
         let mut late = Vec::new();
+        let was_armed = escape.held.is_some();
         escape.expire(Instant::now(), &mut late);
+        if was_armed && escape.held.is_none() && decor.armed {
+            decor.armed = false;
+            repaint = true;
+        }
         if let (Some(window), Some(controls)) = (modal.as_mut().filter(|window| window.capturing() && late == b"\x1b"), opts.controls.as_ref()) {
             // Esc while a key is being captured cancels the capture only.
             out.write_all(&decor.undo(&mirror))?;
@@ -1741,7 +1731,8 @@ const SYNC_HOLD: Duration = Duration::from_millis(150);
 
 impl<'a> Paced<'a> {
     fn new(inner: &'a mut dyn Write, terminal: bool) -> Self {
-        Paced { inner, viewport: None, viewport_fed: 0, view_status: None, view_received: (0, 0), frame_end: None, painted: Instant::now() - MIN_REFILL, pending: Vec::new(), tokens: BURST, filled: Instant::now(), hold: false, sync_open: None, written_ground: true, ground: true, terminal, update: Vec::new(), behind: false, since: None, every: REFILL, arrived: None, clears: false, updates: false, remote_pending: false, frames: 0 }
+        let now = Instant::now();
+        Paced { inner, viewport: None, viewport_fed: 0, view_status: None, view_received: (0, 0), frame_end: None, painted: now.checked_sub(MIN_REFILL).unwrap_or(now), pending: Vec::new(), tokens: BURST, filled: now, hold: false, sync_open: None, written_ground: true, ground: true, terminal, update: Vec::new(), behind: false, since: None, every: REFILL, arrived: None, clears: false, updates: false, remote_pending: false, frames: 0 }
     }
 
     fn receive_view(&mut self, generation: u32, next: u64, stream: &ServerStream<'_>) {
@@ -2064,21 +2055,6 @@ fn is_osc52_prefix_dangerous(body: &[u8]) -> bool {
     }
 }
 
-fn is_title_report_csi(params: &[u8], intermediates: &[u8], final_byte: u8) -> bool {
-    if final_byte != b't' || !intermediates.is_empty() {
-        return false;
-    }
-    if params.iter().any(|&b| (0x3c..=0x3f).contains(&b)) {
-        return false;
-    }
-    let first = params.split(|&b| b == b';').next().unwrap_or(b"");
-    if first.is_empty() || !first.iter().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let trimmed = first.iter().position(|&b| b != b'0').map_or(&b"0"[..], |p| &first[p..]);
-    trimmed == b"20" || trimmed == b"21"
-}
-
 fn valid_utf8_len(bytes: &[u8]) -> Option<usize> {
     let b0 = *bytes.first()?;
     let len = match b0 {
@@ -2194,9 +2170,14 @@ fn strip_queries_inner(bytes: &[u8], clipboard_read: bool, cancel_unterminated: 
         } else {
             // CSI: parameter bytes 0x30..=0x3f, intermediate bytes 0x20..=0x2f, final 0x40..=0x7e.
             // VT500/VTE terminals execute C0 controls (except CAN/SUB/ESC) inside CSI without leaving CSI state.
+            // Parse the first parameter incrementally in O(1) memory so arbitrarily many leading zeros
+            // (e.g. `\x1b[000...20t`) cannot bypass the title-report filter.
             let mut j = body_start;
-            let mut params = Vec::new();
-            let mut inters = Vec::new();
+            let mut has_private = false;
+            let mut in_first = true;
+            let mut saw_digit = false;
+            let mut first_invalid = false;
+            let mut first_val: u16 = 0;
             let mut in_inter = false;
             let mut aborted_at = None;
             let mut final_at = None;
@@ -2207,15 +2188,21 @@ fn strip_queries_inner(bytes: &[u8], clipboard_read: bool, cancel_unterminated: 
                         aborted_at = Some(j + 1);
                         break;
                     }
-                    if params.len() < 64 {
-                        params.push(b);
+                    if (0x3c..=0x3f).contains(&b) {
+                        has_private = true;
+                    } else if in_first {
+                        if b == b';' {
+                            in_first = false;
+                        } else if b.is_ascii_digit() {
+                            saw_digit = true;
+                            first_val = first_val.saturating_mul(10).saturating_add(u16::from(b - b'0')).min(255);
+                        } else {
+                            first_invalid = true;
+                        }
                     }
                     j += 1;
                 } else if (0x20..=0x2f).contains(&b) {
                     in_inter = true;
-                    if inters.len() < 16 {
-                        inters.push(b);
-                    }
                     j += 1;
                 } else if (0x40..=0x7e).contains(&b) {
                     final_at = Some((b, j + 1));
@@ -2249,7 +2236,13 @@ fn strip_queries_inner(bytes: &[u8], clipboard_read: bool, cancel_unterminated: 
                 }
                 break;
             };
-            if is_title_report_csi(&params, &inters, final_byte) {
+            let is_title_report = final_byte == b't'
+                && !in_inter
+                && !has_private
+                && saw_digit
+                && !first_invalid
+                && matches!(first_val, 20 | 21);
+            if is_title_report {
                 let buf = out.get_or_insert_with(Vec::new);
                 buf.extend_from_slice(&bytes[copied..i]);
                 copied = end;
@@ -3165,16 +3158,12 @@ mod tests {
     }
 
     #[test]
-    fn inspect_escape_is_consumed_locally_including_encoded_keys_and_legacy_alias() {
+    fn inspect_escape_is_consumed_locally_including_encoded_keys() {
         let mut escape = Escape::new(Some(b'~'));
         let mut remote = Vec::new();
         assert!(matches!(escape.filter(b"~i", &mut remote).as_slice(), [Command::Inspect]));
         assert!(remote.is_empty());
         assert!(matches!(escape.filter(b"~\x1b[105u", &mut remote).as_slice(), [Command::Inspect]));
-        assert!(remote.is_empty());
-        assert!(matches!(escape.filter(b"~p", &mut remote).as_slice(), [Command::Inspect]));
-        assert!(remote.is_empty());
-        assert!(matches!(escape.filter(b"~\x1b[112u", &mut remote).as_slice(), [Command::Inspect]));
         assert!(remote.is_empty());
     }
 
@@ -3391,5 +3380,20 @@ mod diff_cancel_interop_tests {
         eprintln!("DIFF_CANCEL_INTEROP client_snapshot={}", hex(&client_snapshot));
         eprintln!("DIFF_CANCEL_INTEROP client_delta={}", hex(&client_delta));
         eprintln!("DIFF_CANCEL_INTEROP expected_render={}", hex(&expected.render(0)));
+    }
+
+    /// Bug #23 (3bbb1be): Exhaustive property for `command_comma` across all
+    /// Kitty modifier bitmasks (1..=255, CapsLock=64 / NumLock=128 invariant) and events.
+    #[test]
+    fn prop_23_command_comma_lock_modifiers_exhaustive() {
+        for m in 1u16..=255 {
+            let super_only = ((m - 1) & !(64 | 128)) == 8;
+            let seq = format!("\x1b[44;{m}u");
+            assert_eq!(command_comma(seq.as_bytes()), super_only, "m={m}");
+            for ev in 1u8..=3 {
+                let seq = format!("\x1b[44;{m}:{ev}u");
+                assert_eq!(command_comma(seq.as_bytes()), super_only && ev != 3, "m={m} ev={ev}");
+            }
+        }
     }
 }

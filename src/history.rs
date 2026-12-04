@@ -2,8 +2,7 @@
 use crate::client::Target;
 use crate::proto::{Reader, Writer};
 use std::collections::BTreeMap;
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -39,19 +38,10 @@ impl History {
     }
 
     pub fn record(path: &Path, target: &Target) -> io::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
         if let Some(parent) = path.parent() {
             crate::net::private_dir(parent)?;
         }
-        let lock = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path.with_extension("recent.lock"))?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let _lock = crate::net::lock_file(&path.with_extension("recent.lock"))?;
         let mut history = Self::load(path);
         history.0.insert(key(target), crate::server::now_ms());
         const MAX_ENTRIES: usize = 512;
@@ -65,23 +55,6 @@ impl History {
         for (key, time) in history.0 {
             w.str(&key).u64(time);
         }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let tmp = path.with_extension(format!("recent.{}-{nanos}.tmp", std::process::id()));
-        let res = (|| -> io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(&w.finish())?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, path)
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res
+        crate::net::write_atomic(path, &w.finish())
     }
 }

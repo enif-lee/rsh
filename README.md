@@ -152,9 +152,7 @@ Both types use `attached`/`detached` for the active **rsh connection**.
 For tmux, native tmux clients are excluded: a session attached only through
 native tmux still shows `detached` here. It does not change tmux's own
 attachment count.
-Both kinds of session can keep running while detached. On older servers,
-the 60-session response limit may omit the rsh connection metadata for a
-tmux row; such a row appears detached until the server is updated.
+Both kinds of session can keep running while detached.
 In `rsh ls`, use Up/Down and Enter to select, type to filter, and press
 `m` to rename the selected rsh or tmux session. Up/Down wrap between the first
 and last selectable rows, including when filtering. The `~l` session list
@@ -162,11 +160,6 @@ also wraps, skipping host headings and unreachable rows. Esc cancels the menu or
 name editor; Ctrl+U clears the name field. Names are limited to 64 characters; tmux names also exclude
 `.`, `:`, `#` and `;`. Renaming preserves the running session.
 
-If a managed host runs a server that predates rename, the first rename
-attempts an in-place update over SSH, then retries. If the server cannot
-preserve its sessions, rename reports an error and leaves it running.
-With `--peer` / `RSH_PEER`, update the user-managed server separately; the
-menu displays a clear error instead of the old `bad hello` response.
 After renaming, the list clears its text filter so the renamed row stays visible.
 In `~l`, completing or cancelling rename returns to the session list; a
 successful rename refreshes it and keeps the renamed row selected. `~m`
@@ -202,8 +195,7 @@ output bytes. The server keeps unfinished sequences and hidden drawing state
 until they affect a later frame; synchronized frames have a bounded hold.
 Scroll responses and TUI wheel output use the same fast cadence in either
 direction and wait for whole frames. History scrolling requires a network
-round trip and a server with scrolling support; update older servers before
-attaching an ordinary interactive client.
+round trip.
 The client compares consecutive visible frames to detect row movement in
 either direction, including a TUI transcript between a fixed title and input
 area. When it reduces output bytes, it scrolls only that body region and
@@ -294,7 +286,7 @@ cover the top-row cursor.
 printable character, quoted, which counts at the start of a line, or
 `ctrl-<key>` (for example `ctrl-^` or `ctrl-]`), which counts anywhere; the
 default is `"~"`, and `none` turns the commands off. Command keys
-(`. h ? r i p l m ,`), space and keys a session needs (Ctrl-C, Ctrl-D,
+(`. h ? r i l m ,`), space and keys a session needs (Ctrl-C, Ctrl-D,
 Backspace, Tab, Enter, Ctrl-Z, Esc, NUL) cannot be the escape key.
 `RSH_ESCAPE_KEY` takes precedence.
 

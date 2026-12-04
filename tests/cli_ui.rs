@@ -809,7 +809,7 @@ fn inspect_flag_settings_and_escape_enable_stats_and_faint_diff_without_typing_k
     menu.wait_gone("rsh settings");
     menu.wait("[inspect]");
     assert_eq!(menu.attr("ORIGINAL", "ORIGINAL").bg, Color::Rgb(26, 26, 28));
-    menu.send(b"~p"); menu.wait_gone("[inspect]");
+    menu.send(b"~i"); menu.wait_gone("[inspect]");
     assert_eq!(menu.attr("ORIGINAL", "ORIGINAL").bg, Color::Named(4));
     menu.send(b"hello\r"); menu.wait("KEY:hello");
 }

@@ -40,7 +40,7 @@ pub struct Config {
 
 /// The keys that follow the escape key as commands: as the escape key
 /// itself, one of them could never be typed through to the session.
-const COMMAND_KEYS: &[u8] = b".h?ripml,";
+const COMMAND_KEYS: &[u8] = b".h?riml,";
 
 /// Whether `key` may be the escape key: printable ASCII but space and the
 /// command keys, or a control character that no session needs for itself
@@ -135,12 +135,10 @@ impl Config {
 
     /// Change one known setting, keeping comments and unrelated values.
     pub fn save_setting(path: &Path, key: &str, value: &str) -> Result<(), String> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::fd::AsRawFd;
-        if let Some(parent) = path.parent() { crate::net::private_dir(parent).map_err(|err| err.to_string())?; }
-        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path.with_extension("lock")).map_err(|err| err.to_string())?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err(std::io::Error::last_os_error().to_string()); }
+        if let Some(parent) = path.parent() {
+            crate::net::private_dir(parent).map_err(|err| err.to_string())?;
+        }
+        let _lock = crate::net::lock_file(&path.with_extension("lock")).map_err(|err| err.to_string())?;
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -164,24 +162,7 @@ impl Config {
         if !found { lines.push(format!("{key}: {value}")); }
         let text = lines.join("\n") + "\n";
         Self::parse(&text)?;
-        let save = || -> std::io::Result<()> {
-            if let Some(parent) = path.parent() { crate::net::private_dir(parent)?; }
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let tmp = path.with_extension(format!("yaml.{}-{nanos}.tmp", std::process::id()));
-            let res = (|| -> std::io::Result<()> {
-                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-                file.write_all(text.as_bytes())?;
-                file.sync_all()?;
-                std::fs::rename(&tmp, path)
-            })();
-            if res.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            res
-        };
-        save().map_err(|err| format!("{}: {err}", path.display()))
+        crate::net::write_atomic(path, text.as_bytes()).map_err(|err| format!("{}: {err}", path.display()))
     }
 
     /// Whether `text`, which may not parse (a newer build's settings),

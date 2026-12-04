@@ -59,24 +59,9 @@ pub fn pidfile(auth: &Path, port: u16) -> PathBuf {
 /// Records this process, when it (re)started and the binary an upgrade
 /// will exec; an upgrade rewrites it.
 pub fn write_pidfile(path: &Path, exe: &Path) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     let started = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let content = format!("{} {started} {}\n", std::process::id(), exe.display());
-    let tmp = path.with_extension(format!("pid.{}-{started}.tmp", std::process::id()));
-    let write_res = (|| -> io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    write_res
+    crate::net::write_atomic(path, content.as_bytes())
 }
 
 pub struct Running {

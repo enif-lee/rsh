@@ -432,7 +432,7 @@ fn server_history_and_partial_clipboard_effect_survive_live_upgrade() {
                 let Some(packet) = proto::open(&self.key, Dir::ToClient, &buf[..n]) else { continue };
                 if packet.kind != proto::KIND_STREAM { continue; }
                 let stream = proto::ServerStream::decode(&packet.payload).unwrap();
-                assert_eq!(stream.flags & (proto::FLAG_ZSTREAM | proto::FLAG_DEFLATE), 0);
+                assert_eq!(stream.flags & proto::FLAG_ZSTREAM, 0);
                 if let Some(status) = stream.scroll { self.status = status; }
                 self.seen.extend(self.rx.accept(stream.out_gen, stream.out_offset, stream.data, usize::MAX));
             }

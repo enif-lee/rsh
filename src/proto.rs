@@ -3,7 +3,7 @@ use crate::crypto::{next_nonce, Key, NONCE_LEN, TAG_LEN};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub const MAGIC: &[u8; 4] = b"RSH3";
+pub const MAGIC: &[u8; 4] = b"RSH4";
 pub const HEADER_LEN: usize = 4 + 1 + 8 + NONCE_LEN;
 /// What sealing adds to a payload.
 pub const SEAL_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
@@ -96,15 +96,10 @@ pub const MAX_REQUEST: usize = 4096;
 
 pub const FLAG_REDRAW: u8 = 1;
 /// Client stream flag: this packet acks nothing the server lacks and is no
-/// duplicate ack either (a heartbeat, a resize): not a loss signal. A
-/// server that predates it ignores the bit.
+/// duplicate ack either (a heartbeat, a resize): not a loss signal.
 pub const FLAG_REPEAT: u8 = 4;
 pub const FLAG_DETACH: u8 = 2;
 pub const FLAG_EXITED: u8 = 1;
-/// Server stream flag: `data` is raw-deflated stream bytes (see `deflate`).
-pub const FLAG_DEFLATE: u8 = 4;
-/// HELLO features: the client inflates `FLAG_DEFLATE` datagrams.
-pub const FEATURE_DEFLATE: u8 = 1;
 /// HELLO features: the client writes to a terminal, so screen updates may
 /// stand in for output bytes when the link falls behind.
 pub const FEATURE_SCREENS: u8 = 2;
@@ -119,12 +114,8 @@ pub const FEATURE_COMPRESS: u8 = 8;
 pub const FLAG_ZSTREAM: u8 = 2;
 /// Server stream flag: the stream carries screen updates (the
 /// screens-only mode): the client shows each one whole, waiting for the
-/// rest of it (`end_offset`) rather than showing part of a frame. Older
-/// clients ignore it.
+/// rest of it (`end_offset`) rather than showing part of a frame.
 pub const FLAG_UPDATES: u8 = 8;
-/// HELLO features: the client reports when each numbered datagram arrived
-/// (`FLAG_NUMBERED`, `FLAG_FEEDBACK`), for the server's path model.
-pub const FEATURE_PATH: u8 = 16;
 /// Ordinary clients keep no history; scroll requests select the server's view.
 pub const FEATURE_SCROLL: u8 = 32;
 /// Optional scroll request/status in client/server stream headers.
@@ -149,46 +140,6 @@ pub const FLAG_NUMBERED: u8 = 16;
 /// Client stream flag: the packet carries arrival times of numbered
 /// datagrams (`Feedback`).
 pub const FLAG_FEEDBACK: u8 = 8;
-/// Stream bytes one compressed datagram may stand for.
-pub const SQUEEZED: usize = 16 * CHUNK;
-
-/// Raw deflate, fast level: a datagram is compressed on its own, so a lost
-/// one costs nothing else.
-pub fn deflate(bytes: &[u8]) -> Vec<u8> {
-    let mut z = flate2::Compress::new(flate2::Compression::fast(), false);
-    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 8 + 32);
-    loop {
-        let read = z.total_in() as usize;
-        match z.compress_vec(&bytes[read..], &mut out, flate2::FlushCompress::Finish) {
-            Ok(flate2::Status::StreamEnd) => break,
-            Ok(_) => out.reserve(out.capacity().max(64)),
-            Err(_) => break,
-        }
-    }
-    out
-}
-
-pub fn inflate(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut z = flate2::Decompress::new(false);
-    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2).min(SQUEEZED));
-    let mut scratch = [0u8; 8 * 1024];
-    loop {
-        let read = z.total_in() as usize;
-        let before_out = z.total_out();
-        let status = z.decompress(&bytes[read..], &mut scratch, flate2::FlushDecompress::Finish).ok()?;
-        let written = (z.total_out() - before_out) as usize;
-        if out.len() + written > SQUEEZED {
-            return None;
-        }
-        out.extend_from_slice(&scratch[..written]);
-        match status {
-            flate2::Status::StreamEnd => return Some(out),
-            flate2::Status::Ok if written == 0 && z.total_in() as usize == bytes.len() => return None,
-            flate2::Status::BufError if written == 0 => return None,
-            _ => {}
-        }
-    }
-}
 
 /// One generation's output as a raw deflate stream: its history spans
 /// everything sent before, so a small screen update costs a few bytes.
@@ -263,9 +214,10 @@ impl Deflater {
         let mut out = Vec::with_capacity(bytes.len().min(8192) + bytes.len() / 8 + 64);
         if self.z.is_none() {
             let dict = &self.history[self.history.len().saturating_sub(WINDOW_BYTES)..];
-            self.z = Self::start(self.level, dict);
+            self.z = Self::start(self.level, dict)
+                .or_else(|| Some(flate2::Compress::new(flate2::Compression::new(self.level.into()), false)));
         }
-        let z = self.z.as_mut().expect("deflate dictionary");
+        let z = self.z.as_mut().expect("deflate initialized");
         let start = z.total_in();
         loop {
             let read = (z.total_in() - start) as usize;
@@ -308,8 +260,13 @@ impl Default for Inflater {
     }
 }
 
+/// Upper bound on decompressed bytes produced by a single `Inflater::push`
+/// call so a malformed/adversarial stream cannot trigger unbounded allocation.
+const MAX_INFLATE_OUT: usize = 16 * 1024 * 1024;
+
 impl Inflater {
-    /// The output for the next bytes of the stream; None if it is broken.
+    /// The output for the next bytes of the stream; None if it is broken or
+    /// exceeds `MAX_INFLATE_OUT`.
     pub fn push(&mut self, mut bytes: &[u8]) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         loop {
@@ -321,6 +278,9 @@ impl Inflater {
                 .ok()?;
             let consumed = (self.z.total_in() - before_in) as usize;
             let written = (self.z.total_out() - before_out) as usize;
+            if out.len().saturating_add(written) > MAX_INFLATE_OUT {
+                return None;
+            }
             out.extend_from_slice(&self.buf[..written]);
             bytes = &bytes[consumed..];
             match status {
@@ -469,23 +429,23 @@ impl ReplayWindow {
         true
     }
 
-    /// Writes the window so another process can continue it (preserves RSHUP3 128-bit format).
+    /// Writes the full 4096-bit window so a live-upgraded process preserves exact replay state.
     pub fn save(&self, w: &mut Writer) {
         let prefix = self.prefix.unwrap_or([0; 16]);
-        let low128 = u128::from(self.seen[0]) | (u128::from(self.seen[1]) << 64);
-        w.u8(u8::from(self.prefix.is_some())).rest(&prefix).u64(self.top).rest(&low128.to_be_bytes());
+        w.u8(u8::from(self.prefix.is_some())).rest(&prefix).u64(self.top);
+        for word in self.seen {
+            w.u64(word);
+        }
     }
 
     pub fn load(r: &mut Reader) -> Option<Self> {
         let pinned = r.u8()? != 0;
         let prefix: [u8; 16] = r.take(16)?.try_into().ok()?;
         let top = r.u64()?;
-        let low128 = u128::from_be_bytes(r.take(16)?.try_into().ok()?);
-        // Mark ages 128..4095 as already seen so packets older than the saved
-        // 128-bit window cannot be replayed after a live RSHUP3 upgrade.
-        let mut seen = [u64::MAX; 64];
-        seen[0] = low128 as u64;
-        seen[1] = (low128 >> 64) as u64;
+        let mut seen = [0u64; 64];
+        for slot in &mut seen {
+            *slot = r.u64()?;
+        }
         Some(Self {
             prefix: pinned.then_some(prefix),
             top,
@@ -665,7 +625,7 @@ pub struct Hello {
     /// Remote forwards (`-R`) as `bind:port:host:port`.
     pub forwards: Vec<String>,
     pub client_pub: [u8; 32],
-    /// `FEATURE_*` bits; a server that predates them ignores the byte.
+    /// `FEATURE_*` bits negotiated for this attachment.
     pub features: u8,
 }
 
@@ -714,8 +674,7 @@ impl Hello {
             command: r.strs()?,
             forwards: r.strs()?,
             client_pub: r.take(32)?.try_into().ok()?,
-            // A client that predates features sends none.
-            features: r.u8().unwrap_or(0),
+            features: r.u8()?,
         })
     }
 }
@@ -766,7 +725,6 @@ pub fn decode_denied(buf: &[u8]) -> Option<([u8; 24], String)> {
 /// What CONFIRM did, sealed with the attachment's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attached {
-    pub features: u8,
     pub session: u64,
     pub label: String,
     pub created: bool,
@@ -782,15 +740,16 @@ pub struct Attached {
 impl Attached {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
+        let killed = &self.killed[..self.killed.len().min(u16::MAX as usize)];
         w.u64(self.session)
             .str(&self.label)
             .u8(u8::from(self.created))
             .strs(&self.notes)
-            .u16(self.killed.len() as u16);
-        for id in &self.killed {
+            .u16(killed.len() as u16);
+        for id in killed {
             w.u64(*id);
         }
-        w.str(&self.denied).u8(self.features);
+        w.str(&self.denied);
         w.finish()
     }
 
@@ -808,7 +767,6 @@ impl Attached {
             notes,
             killed,
             denied: r.str()?,
-            features: r.u8().unwrap_or(0),
         })
     }
 }
@@ -846,18 +804,18 @@ pub struct Listing {
     pub sessions: Vec<SessionInfo>,
     /// The server's `rsh --version` line.
     pub server: String,
-    /// Empty unless asked for (`LIST_TMUX`) and the server knows them.
+    /// Empty unless asked for (`LIST_TMUX`).
     pub tmux: Vec<TmuxInfo>,
 }
 
-/// LIST flag: add the host's tmux sessions. A server that predates it
-/// ignores the byte and answers without them.
+/// LIST flag: include the host's tmux sessions in the reply.
 pub const LIST_TMUX: u8 = 1;
 
 /// The LIST's nonce, the session list, the server's `rsh --version` line,
-/// then the tmux sessions (a clients that predates them stops reading
-/// before).
+/// then the tmux sessions.
 pub fn encode_list(echo: &[u8; 24], sessions: &[SessionInfo], server: &str, tmux: &[TmuxInfo]) -> Vec<u8> {
+    let sessions = &sessions[..sessions.len().min(u16::MAX as usize)];
+    let tmux = &tmux[..tmux.len().min(u16::MAX as usize)];
     let mut w = Writer::new();
     w.rest(echo).u16(sessions.len() as u16);
     for s in sessions {
@@ -905,22 +863,18 @@ pub fn decode_list(buf: &[u8]) -> Option<([u8; 24], Listing)> {
         })
         .collect::<Option<Vec<_>>>()?;
     let server = r.str()?;
-    // A server that predates tmux listing ends here.
-    let tmux = match r.u16() {
-        None => Vec::new(),
-        Some(count) => (0..count)
-            .map(|_| {
-                Some(TmuxInfo {
-                    name: r.str()?,
-                    clients: r.u32()?,
-                    cols: r.u16()?,
-                    rows: r.u16()?,
-                    idle_secs: r.u64()?,
-                    session: r.u64()?,
-                })
+    let tmux = (0..r.u16()?)
+        .map(|_| {
+            Some(TmuxInfo {
+                name: r.str()?,
+                clients: r.u32()?,
+                cols: r.u16()?,
+                rows: r.u16()?,
+                idle_secs: r.u64()?,
+                session: r.u64()?,
             })
-            .collect::<Option<Vec<_>>>()?,
-    };
+        })
+        .collect::<Option<Vec<_>>>()?;
     Some((echo, Listing { sessions, server, tmux }))
 }
 
@@ -941,33 +895,22 @@ pub struct ClientStream<'a> {
 impl<'a> ClientStream<'a> {
     pub fn encoded_len(&self) -> usize {
         // u8 flags + u16 cols + u16 rows + u32 out_gen + u64 out_ack + u64 in_offset = 25
-        let feedback_len = if self.scroll.is_some() {
-            // 3 * u64 (24) + u32 len (4) + feedback.len(), padded up to multiple of 8
-            (28 + self.feedback.len()).div_ceil(8) * 8
-        } else {
-            self.feedback.len()
-        };
-        let fb_field = if feedback_len > 0 { 4 + feedback_len } else { 0 };
-        25 + fb_field + self.data.len()
+        let scroll_len = if self.scroll.is_some() { 24 } else { 0 };
+        let fb_field = if self.feedback.is_empty() { 0 } else { 4 + self.feedback.len() };
+        25 + scroll_len + fb_field + self.data.len()
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        let mut extension = Writer::new();
-        if let Some(scroll) = self.scroll {
-            // Keep new control fields inside the already length-delimited
-            // feedback block. A legacy server never mistakes them for keys,
-            // including after a live downgrade. Padding to a multiple of 8
-            // makes its old Feedback decoder reject this control envelope.
-            extension.u64(scroll.serial).u64(scroll.reset).u64(scroll.position as u64).bytes(self.feedback);
-        }
-        let mut extension = extension.finish();
-        if self.scroll.is_some() { extension.resize(extension.len().div_ceil(8) * 8, 0); }
-        let feedback = if self.scroll.is_some() { extension.as_slice() } else { self.feedback };
         let flags = if self.scroll.is_some() { self.flags | FLAG_SCROLL } else { self.flags & !FLAG_SCROLL };
-        let flags = if feedback.is_empty() { flags & !FLAG_FEEDBACK } else { flags | FLAG_FEEDBACK };
+        let flags = if self.feedback.is_empty() { flags & !FLAG_FEEDBACK } else { flags | FLAG_FEEDBACK };
         w.u8(flags).u16(self.cols).u16(self.rows).u32(self.out_gen).u64(self.out_ack).u64(self.in_offset);
-        if !feedback.is_empty() { w.bytes(feedback); }
+        if let Some(scroll) = self.scroll {
+            w.u64(scroll.serial).u64(scroll.reset).u64(scroll.position as u64);
+        }
+        if !self.feedback.is_empty() {
+            w.bytes(self.feedback);
+        }
         w.rest(self.data).finish()
     }
 
@@ -975,13 +918,12 @@ impl<'a> ClientStream<'a> {
         let mut r = Reader::new(buf);
         let flags = r.u8()?;
         let (cols, rows, out_gen, out_ack, in_offset) = (r.u16()?, r.u16()?, r.u32()?, r.u64()?, r.u64()?);
-        let mut feedback = if flags & FLAG_FEEDBACK != 0 { r.bytes()? } else { &[] };
         let scroll = if flags & FLAG_SCROLL != 0 {
-            let mut extension = Reader::new(feedback);
-            let scroll = ScrollRequest { serial: extension.u64()?, reset: extension.u64()?, position: extension.u64()? as i64 };
-            feedback = extension.bytes()?;
-            Some(scroll)
-        } else { None };
+            Some(ScrollRequest { serial: r.u64()?, reset: r.u64()?, position: r.u64()? as i64 })
+        } else {
+            None
+        };
+        let feedback = if flags & FLAG_FEEDBACK != 0 { r.bytes()? } else { &[] };
         Some(Self { scroll, flags, cols, rows, out_gen, out_ack, in_offset, feedback, data: r.rest() })
     }
 }
@@ -1008,9 +950,12 @@ impl Feedback {
     }
 
     pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 4 || !(buf.len() - 4).is_multiple_of(8) {
+            return None;
+        }
         let mut r = Reader::new(buf);
         let sent_us = r.u32()?;
-        let mut arrivals = Vec::new();
+        let mut arrivals = Vec::with_capacity((buf.len() - 4) / 8);
         while let Some(pn) = r.u32() {
             arrivals.push((pn, r.u32()?));
         }
@@ -1138,9 +1083,6 @@ pub struct Sender {
     limited: bool,
     /// The most in flight since the last round trip sample.
     peak: u64,
-    /// The last chunk handed out if it was new data: its offset, and `high`
-    /// and `peak` before it (what `take_back` restores).
-    fresh: Option<(u64, u64, u64)>,
     /// Share of recent datagrams that were resends (moving average over
     /// about 500 sends).
     resent: f64,
@@ -1265,7 +1207,6 @@ impl Sender {
             last_rtt: None,
             limited: false,
             peak: 0,
-            fresh: None,
             // Taken for a lossy path until some hundreds of sends show
             // otherwise (between the server's on and off marks), so the
             // first loss of an attachment costs no stall either.
@@ -1345,7 +1286,7 @@ impl Sender {
     /// What the path delivered over its last two least round trips, wire
     /// bytes a second, when this sender kept it busy then.
     fn busy_delivery_rate(&self, now: Instant) -> Option<f64> {
-        let floor = self.floor_rtt?;
+        let floor = self.floor_rtt?.max(5.0);
         match self.recent_delivery(now)? {
             (delivered, true) => Some(delivered as f64 / (2.0 * floor / 1000.0)),
             _ => None,
@@ -1449,7 +1390,7 @@ impl Sender {
         if let Some(rate) = self.slow_rate() {
             return Some(rate);
         }
-        let floor = self.floor_rtt?;
+        let floor = self.floor_rtt?.max(5.0);
         let (delivered, _) = self.recent_delivery(now)?;
         Some(delivered.max(MIN_WINDOW) as f64 / (2.0 * floor / 1000.0))
     }
@@ -2150,45 +2091,6 @@ impl Sender {
 
     /// Next datagram to transmit, if the window and timers allow one.
     pub fn next_chunk(&mut self, now: Instant) -> Option<(u64, Vec<u8>)> {
-        self.next_chunk_max(now, CHUNK)
-    }
-
-    /// Gives back the tail of the chunk `next_chunk_max` just returned
-    /// (`len` bytes at `offset`), keeping `keep`: it did not fit a datagram.
-    pub fn take_back(&mut self, offset: u64, len: usize, keep: usize) {
-        let end = offset + len as u64;
-        // A resend ends where its datagram did: its ack is read against that.
-        if offset == self.base && keep < len && self.probe == Some(end) {
-            self.probe = Some(offset + keep as u64);
-        }
-        // Only new data just handed out: a resend did not move `sent`.
-        let Some((fresh, high, peak)) = self.fresh.filter(|(fresh, _, _)| *fresh == offset) else {
-            return;
-        };
-        if self.sent != end || keep >= len || fresh != offset {
-            return;
-        }
-        self.sent = offset + keep as u64;
-        if self.flight.back().map(|(last, _, _, _)| *last) == Some(end) {
-            let last = self.flight.back_mut().expect("last");
-            last.0 = self.sent;
-            // A compressed datagram carried more stream bytes than wire.
-            let wire = (keep as u64).min(CHUNK as u64) + WIRE_OVERHEAD;
-            last.3 = last.3 - last.2 + wire;
-            last.2 = wire;
-        }
-        self.high = high.max(self.sent);
-        self.peak = peak.max(self.sent - self.base);
-        if let Some((timed, at)) = self.timing {
-            if timed == end {
-                self.timing = Some((self.sent, at));
-            }
-        }
-    }
-
-    /// `next_chunk` with up to `max` bytes (more than `CHUNK` when the
-    /// caller compresses them into one datagram).
-    pub fn next_chunk_max(&mut self, now: Instant, max: usize) -> Option<(u64, Vec<u8>)> {
         if !self.lossless && self.deadline.is_some_and(|deadline| now >= deadline) && self.sent > self.base {
             self.timed_out = Some((now, self.rto, self.window));
             self.rto = (self.rto * 2).min(MAX_RTO);
@@ -2218,13 +2120,9 @@ impl Sender {
                 self.deadline = Some(now + self.timeout(now));
             }
         }
-        self.fresh = None;
         if self.resend_base && self.sent > self.base {
             self.resend_base = false;
-            // A probe (a timeout's, or a repair resent with no ack between)
-            // is one plain chunk: its ack tells what follows.
-            let max = if self.probe.is_some() { CHUNK } else { max };
-            let len = (self.sent - self.base).min(max as u64) as usize;
+            let len = (self.sent - self.base).min(CHUNK as u64) as usize;
             self.resent = self.resent * 0.998 + 0.002;
             self.resend_seen = true;
             // A delivery sample across a loss would count the wait for the
@@ -2333,12 +2231,11 @@ impl Sender {
             self.limited = true;
             return None;
         }
-        let len = remaining.min(max as u64).min(avail) as usize;
+        let len = remaining.min(CHUNK as u64).min(avail) as usize;
         let start = (self.sent - self.base) as usize;
         let chunk = copy_deque_range(&self.buf, start, len);
         let offset = self.sent;
         let high = self.high;
-        self.fresh = Some((offset, self.high, self.peak));
         // Going back over sent bytes (after a timeout) is a resend too.
         self.resent = self.resent * 0.998 + if offset < self.high { 0.002 } else { 0.0 };
         if offset < self.high {
@@ -2407,10 +2304,14 @@ impl Sender {
         self.probe_from = None;
         self.carried = 0;
         self.flight.clear();
+        self.sacked.clear();
+        self.pn_map.clear();
+        self.max_sacked_pn = None;
         self.sack_holes.clear();
         self.sack_resent.clear();
         self.tlp_sent = false;
         self.sent = self.base;
+        self.rewound = self.high;
         self.timing = None;
         self.deadline = None;
         self.dup_acks = 0;
@@ -2429,6 +2330,7 @@ pub struct Receiver {
     pub next: u64,
     ahead: std::collections::BTreeMap<u64, Vec<u8>>,
     ahead_bytes: usize,
+    dropped: bool,
 }
 
 impl Receiver {
@@ -2438,13 +2340,20 @@ impl Receiver {
             next: 0,
             ahead: std::collections::BTreeMap::new(),
             ahead_bytes: 0,
+            dropped: false,
         }
+    }
+
+    /// True if the most recent `accept` dropped an out-of-order chunk due to `MAX_AHEAD`.
+    pub fn last_dropped(&self) -> bool {
+        self.dropped
     }
 
     /// The bytes that become deliverable in order, at most `limit` of them.
     /// Datagrams past a gap are held until the gap fills; datagrams from an
     /// older generation are ignored.
     pub fn accept(&mut self, gen: u32, offset: u64, data: &[u8], limit: usize) -> Vec<u8> {
+        self.dropped = false;
         if gen != self.gen {
             if gen.wrapping_sub(self.gen) as i32 <= 0 {
                 return Vec::new();
@@ -2463,6 +2372,8 @@ impl Receiver {
         if offset > self.next {
             if offset - self.next < MAX_AHEAD && self.ahead_bytes + data.len() <= MAX_AHEAD as usize {
                 self.hold(offset, data.to_vec());
+            } else {
+                self.dropped = true;
             }
             return Vec::new();
         }
@@ -2516,28 +2427,20 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn scroll_headers_round_trip_without_reinterpreting_input_or_legacy_packets() {
+    fn scroll_headers_round_trip() {
         let request = ScrollRequest { serial: 90, reset: 80, position: -123 };
-        let input = ClientStream { scroll: Some(request), flags: FLAG_SCROLL | FLAG_FEEDBACK, cols: 80, rows: 24,
+        let input = ClientStream { scroll: Some(request), flags: FLAG_SCROLL, cols: 80, rows: 24,
             out_gen: 2, out_ack: 50, in_offset: 10, feedback: &[], data: b"echo intact\r" };
-        assert_eq!(ClientStream::decode(&input.encode()), Some(input.clone()));
+        let encoded = input.encode();
+        assert_eq!(encoded.len(), input.encoded_len());
+        assert_eq!(ClientStream::decode(&encoded), Some(input.clone()));
         let mut old = input.clone(); old.scroll = None; old.flags = 0;
         assert_eq!(ClientStream::decode(&old.encode()), Some(old));
         let status = ServerStream { scroll: Some(ScrollStatus { serial: 90, offset: 17 }),
             flags: FLAG_SCROLL, in_ack: 10, out_gen: 2, out_offset: 50, exit_code: 0,
             end_offset: 60, pn: None, data: b"frame" };
         assert_eq!(ServerStream::decode(&status.encode()), Some(status.clone()));
-        let encoded = input.encode();
-        let mut legacy_reader = Reader::new(&encoded);
-        legacy_reader.take(25).unwrap();
-        let old_feedback = legacy_reader.bytes().unwrap();
-        assert!(Feedback::decode(old_feedback).is_none());
-        assert_eq!(legacy_reader.rest(), input.data);
-        for end in 25..61 { assert!(ClientStream::decode(&encoded[..end]).is_none()); }
-        let attached = Attached { features: FEATURE_SCROLL, session: 1, label: "test".into(),
-            created: false, notes: vec![], killed: vec![], denied: String::new() };
-        let mut legacy = attached.encode(); legacy.pop();
-        assert_eq!(Attached::decode(&legacy).unwrap().features, 0);
+        for end in 25..49 { assert!(ClientStream::decode(&encoded[..end]).is_none()); }
     }
 
     use super::*;
@@ -2575,7 +2478,7 @@ mod tests {
             command: vec!["ls".into(), "-l".into()],
             forwards: vec!["127.0.0.1:80:h:81".into()],
             client_pub: [7; 32],
-            features: FEATURE_DEFLATE,
+            features: FEATURE_ZSTREAM,
         };
         assert_eq!(Hello::decode(&hello.encode()).as_ref(), Some(&hello));
         let kill = Hello {
@@ -2591,7 +2494,7 @@ mod tests {
         };
         assert_eq!(Ready::decode(&ready.encode()), Some(ready));
         assert_eq!(decode_denied(&encode_denied(&[3; 24], "no")), Some(([3; 24], "no".to_string())));
-        let attached = Attached { features: FEATURE_SCROLL,
+        let attached = Attached {
             session: 4,
             label: "l".into(),
             created: true,
@@ -2616,10 +2519,6 @@ mod tests {
         let tmux = TmuxInfo { name: "main".into(), clients: 2, cols: 80, rows: 24, idle_secs: 9, session: 123456 };
         let listing = Listing { sessions: vec![info.clone()], server: "rsh 1".into(), tmux: vec![tmux] };
         assert_eq!(decode_list(&encode_list(&[5; 24], &listing.sessions, "rsh 1", &listing.tmux)), Some(([5; 24], listing.clone())));
-        // A reply from a server that predates tmux listing ends after the version line.
-        let mut old = encode_list(&[5; 24], &listing.sessions, "rsh 1", &[]);
-        old.truncate(old.len() - 2);
-        assert_eq!(decode_list(&old), Some(([5; 24], Listing { tmux: Vec::new(), ..listing })));
         let stream = ServerStream { scroll: None,
             flags: FLAG_EXITED,
             in_ack: 2,
@@ -3216,37 +3115,6 @@ mod tests {
     }
 
     #[test]
-    fn a_taken_back_tail_goes_out_again() {
-        let now = Instant::now();
-        let mut tx = Sender::new(1);
-        tx.push(&vec![1u8; 5 * CHUNK]);
-        let (offset, chunk) = tx.next_chunk_max(now, SQUEEZED).unwrap();
-        assert_eq!((offset, chunk.len()), (0, 5 * CHUNK));
-        tx.take_back(0, chunk.len(), CHUNK);
-        assert_eq!(tx.next_chunk_max(now, CHUNK).map(|(offset, _)| offset), Some(CHUNK as u64));
-        // An ack for what went out is taken; one past it is not.
-        assert!(!tx.on_ack(1, 3 * CHUNK as u64, now, false));
-        assert!(tx.on_ack(1, 2 * CHUNK as u64, now, false));
-        // A resend (`sent` unmoved) gives nothing back.
-        let mut tx = Sender::new(1);
-        tx.push(&vec![1u8; 3 * CHUNK]);
-        while tx.next_chunk(now).is_some() {}
-        for _ in 0..3 {
-            tx.on_ack(1, 0, now, false);
-        }
-        let (offset, chunk) = tx.next_chunk_max(now, SQUEEZED).unwrap();
-        assert_eq!(offset, 0);
-        tx.take_back(0, chunk.len(), 10);
-        assert_eq!(tx.sent, 3 * CHUNK as u64);
-        assert_eq!(tx.high, 3 * CHUNK as u64);
-        // But its ack is read against what went: one that stops right
-        // there sends the rest again.
-        assert!(tx.on_ack(1, 10, now, false));
-        let offsets: Vec<u64> = std::iter::from_fn(|| tx.next_chunk(now)).map(|(offset, _)| offset).collect();
-        assert_eq!(offsets, vec![10, 10 + CHUNK as u64, 10 + 2 * CHUNK as u64]);
-    }
-
-    #[test]
     fn a_repair_goes_back_only_over_a_run_of_losses_and_times_nothing() {
         let start = Instant::now();
         let chunk = CHUNK as u64;
@@ -3419,7 +3287,8 @@ mod tcp_transit_floor_probe60_tests {
         let mut restored = ReplayWindow::load(&mut rd).expect("load replay window");
         assert!(!restored.check(&nonce(5000)));
         assert!(!restored.check(&nonce(4990)));
-        assert!(!restored.check(&nonce(5000 - 3000)), "counters older than 128-bit saved window must not become replayable");
+        assert!(!restored.check(&nonce(5000 - 3000)), "seen counter in wide window stays rejected");
+        assert!(restored.check(&nonce(5000 - 2999)), "unseen counter in full 4096-bit window preserved");
         assert!(restored.check(&nonce(4991)));
     }
 

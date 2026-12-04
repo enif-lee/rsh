@@ -144,7 +144,10 @@ impl Drop for Pty {
 }
 
 unsafe fn spawn_pty(opts: &SpawnOptions) -> io::Result<Pty> {
-    let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+    let mut master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+    if master < 0 {
+        master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+    }
     if master < 0 || libc::grantpt(master) != 0 || libc::unlockpt(master) != 0 {
         if master >= 0 {
             libc::close(master);

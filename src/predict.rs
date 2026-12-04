@@ -153,6 +153,9 @@ impl Predictor {
             return;
         }
         if keys.len() > PASTE {
+            self.utf8.clear();
+            self.esc = Esc::None;
+            self.csi.clear();
             self.new_epoch(start + keys.len() as u64);
             return;
         }
@@ -193,8 +196,21 @@ impl Predictor {
                             EncodedKey::Control => self.new_epoch(end),
                         }
                         self.csi.clear();
-                    } else if self.csi.len() < 32 {
-                        self.csi.push(byte);
+                    } else if byte == 0x1b {
+                        self.csi.clear();
+                        self.esc = Esc::Start;
+                        self.new_epoch(end);
+                    } else if matches!(byte, 0x18 | 0x1a) || byte >= 0x80 {
+                        self.csi.clear();
+                        self.esc = Esc::None;
+                        self.new_epoch(end);
+                    } else if (0x20..=0x3f).contains(&byte) {
+                        if self.csi.len() < 32 {
+                            self.csi.push(byte);
+                        }
+                    } else {
+                        // C0/DEL inside CSI does not terminate CSI, but invalidates prediction epoch.
+                        self.new_epoch(end);
                     }
                     continue;
                 }
@@ -296,10 +312,21 @@ impl Predictor {
             }
         }
         let patience = srtt.unwrap_or(Duration::ZERO) * 3 + GLITCH;
+        let (cur_row, cur_col) = mirror.cursor();
         let mut wrong = false;
         let mut confirmed = self.confirmed;
         self.guesses.retain(|guess| {
-            let echoed = mirror.cell(guess.row, guess.col).is_some_and(|cell| cell.ch == guess.ch);
+            let echoed = mirror.cell(guess.row, guess.col).is_some_and(|cell| {
+                if guess.ch == ' ' {
+                    // A blank cell already holds `' '` before the server echoes;
+                    // confirm a predicted space only after the remote cursor moves past it
+                    // on the same row (`can_predict_at` ensures `col + width < cols`).
+                    let passed = cur_row == guess.row && cur_col >= guess.col + guess.width;
+                    cell.ch == ' ' && passed
+                } else {
+                    cell.ch == guess.ch
+                }
+            });
             if echoed {
                 confirmed = confirmed.max(guess.epoch);
                 return false;

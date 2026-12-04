@@ -55,11 +55,57 @@ pub enum Wire {
     Tcp(TcpWire),
 }
 
+/// Cursor-backed byte buffer avoiding O(N²) front drains on bursty TCP streams.
+#[derive(Default)]
+struct ByteBuf {
+    data: Vec<u8>,
+    head: usize,
+}
+
+impl ByteBuf {
+    fn unread(&self) -> &[u8] {
+        &self.data[self.head..]
+    }
+
+    fn len(&self) -> usize {
+        self.data.len() - self.head
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head == self.data.len()
+    }
+
+    fn clear(&mut self) {
+        self.data.clear();
+        self.head = 0;
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.head += n;
+        if self.head >= self.data.len() {
+            self.data.clear();
+            self.head = 0;
+        } else if self.head >= 65536 && self.head * 2 >= self.data.len() {
+            self.data.drain(..self.head);
+            self.head = 0;
+        }
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        if self.head > 0 && self.data.len() + bytes.len() > TCP_BACKLOG {
+            self.data.drain(..self.head);
+            self.head = 0;
+        }
+        self.data.extend_from_slice(bytes);
+    }
+}
+
 pub struct TcpWire {
     peer: SocketAddr,
     stream: Option<TcpStream>,
-    rbuf: Vec<u8>,
-    wbuf: Vec<u8>,
+    rbuf: ByteBuf,
+    wbuf: ByteBuf,
+    eof: bool,
     connecting: Option<mpsc::Receiver<io::Result<TcpStream>>>,
     retry_at: Instant,
     /// When the connection came up: one that breaks soon after (a server
@@ -98,8 +144,8 @@ fn prepare(stream: &TcpStream) -> io::Result<()> {
 }
 
 /// Appends one framed packet; false when the backlog is full.
-fn frame(wbuf: &mut Vec<u8>, packet: &[u8]) -> bool {
-    if packet.len() > u16::MAX as usize || wbuf.len() + 2 + packet.len() > TCP_BACKLOG {
+fn frame(wbuf: &mut ByteBuf, packet: &[u8]) -> bool {
+    if packet.is_empty() || packet.len() > u16::MAX as usize || wbuf.len() + 2 + packet.len() > TCP_BACKLOG {
         return false;
     }
     wbuf.extend_from_slice(&(packet.len() as u16).to_be_bytes());
@@ -108,13 +154,11 @@ fn frame(wbuf: &mut Vec<u8>, packet: &[u8]) -> bool {
 }
 
 /// Writes what the kernel takes; false once the connection is broken.
-fn flush(stream: &mut TcpStream, wbuf: &mut Vec<u8>) -> bool {
+fn flush(stream: &mut TcpStream, wbuf: &mut ByteBuf) -> bool {
     while !wbuf.is_empty() {
-        match stream.write(wbuf) {
+        match stream.write(wbuf.unread()) {
             Ok(0) => return false,
-            Ok(n) => {
-                wbuf.drain(..n);
-            }
+            Ok(n) => wbuf.consume(n),
             Err(err) if err.kind() == ErrorKind::Interrupted => {}
             Err(err) if err.kind() == ErrorKind::WouldBlock => return true,
             Err(_) => return false,
@@ -126,7 +170,7 @@ fn flush(stream: &mut TcpStream, wbuf: &mut Vec<u8>) -> bool {
 /// Reads what is there into `rbuf` up to `TCP_BACKLOG`; returns `true` while
 /// the connection is alive (stopping early if `rbuf` is full so the caller can
 /// unframe and drain it), or `false` on EOF/error.
-fn fill(stream: &mut TcpStream, rbuf: &mut Vec<u8>) -> bool {
+fn fill(stream: &mut TcpStream, rbuf: &mut ByteBuf) -> bool {
     let mut chunk = [0u8; 16384];
     loop {
         let room = TCP_BACKLOG.saturating_sub(rbuf.len());
@@ -144,15 +188,22 @@ fn fill(stream: &mut TcpStream, rbuf: &mut Vec<u8>) -> bool {
     }
 }
 
-/// Takes the first whole packet off `rbuf`.
-fn unframe(rbuf: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let len = u16::from_be_bytes([*rbuf.first()?, *rbuf.get(1)?]) as usize;
-    if rbuf.len() < 2 + len {
-        return None;
+/// Takes the first whole non-empty packet off `rbuf` in O(1) amortized time.
+fn unframe(rbuf: &mut ByteBuf) -> Option<Vec<u8>> {
+    loop {
+        let unread = rbuf.unread();
+        let len = u16::from_be_bytes([*unread.first()?, *unread.get(1)?]) as usize;
+        if unread.len() < 2 + len {
+            return None;
+        }
+        if len == 0 {
+            rbuf.consume(2);
+            continue;
+        }
+        let packet = unread[2..2 + len].to_vec();
+        rbuf.consume(2 + len);
+        return Some(packet);
     }
-    let packet = rbuf[2..2 + len].to_vec();
-    rbuf.drain(..2 + len);
-    Some(packet)
 }
 
 impl Wire {
@@ -179,8 +230,9 @@ impl Wire {
         Ok(Wire::Tcp(TcpWire {
             peer,
             stream: Some(stream),
-            rbuf: Vec::new(),
-            wbuf: Vec::new(),
+            rbuf: ByteBuf::default(),
+            wbuf: ByteBuf::default(),
+            eof: false,
             connecting: None,
             retry_at: Instant::now(),
             up_since: Instant::now(),
@@ -203,10 +255,13 @@ impl Wire {
     pub fn pollfd(&self) -> libc::pollfd {
         let (fd, events): (RawFd, i16) = match self {
             Wire::Udp { sock, .. } => (sock.as_raw_fd(), libc::POLLIN),
-            Wire::Tcp(tcp) => (
-                tcp.stream.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                if tcp.wbuf.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT },
-            ),
+            Wire::Tcp(tcp) => {
+                let mut events = if tcp.eof { 0 } else { libc::POLLIN };
+                if !tcp.wbuf.is_empty() {
+                    events |= libc::POLLOUT;
+                }
+                (tcp.stream.as_ref().map_or(-1, AsRawFd::as_raw_fd), events)
+            }
         };
         libc::pollfd { fd, events, revents: 0 }
     }
@@ -233,6 +288,17 @@ impl Wire {
         matches!(self, Wire::Tcp(tcp) if tcp.stream.is_none())
     }
 
+    /// Drops an unneeded TCP connection immediately without `LINGER` waiting
+    /// for a peer FIN (e.g. when a concurrent UDP race already succeeded).
+    pub fn abort(&mut self) {
+        if let Wire::Tcp(tcp) = self {
+            tcp.stream = None;
+            tcp.eof = false;
+            tcp.rbuf.clear();
+            tcp.wbuf.clear();
+        }
+    }
+
     /// The next packet from the server into `buf`, if one is here, and
     /// when it arrived (the kernel's time over UDP; now over TCP).
     pub fn recv(&mut self, buf: &mut [u8]) -> Option<(usize, Instant)> {
@@ -250,13 +316,24 @@ impl Wire {
             Wire::Tcp(tcp) => {
                 let now = Instant::now();
                 if let Some(n) = unframe_into(&mut tcp.rbuf, buf) {
+                    if tcp.eof && tcp.rbuf.is_empty() {
+                        tcp.broke(Instant::now());
+                    }
                     return Some((n, now));
+                }
+                if tcp.eof {
+                    tcp.broke(Instant::now());
+                    return None;
                 }
                 let alive = tcp.stream.as_mut().is_some_and(|stream| fill(stream, &mut tcp.rbuf));
                 if !alive && tcp.stream.is_some() {
+                    tcp.eof = true;
+                }
+                let packet = unframe_into(&mut tcp.rbuf, buf).map(|n| (n, now));
+                if tcp.eof && (packet.is_none() || tcp.rbuf.is_empty()) {
                     tcp.broke(Instant::now());
                 }
-                unframe_into(&mut tcp.rbuf, buf).map(|n| (n, now))
+                packet
             }
         }
     }
@@ -319,20 +396,26 @@ fn recv_stamped(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAd
     let now = Instant::now();
     let mut at = now;
     unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_TIMESTAMP {
-                let tv: libc::timeval = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast());
-                if tv.tv_sec >= 0 && (0..1_000_000).contains(&tv.tv_usec) {
-                    let stamp = UNIX_EPOCH + Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32) * 1000);
-                    if let Ok(ago) = SystemTime::now().duration_since(stamp) {
-                        if ago <= Duration::from_secs(10) {
-                            at = now.checked_sub(ago).unwrap_or(now);
+        if (msg.msg_flags & libc::MSG_CTRUNC) == 0 {
+            let min_len = libc::CMSG_LEN(std::mem::size_of::<libc::timeval>() as _) as usize;
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                    && (*cmsg).cmsg_type == libc::SCM_TIMESTAMP
+                    && ((*cmsg).cmsg_len as usize) >= min_len
+                {
+                    let tv: libc::timeval = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast());
+                    if tv.tv_sec >= 0 && (0..1_000_000).contains(&tv.tv_usec) {
+                        let stamp = UNIX_EPOCH + Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32) * 1000);
+                        if let Ok(ago) = SystemTime::now().duration_since(stamp) {
+                            if ago <= Duration::from_secs(10) {
+                                at = now.checked_sub(ago).unwrap_or(now);
+                            }
                         }
                     }
                 }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
             }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
     }
     let from = socket_addr(&addr).ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
@@ -354,16 +437,28 @@ fn socket_addr(addr: &libc::sockaddr_storage) -> Option<SocketAddr> {
     }
 }
 
-fn unframe_into(rbuf: &mut Vec<u8>, buf: &mut [u8]) -> Option<usize> {
-    let packet = unframe(rbuf)?;
-    let n = packet.len().min(buf.len());
-    buf[..n].copy_from_slice(&packet[..n]);
-    Some(n)
+fn unframe_into(rbuf: &mut ByteBuf, buf: &mut [u8]) -> Option<usize> {
+    loop {
+        let unread = rbuf.unread();
+        let len = u16::from_be_bytes([*unread.first()?, *unread.get(1)?]) as usize;
+        if unread.len() < 2 + len {
+            return None;
+        }
+        if len == 0 {
+            rbuf.consume(2);
+            continue;
+        }
+        let n = len.min(buf.len());
+        buf[..n].copy_from_slice(&unread[2..2 + n]);
+        rbuf.consume(2 + len);
+        return Some(n);
+    }
 }
 
 impl TcpWire {
     fn broke(&mut self, now: Instant) {
         self.stream = None;
+        self.eof = false;
         self.rbuf.clear();
         self.wbuf.clear();
         self.retry_at = if now.duration_since(self.up_since) < RECONNECT { now + RECONNECT } else { now };
@@ -393,7 +488,7 @@ impl TcpWire {
         while !self.wbuf.is_empty() && flush(&mut stream, &mut self.wbuf) && wait(&stream, libc::POLLOUT) {}
         let _ = stream.shutdown(std::net::Shutdown::Write);
         // Until the server's end, which follows ours, or nothing is unread.
-        let mut sink = Vec::new();
+        let mut sink = ByteBuf::default();
         loop {
             if !fill(&mut stream, &mut sink) {
                 break;
@@ -415,6 +510,7 @@ impl TcpWire {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Ok(Ok(stream)) if prepare(&stream).is_ok() => {
                     self.stream = Some(stream);
+                    self.eof = false;
                     self.connecting = None;
                     self.up_since = now;
                     return;
@@ -452,8 +548,8 @@ pub struct TcpSide {
 
 struct Conn {
     stream: TcpStream,
-    rbuf: Vec<u8>,
-    wbuf: Vec<u8>,
+    rbuf: ByteBuf,
+    wbuf: ByteBuf,
     /// When it was made, then when it last brought a packet that opened.
     heard: Instant,
     known: bool,
@@ -480,7 +576,7 @@ impl TcpSide {
             conns: RefCell::new(BTreeMap::new()),
             // Unlike the addresses a previous process (before an upgrade)
             // handed out, which sessions may still name.
-            next: crate::server::now_ms() << 16,
+            next: crate::server::now_ms().wrapping_shl(16),
         }
     }
 
@@ -584,9 +680,12 @@ impl TcpSide {
                     if prepare(&stream).is_err() {
                         continue;
                     }
-                    self.next += 1;
+                    self.next = self.next.wrapping_add(1);
+                    if self.next == 0 {
+                        self.next = 1;
+                    }
                     let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::from(PSEUDO | u128::from(self.next))), 0);
-                    conns.insert(addr, Conn { stream, rbuf: Vec::new(), wbuf: Vec::new(), heard: now, known: false, eof: false, broken: false });
+                    conns.insert(addr, Conn { stream, rbuf: ByteBuf::default(), wbuf: ByteBuf::default(), heard: now, known: false, eof: false, broken: false });
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => {}
                 Err(_) => break,
@@ -636,12 +735,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut wire = Wire::tcp(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
-        let mut bytes = Vec::new();
+        let mut bytes = ByteBuf::default();
         for packet in [&b"one"[..], b"two", b"three", b"four"] {
             assert!(frame(&mut bytes, packet));
         }
         // The last frame arrives cut in two.
-        server.write_all(&bytes[..bytes.len() - 2]).unwrap();
+        let raw = bytes.unread();
+        server.write_all(&raw[..raw.len() - 2]).unwrap();
         let mut buf = [0u8; 64];
         let mut got = Vec::new();
         let end = Instant::now() + Duration::from_secs(2);
@@ -653,7 +753,7 @@ mod tests {
         }
         assert_eq!(got, [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]);
         assert_eq!(wire.recv(&mut buf).map(|(n, _)| n), None, "half a frame waits");
-        server.write_all(&bytes[bytes.len() - 2..]).unwrap();
+        server.write_all(&raw[raw.len() - 2..]).unwrap();
         wait_readable(&wire, Duration::from_secs(1));
         assert_eq!(wire.recv(&mut buf).map(|(n, _)| buf[..n].to_vec()), Some(b"four".to_vec()));
     }
@@ -664,9 +764,9 @@ mod tests {
         let addr = side.listener.as_ref().unwrap().local_addr().unwrap();
         let mut client = TcpStream::connect(addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut req = Vec::new();
+        let mut req = ByteBuf::default();
         assert!(frame(&mut req, b"hello"));
-        client.write_all(&req).unwrap();
+        client.write_all(req.unread()).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
 
         let end = Instant::now() + Duration::from_secs(2);
@@ -689,8 +789,8 @@ mod tests {
         }
         let mut resp = Vec::new();
         client.read_to_end(&mut resp).unwrap();
-        let mut expected = Vec::new();
+        let mut expected = ByteBuf::default();
         assert!(frame(&mut expected, b"world"));
-        assert_eq!(resp, expected);
+        assert_eq!(resp, expected.unread());
     }
 }

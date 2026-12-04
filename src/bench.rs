@@ -155,7 +155,7 @@ impl FrameCount {
 
     pub fn summary(&self) -> String {
         let (Some(first), Some(end)) = (self.first, self.end) else {
-            return "no frames reached this terminal: the host's rsh may be an older build without frame marks, or the command failed".to_string();
+            return "no frames reached this terminal: the command failed or produced no frame marks".to_string();
         };
         let secs = end.duration_since(first).as_secs_f64().max(1e-3);
         let mut gaps: Vec<f64> = self.arrivals.windows(2).map(|w| w[1].duration_since(w[0]).as_secs_f64() * 1e3).collect();
