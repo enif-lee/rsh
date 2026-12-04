@@ -704,9 +704,14 @@ impl Viewport {
             out.extend_from_slice(&self.terminal.display_modes(self.pixel_mouse));
             self.last_modes = Some(mode_key);
         }
-        if self.offset == 0 && self.terminal.cursor_visible() {
+        if self.offset == 0 {
+            // Local IMEs use the physical caret even when the application
+            // hides it and draws its own cursor.
             let (row, col) = self.terminal.cursor();
-            out.extend_from_slice(format!("\x1b[{};{}H\x1b[?25h", row + 1, col + 1).as_bytes());
+            out.extend_from_slice(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+            if self.terminal.cursor_visible() {
+                out.extend_from_slice(b"\x1b[?25h");
+            }
         }
         self.dirty = false;
         self.interactive = false;
@@ -2047,5 +2052,22 @@ mod tests {
         view.status(ScrollStatus { serial: 0, offset: 0 });
         tty.feed(&view.draw());
         assert_eq!(tty.screen_line(0), "history");
+    }
+
+    #[test]
+    fn live_view_leaves_the_hidden_caret_at_the_remote_input_position() {
+        let mut view = Viewport::new((80, 5));
+        let mut tty = Terminal::with_size(80, 5);
+        view.badge = " session:host ".into();
+        view.feed("\x1b[?25l\x1b[2;1H> 한글\x1b[5;1Hstatus\x1b[2;7H".as_bytes());
+        tty.feed(&view.draw());
+        assert_eq!(tty.screen_line(1), "> 한글");
+        assert_eq!(tty.cursor(), (1, 6));
+        assert!(!tty.cursor_visible());
+
+        view.feed(b"\x1b[2;5H");
+        tty.feed(&view.draw());
+        assert_eq!(tty.cursor(), (1, 4));
+        assert!(!tty.cursor_visible());
     }
 }
