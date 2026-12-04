@@ -6,6 +6,8 @@
 //! ```yaml
 //! # Programs on the host may read the local clipboard (OSC 52 `?`).
 //! clipboard_read: true
+//! # Programs on the host may send desktop notifications (OSC 9/777/99).
+//! notifications: true
 //! # Compress output: on any link (always), on slow or far ones (adaptive),
 //! # or not at all (none).
 //! compress: always
@@ -27,6 +29,9 @@ pub struct Config {
     /// OSC 52 clipboard reads reach the local terminal, which answers
     /// with the clipboard to the host.
     pub clipboard_read: bool,
+    /// Desktop notifications (OSC 9, OSC 777, OSC 99, iTerm2 RequestAttention)
+    /// reach the local terminal.
+    pub notifications: bool,
     pub compress: Compress,
     /// Show frame rate, round-trip latency and packet traffic in the header.
     pub show_stats: bool,
@@ -120,7 +125,7 @@ impl Compress {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { clipboard_read: true, compress: Compress::Always, show_stats: false, inspect: false, escape_key: Some(crate::client::DEFAULT_ESCAPE), auto_update: true }
+        Config { clipboard_read: true, notifications: true, compress: Compress::Always, show_stats: false, inspect: false, escape_key: Some(crate::client::DEFAULT_ESCAPE), auto_update: true }
     }
 }
 
@@ -197,6 +202,7 @@ impl Config {
             seen.push(key);
             match key {
                 "clipboard_read" => config.clipboard_read = flag()?,
+                "notifications" => config.notifications = flag()?,
                 "show_stats" => config.show_stats = flag()?,
                 "inspect" => config.inspect = flag()?,
                 "auto_update" => config.auto_update = flag()?,
@@ -265,6 +271,9 @@ mod tests {
     fn settings_parse_and_mistakes_are_errors() {
         assert_eq!(Config::parse("").unwrap(), Config::default());
         assert!(Config::default().clipboard_read);
+        assert!(Config::default().notifications);
+        assert!(!Config::parse("notifications: false").unwrap().notifications);
+        assert!(Config::parse("notifications: yes").is_err());
         assert!(!Config::default().show_stats);
         assert!(!Config::default().inspect);
         assert!(Config::parse("show_stats: true").unwrap().show_stats);

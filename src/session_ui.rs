@@ -21,6 +21,7 @@ pub enum Effect {
     Close,
     Rename(Target, String),
     Clipboard(bool),
+    Notifications(bool),
     Prediction(Mode),
     ShowStats(bool),
     Inspect(bool),
@@ -39,9 +40,10 @@ pub struct Modal {
     global: bool,
     config: Config,
     clipboard: bool,
+    notifications: bool,
     prediction: Mode,
     show_stats: bool,
-    inspect: Option<bool>,
+    inspect: bool,
     /// This attachment's escape key; a captured one replaces it unless
     /// `RSH_ESCAPE_KEY` sets it.
     escape: Option<u8>,
@@ -59,17 +61,20 @@ fn key_name(key: Option<u8>) -> String {
 }
 
 /// Rows of the settings page that can be selected.
-const AUTO_UPDATE_ROW: usize = 7;
-const PREFIX_ROW: usize = 8;
-const RENAME_ROW: usize = 9;
+const NOTIFICATIONS_ROW: usize = 7;
+const AUTO_UPDATE_ROW: usize = 8;
+const PREFIX_ROW: usize = 9;
+const RENAME_ROW: usize = 10;
 
 impl Modal {
+    #[allow(clippy::too_many_arguments)]
     pub fn settings(
         controls: &Controls,
         clipboard: bool,
+        notifications: bool,
         prediction: Mode,
         show_stats: bool,
-        inspect: Option<bool>,
+        inspect: bool,
         escape: Option<u8>,
     ) -> Self {
         let loaded = Config::load(&controls.config_path);
@@ -80,6 +85,7 @@ impl Modal {
             global: false,
             config: loaded.unwrap_or_default(),
             clipboard,
+            notifications,
             prediction,
             show_stats,
             inspect,
@@ -101,9 +107,10 @@ impl Modal {
             global: false,
             config: Config::default(),
             clipboard: false,
+            notifications: true,
             prediction: Mode::Adaptive,
             show_stats: false,
-            inspect: None,
+            inspect: false,
             escape: None,
             escape_from_env: false,
             capturing: false,
@@ -167,11 +174,17 @@ impl Modal {
                 format!("Header stats (fps, RTT, KB/s): {}", if self.global { self.config.show_stats } else { self.show_stats }),
                 if self.global {
                     format!("Inspect (frame diff): {}", self.config.inspect)
-                } else if let Some(inspect) = self.inspect {
-                    format!("Inspect (frame diff): {inspect}")
                 } else {
-                    "Inspect (frame diff): unavailable in tmux".into()
+                    format!("Inspect (frame diff): {}", self.inspect)
                 },
+                format!(
+                    "Notifications: {}",
+                    if self.global {
+                        self.config.notifications
+                    } else {
+                        self.notifications
+                    }
+                ),
                 if self.global {
                     format!("Auto update: {}", self.config.auto_update)
                 } else {
@@ -317,11 +330,22 @@ impl Modal {
                         }
                     }
                     6 => {
-                        if let Some(inspect) = &mut self.inspect {
-                            *inspect = !*inspect;
-                            return Effect::Inspect(*inspect);
+                        self.inspect = !self.inspect;
+                        return Effect::Inspect(self.inspect);
+                    }
+                    NOTIFICATIONS_ROW if self.global => {
+                        let value = !self.config.notifications;
+                        match Config::save_setting(&controls.config_path, "notifications", if value { "true" } else { "false" }) {
+                            Ok(()) => {
+                                self.config.notifications = value;
+                                self.status = "Saved for new attachments".into();
+                            }
+                            Err(err) => self.status = err,
                         }
-                        self.status = "Inspect mode is available in ordinary rsh sessions".into();
+                    }
+                    NOTIFICATIONS_ROW => {
+                        self.notifications = !self.notifications;
+                        return Effect::Notifications(self.notifications);
                     }
                     AUTO_UPDATE_ROW if self.global => {
                         let value = !self.config.auto_update;
@@ -426,7 +450,7 @@ mod tests {
     fn settings_distinguish_live_session_changes_and_saved_defaults() {
         let controls = controls();
         let target = Target::Rsh("h".into(), 1);
-        let mut window = Modal::settings(&controls, true, Mode::Adaptive, false, Some(false), Some(b'~'));
+        let mut window = Modal::settings(&controls, true, true, Mode::Adaptive, false, false, Some(b'~'));
         window.handle(WindowKey::Down, &controls, &target, "old");
         assert!(matches!(
             window.handle(WindowKey::Right, &controls, &target, "old"),
@@ -450,6 +474,7 @@ mod tests {
             saved,
             Config {
                 clipboard_read: false,
+                notifications: true,
                 compress: Compress::Adaptive,
                 show_stats: false,
                 inspect: false,
@@ -464,7 +489,7 @@ mod tests {
     fn header_stats_and_inspect_can_change_live_or_be_saved_for_new_attachments() {
         let controls = controls();
         let target = Target::Rsh("h".into(), 1);
-        let mut window = Modal::settings(&controls, true, Mode::Adaptive, false, Some(false), Some(b'~'));
+        let mut window = Modal::settings(&controls, true, true, Mode::Adaptive, false, false, Some(b'~'));
         window.selected = 5;
         assert!(matches!(window.handle(WindowKey::Right, &controls, &target, "old"), Effect::ShowStats(true)));
         window.selected = 6;
@@ -494,11 +519,12 @@ mod tests {
         assert!(matches!(window.handle(WindowKey::Enter, &controls, &target, "old"), Effect::None));
         assert!(window.lines(&controls, "h", "peer", "old", false)[0].contains("Rename"));
 
-        let mut tmux_window = Modal::settings(&controls, true, Mode::Adaptive, false, None, Some(b'~'));
-        assert!(tmux_window.lines(&controls, "h", "peer", "old", true)[6].contains("unavailable in tmux"));
+        let mut tmux_window = Modal::settings(&controls, true, true, Mode::Adaptive, false, false, Some(b'~'));
+        assert_eq!(tmux_window.lines(&controls, "h", "peer", "old", true)[6], "Inspect (frame diff): false");
         tmux_window.selected = 6;
-        assert!(matches!(tmux_window.handle(WindowKey::Enter, &controls, &target, "old"), Effect::None));
-        assert!(tmux_window.status.contains("ordinary rsh sessions"));
+        assert!(matches!(tmux_window.handle(WindowKey::Enter, &controls, &target, "old"), Effect::Inspect(true)));
+        tmux_window.selected = NOTIFICATIONS_ROW;
+        assert!(matches!(tmux_window.handle(WindowKey::Right, &controls, &target, "old"), Effect::Notifications(false)));
         let _ = std::fs::remove_dir_all(controls.config_path.parent().unwrap());
     }
 
@@ -506,7 +532,7 @@ mod tests {
     fn auto_update_is_only_changed_and_saved_in_the_global_scope() {
         let controls = controls();
         let target = Target::Rsh("h".into(), 1);
-        let mut window = Modal::settings(&controls, true, Mode::Adaptive, false, Some(false), Some(b'~'));
+        let mut window = Modal::settings(&controls, true, true, Mode::Adaptive, false, false, Some(b'~'));
         let line = |window: &Modal| window.lines(&controls, "h", "peer", "old", false)[AUTO_UPDATE_ROW].clone();
         assert_eq!(line(&window), "Auto update: true (Global scope only)");
         window.selected = AUTO_UPDATE_ROW;
@@ -528,7 +554,7 @@ mod tests {
     fn prefix_key_is_captured_checked_saved_and_applied_at_once() {
         let controls = controls();
         let target = Target::Rsh("h".into(), 1);
-        let mut window = Modal::settings(&controls, true, Mode::Adaptive, false, Some(false), Some(b'~'));
+        let mut window = Modal::settings(&controls, true, true, Mode::Adaptive, false, false, Some(b'~'));
         window.escape_from_env = false;
         let line = |window: &Modal| window.lines(&controls, "h", "peer", "old", false)[PREFIX_ROW].clone();
         assert_eq!(line(&window), "Prefix key: ~ (saved; Enter changes)");

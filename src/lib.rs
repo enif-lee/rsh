@@ -15,6 +15,7 @@ pub mod release;
 pub mod remote;
 pub mod server;
 pub mod terminal;
+pub mod terminal_ext;
 pub mod tmux;
 pub mod upgrade;
 pub mod version;

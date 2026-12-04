@@ -11,6 +11,11 @@
 // modes, the window title, and screen's/tmux's `ESC k … ST` title string,
 // which alacritty would print as text.
 
+use crate::proto::{Reader, Writer};
+use crate::terminal_ext::{
+    self, GraphicsStore, OscRoute, PromptMarks, SideState, SizedTextSpans, MAX_DCS_EFFECT, MAX_IMAGE_BYTES,
+    MAX_OSC52_BYTES,
+};
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Grid, Row};
 use alacritty_terminal::index::{Column, Line};
@@ -516,6 +521,112 @@ where
     moves
 }
 
+/// A scroll block restricted to horizontal column range `left..right` (0-based),
+/// emitted via `DECLRMM` (`CSI ? 69 h` + `DECSLRM`) by the client `Viewport`
+/// when the physical terminal supports left/right margins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SplitScrollMove {
+    pub scroll: ScrollMove,
+    pub left: usize,
+    pub right: usize,
+}
+
+/// Detects a vertical scroll inside a horizontal sub-region (`left..right`, e.g.
+/// a left/right split pane in tmux or vim) for client `Viewport` `DECLRMM` output.
+pub(crate) fn find_split_scroll_moves<'a, FCur, FPrev>(
+    cur_hashes: &[u64],
+    prev_hashes: &[u64],
+    blank_row: &Row<GridCell>,
+    blank_hash: u64,
+    cols: usize,
+    mut cur_row: FCur,
+    mut prev_row: FPrev,
+) -> Vec<SplitScrollMove>
+where
+    FCur: FnMut(usize) -> &'a Row<GridCell>,
+    FPrev: FnMut(usize) -> &'a Row<GridCell>,
+{
+    let rows = cur_hashes.len();
+    if rows != prev_hashes.len() || rows < 3 || cols < 16 {
+        return Vec::new();
+    }
+    let mut diff_lo = rows;
+    let mut diff_hi = 0usize;
+    let mut diff_rows = 0usize;
+    let mut col_lo = cols;
+    let mut col_hi = 0usize;
+    for r in 0..rows {
+        if cur_hashes[r] != prev_hashes[r] {
+            diff_rows += 1;
+            if diff_lo == rows {
+                diff_lo = r;
+            }
+            diff_hi = r + 1;
+            let cr = cur_row(r);
+            let pr = prev_row(r);
+            for c in 0..cols {
+                if !same_cell(&cr[Column(c)], &pr[Column(c)]) {
+                    col_lo = col_lo.min(c);
+                    col_hi = col_hi.max(c + 1);
+                }
+            }
+        }
+    }
+    if diff_rows < 3 || col_hi <= col_lo {
+        return Vec::new();
+    }
+    let width = col_hi - col_lo;
+    // Must be a proper horizontal sub-region (split pane) wide enough to beat in-place.
+    if width < (cols / 4).max(8) || (col_lo == 0 && col_hi == cols) || width + 4 >= cols {
+        return Vec::new();
+    }
+    // Reject candidates where a wide glyph straddles `col_lo` or `col_hi` on any row
+    // in the scrolling span: physical DECSLRM + SU/SD would split and blank the half
+    // outside `left..right`, which `Viewport::shift_rows` does not track as dirty.
+    for r in diff_lo..diff_hi {
+        let cr = cur_row(r);
+        let pr = prev_row(r);
+        if col_lo > 0
+            && (cr[Column(col_lo)].flags.contains(Flags::WIDE_CHAR_SPACER)
+                || pr[Column(col_lo)].flags.contains(Flags::WIDE_CHAR_SPACER)
+                || cr[Column(col_lo - 1)].flags.contains(Flags::WIDE_CHAR)
+                || pr[Column(col_lo - 1)].flags.contains(Flags::WIDE_CHAR))
+        {
+            return Vec::new();
+        }
+        if col_hi < cols
+            && (cr[Column(col_hi)].flags.contains(Flags::WIDE_CHAR_SPACER)
+                || pr[Column(col_hi)].flags.contains(Flags::WIDE_CHAR_SPACER)
+                || cr[Column(col_hi - 1)].flags.contains(Flags::WIDE_CHAR)
+                || pr[Column(col_hi - 1)].flags.contains(Flags::WIDE_CHAR))
+        {
+            return Vec::new();
+        }
+    }
+    let ib = hash_row_range(blank_row, col_lo, col_hi);
+    let mut ic = vec![ib; rows];
+    let mut ip = vec![ib; rows];
+    for r in 0..rows {
+        if cur_hashes[r] == prev_hashes[r] {
+            if cur_hashes[r] != blank_hash {
+                let h = hash_row_range(cur_row(r), col_lo, col_hi);
+                ic[r] = h;
+                ip[r] = h;
+            }
+        } else {
+            if cur_hashes[r] != blank_hash {
+                ic[r] = hash_row_range(cur_row(r), col_lo, col_hi);
+            }
+            if prev_hashes[r] != blank_hash {
+                ip[r] = hash_row_range(prev_row(r), col_lo, col_hi);
+            }
+        }
+    }
+    find_scroll_in_range(&ic, &ip, Some(ib), diff_lo, diff_hi)
+        .map(|scroll| vec![SplitScrollMove { scroll, left: col_lo, right: col_hi }])
+        .unwrap_or_default()
+}
+
 impl std::hash::Hasher for RowHasher {
     fn finish(&self) -> u64 {
         self.0
@@ -758,6 +869,22 @@ struct Extra {
     kept_alt: Option<Grid<GridCell>>,
     /// Kitty keyboard stack depth of the primary and alternate screens.
     kitty_depth: [u16; 2],
+    /// Session-scoped stateful OSC side state (progress bar, CWD, palette, pointer, iTerm2).
+    side_state: SideState,
+    /// Position-anchored shell integration marks (`OSC 133` / `OSC 633`).
+    prompt_marks: PromptMarks,
+    /// Inline graphics store (Kitty Graphics, Sixel, iTerm2 inline images).
+    graphics: GraphicsStore,
+    /// Position-anchored Kitty text sizing spans (`OSC 66`).
+    sized_text: SizedTextSpans,
+    /// Primary-screen anchored extensions saved while on the alternate screen.
+    saved_primary_marks: Option<PromptMarks>,
+    saved_primary_sized: Option<SizedTextSpans>,
+    saved_primary_placements: Vec<crate::terminal_ext::ImagePlacement>,
+    /// Known cell pixel dimensions `(width, height)` for sizing graphics.
+    cell_px: (u16, u16),
+    /// Mirrors `Terminal::synchronized` so `Tracked::report_private_mode` can answer `?2026`.
+    synchronized_active: bool,
 }
 
 impl Extra {
@@ -773,26 +900,48 @@ impl Extra {
             kitty_used: false,
             kept_alt: None,
             kitty_depth: [0; 2],
+            side_state: SideState::default(),
+            prompt_marks: PromptMarks::default(),
+            graphics: GraphicsStore::default(),
+            sized_text: SizedTextSpans::default(),
+            saved_primary_marks: None,
+            saved_primary_sized: None,
+            saved_primary_placements: Vec::new(),
+            cell_px: (0, 0),
+            synchronized_active: false,
         }
     }
 }
 
-/// Reverse video, highlight mouse tracking, urxvt and SGR-pixel mouse.
-const KEPT_MODES: [u16; 4] = [5, 1001, 1015, 1016];
+/// Reverse video, highlight mouse, urxvt/SGR-pixel mouse, grapheme cluster width (2027),
+/// dark/light color scheme updates (2031), and in-band window resize notifications (2048).
+const KEPT_MODES: [u16; 7] = [5, 1001, 1015, 1016, 2027, 2031, 2048];
 
 /// Bytes kept from the parsers: a screen/tmux title string `ESC k … ST`,
-/// and the rest of a sequence longer than `MAX_SEQUENCE`. Both end at BEL
-/// or ST, and CAN or SUB cancels them as any string.
+/// extended strings (OSC, APC, DCS), and the rest of a sequence longer than
+/// its limit. All end at BEL/ST (or ST only for APC/DCS), and CAN/SUB cancels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Skip {
     Off,
-    /// An ESC at ground, held to see whether `k` follows.
+    /// An ESC at ground, held to see whether `k`, `]`, `_`, `P`, or `[` follows.
     Esc,
     In,
     InEsc,
+    /// Overflowed APC/DCS string: exits ONLY on ST (`ESC \`), CAN/SUB, or nested ESC.
+    InSt,
+    InStEsc,
     /// The tail of a CSI sequence longer than `MAX_SEQUENCE`; exits on a
     /// CSI final byte (`0x40..=0x7e`), CAN/SUB, or a nested ESC.
     InCsi,
+    /// Buffering an OSC string (`ESC ] ... BEL/ST`).
+    Osc,
+    OscEsc,
+    /// Buffering an APC string (`ESC _ ... ST`), e.g. Kitty Graphics.
+    Apc,
+    ApcEsc,
+    /// Buffering a DCS string (`ESC P ... ST`), e.g. Sixel, XTGETTCAP, tmux passthrough.
+    Dcs,
+    DcsEsc,
 }
 
 /// What one byte did in the probe parser.
@@ -897,6 +1046,10 @@ pub struct Terminal {
     /// `feed_to_ground`'s buffer, kept: a large allocation each feed cost
     /// more than the parsing in musl's allocator.
     pass: Vec<u8>,
+    /// Buffer for in-progress OSC / APC / DCS strings intercepted in `feed_observed`.
+    ext_buf: Vec<u8>,
+    /// Recursion guard for unwrapping nested `DCS tmux;` / `screen` passthrough.
+    ext_depth: u8,
 }
 
 impl Default for Terminal {
@@ -918,6 +1071,9 @@ pub(crate) struct DisplayModesKey {
     cursor_style: u8,
     tracking: u16,
     pixel_mouse: bool,
+    grapheme_2027: bool,
+    color_scheme_2031: bool,
+    inband_resize_2048: bool,
 }
 
 impl Terminal {
@@ -949,6 +1105,8 @@ impl Terminal {
             extra: Extra::new(rows),
             probe: Parser::new(),
             pass: Vec::new(),
+            ext_buf: Vec::new(),
+            ext_depth: 0,
             ground: true,
             in_sequence: false,
             after_esc: false,
@@ -977,6 +1135,9 @@ impl Terminal {
         self.hash_cache.get_mut().invalidate();
         self.extra.region = (0, usize::from(rows));
         self.extra.kept_alt = None;
+        self.extra.prompt_marks.on_resize(usize::from(rows), usize::from(cols));
+        self.extra.graphics.on_resize(usize::from(rows), usize::from(cols));
+        self.extra.sized_text.on_resize(usize::from(rows), usize::from(cols));
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -986,18 +1147,18 @@ impl Terminal {
     /// Feeds `bytes` and returns how many of them end at a point where no
     /// escape sequence or UTF-8 character is half done.
     pub fn feed_to_ground(&mut self, bytes: &[u8]) -> usize {
-        self.feed_observed(bytes, |_, _| {})
+        self.feed_observed(bytes, &mut |_, _| {})
     }
 
     /// Side effects see the same bounded, cancelled sequences as the grid
     /// parser, so an unfinished OSC cannot grow a separate parser forever.
     pub(crate) fn feed_with_effects(&mut self, bytes: &[u8], parser: &mut Parser, effects: &mut Effects) -> usize {
-        self.feed_observed(bytes, |chunk, cancel| {
+        self.feed_observed(bytes, &mut |chunk, cancel| {
             if cancel { *parser = Parser::new(); } else { parser.advance(effects, chunk); }
         })
     }
 
-    fn feed_observed(&mut self, bytes: &[u8], mut observe: impl FnMut(&[u8], bool)) -> usize {
+    fn feed_observed(&mut self, bytes: &[u8], observe: &mut dyn FnMut(&[u8], bool)) -> usize {
         let mut cut = 0;
         let mut index = 0;
         // Zero-copy fast path: when starting at ground with no skipped sequence,
@@ -1088,6 +1249,28 @@ impl Terminal {
                     index += 1;
                     continue;
                 }
+                // Intercept OSC (`ESC ]`), APC (`ESC _`), and DCS (`ESC P`) so
+                // stateful OSCs, anchored marks/text-sizing, inline graphics,
+                // large OSC 52, and DCS queries/passthrough are handled cleanly
+                // with exact cursor coordinates and dedicated size bounds.
+                Skip::Esc if byte == b']' => {
+                    self.ext_buf.clear();
+                    self.skip = Skip::Osc;
+                    index += 1;
+                    continue;
+                }
+                Skip::Esc if byte == b'_' => {
+                    self.ext_buf.clear();
+                    self.skip = Skip::Apc;
+                    index += 1;
+                    continue;
+                }
+                Skip::Esc if byte == b'P' => {
+                    self.ext_buf.clear();
+                    self.skip = Skip::Dcs;
+                    index += 1;
+                    continue;
+                }
                 // ESC ESC: the second restarts the sequence and the first
                 // does nothing, so only the second is held.
                 Skip::Esc if byte == 0x1b => {
@@ -1120,13 +1303,249 @@ impl Terminal {
                     self.step(0x1b, &mut pass);
                     self.step(byte, &mut pass);
                 }
+                Skip::Osc | Skip::OscEsc => {
+                    if matches!(byte, 0x18 | 0x1a) {
+                        self.ext_buf.clear();
+                        self.skip = Skip::Off;
+                        self.ground = true;
+                        self.in_sequence = false;
+                        self.run = 0;
+                        cut = index + 1;
+                        index += 1;
+                        continue;
+                    }
+                    let done = (self.skip == Skip::Osc && byte == 0x07)
+                        || (self.skip == Skip::OscEsc && byte == b'\\');
+                    if done {
+                        let bell = byte == 0x07;
+                        let body = std::mem::take(&mut self.ext_buf);
+                        self.skip = Skip::Off;
+                        self.ground = true;
+                        self.in_sequence = false;
+                        self.run = 0;
+                        self.dispatch_ext_osc(&body, bell, &mut pass, observe);
+                        self.ext_buf = body;
+                        self.ext_buf.clear();
+                        if self.ext_buf.capacity() > MAX_SEQUENCE {
+                            self.ext_buf.shrink_to(0);
+                        }
+                        cut = index + 1;
+                        index += 1;
+                        continue;
+                    }
+                    if self.skip == Skip::OscEsc {
+                        if byte == 0x1b {
+                            // Second ESC aborts the unfinished OSC and starts a fresh ESC sequence.
+                            self.ext_buf.clear();
+                            self.skip = Skip::Esc;
+                            self.ground = false;
+                            self.run = 0;
+                            index += 1;
+                            continue;
+                        }
+                        // ESC followed by non-`\` aborts unfinished OSC and begins a new ESC sequence.
+                        self.ext_buf.clear();
+                        self.skip = Skip::Esc;
+                        self.ground = false;
+                        self.run = 0;
+                        continue;
+                    }
+                    if byte == 0x1b {
+                        self.skip = Skip::OscEsc;
+                        index += 1;
+                        continue;
+                    }
+                    let limit = if self.ext_buf.starts_with(b"1337;File=") {
+                        MAX_IMAGE_BYTES
+                    } else if self.ext_buf.starts_with(b"52;") {
+                        MAX_OSC52_BYTES
+                    } else {
+                        MAX_SEQUENCE
+                    };
+                    if self.ext_buf.len() >= limit {
+                        self.ext_buf.clear();
+                        self.ext_buf.shrink_to(0);
+                        self.skip = Skip::In;
+                        self.ground = false;
+                        self.run = 0;
+                        index += 1;
+                        continue;
+                    }
+                    self.ext_buf.push(byte);
+                    index += 1;
+                    continue;
+                }
+                Skip::Apc | Skip::ApcEsc => {
+                    if matches!(byte, 0x18 | 0x1a) {
+                        self.ext_buf.clear();
+                        self.skip = Skip::Off;
+                        self.ground = true;
+                        self.in_sequence = false;
+                        self.run = 0;
+                        cut = index + 1;
+                        index += 1;
+                        continue;
+                    }
+                    if self.skip == Skip::ApcEsc && byte == b'\\' {
+                        let body = std::mem::take(&mut self.ext_buf);
+                        self.skip = Skip::Off;
+                        self.ground = true;
+                        self.in_sequence = false;
+                        self.run = 0;
+                        self.dispatch_ext_apc(&body, &mut pass, observe);
+                        self.ext_buf = body;
+                        self.ext_buf.clear();
+                        if self.ext_buf.capacity() > MAX_SEQUENCE {
+                            self.ext_buf.shrink_to(0);
+                        }
+                        cut = index + 1;
+                        index += 1;
+                        continue;
+                    }
+                    if self.skip == Skip::ApcEsc {
+                        if byte == 0x1b {
+                            self.ext_buf.clear();
+                            self.skip = Skip::Esc;
+                            self.ground = false;
+                            self.run = 0;
+                            index += 1;
+                            continue;
+                        }
+                        self.ext_buf.clear();
+                        self.skip = Skip::Esc;
+                        self.ground = false;
+                        self.run = 0;
+                        continue;
+                    }
+                    if byte == 0x1b {
+                        self.skip = Skip::ApcEsc;
+                        index += 1;
+                        continue;
+                    }
+                    if self.ext_buf.len() >= MAX_IMAGE_BYTES {
+                        self.ext_buf.clear();
+                        self.ext_buf.shrink_to(0);
+                        self.skip = Skip::InSt;
+                        self.ground = false;
+                        self.run = 0;
+                        index += 1;
+                        continue;
+                    }
+                    self.ext_buf.push(byte);
+                    index += 1;
+                    continue;
+                }
+                Skip::Dcs | Skip::DcsEsc => {
+                    if matches!(byte, 0x18 | 0x1a) {
+                        self.ext_buf.clear();
+                        self.skip = Skip::Off;
+                        self.ground = true;
+                        self.in_sequence = false;
+                        self.run = 0;
+                        cut = index + 1;
+                        index += 1;
+                        continue;
+                    }
+                    if self.skip == Skip::DcsEsc && byte == b'\\' {
+                        let body = std::mem::take(&mut self.ext_buf);
+                        self.skip = Skip::Off;
+                        self.ground = true;
+                        self.in_sequence = false;
+                        self.run = 0;
+                        self.dispatch_ext_dcs(&body, &mut pass, observe);
+                        self.ext_buf = body;
+                        self.ext_buf.clear();
+                        if self.ext_buf.capacity() > MAX_SEQUENCE {
+                            self.ext_buf.shrink_to(0);
+                        }
+                        cut = index + 1;
+                        index += 1;
+                        continue;
+                    }
+                    if self.skip == Skip::DcsEsc {
+                        if byte == 0x1b {
+                            // Inside tmux (`DCS tmux;...`) or GNU screen (`DCS \x1b\x1b...`)
+                            // passthrough, every inner ESC is escaped as `\x1b\x1b`.
+                            // Keep the escaped pair intact so `unwrap_mux_dcs` can unescape it
+                            // (including inner ST `\x1b\x1b\\` before the outer ST `\x1b\\`).
+                            if self.ext_buf.is_empty()
+                                || self.ext_buf.starts_with(b"tmux;")
+                                || self.ext_buf.starts_with(b"\x1b\x1b")
+                            {
+                                if self.ext_buf.len() + 2 > MAX_IMAGE_BYTES {
+                                    self.ext_buf.clear();
+                                    self.ext_buf.shrink_to(0);
+                                    self.skip = Skip::InSt;
+                                    self.ground = false;
+                                    self.run = 0;
+                                } else {
+                                    self.ext_buf.push(0x1b);
+                                    self.ext_buf.push(0x1b);
+                                    self.skip = Skip::Dcs;
+                                }
+                            } else {
+                                // Non-mux DCS followed by double ESC aborts and starts a fresh ESC.
+                                self.ext_buf.clear();
+                                self.skip = Skip::Esc;
+                                self.ground = false;
+                                self.run = 0;
+                            }
+                            index += 1;
+                            continue;
+                        }
+                        self.ext_buf.clear();
+                        self.skip = Skip::Esc;
+                        self.ground = false;
+                        self.run = 0;
+                        continue;
+                    }
+                    if byte == 0x1b {
+                        self.skip = Skip::DcsEsc;
+                        index += 1;
+                        continue;
+                    }
+                    if self.ext_buf.len() >= MAX_IMAGE_BYTES {
+                        self.ext_buf.clear();
+                        self.ext_buf.shrink_to(0);
+                        self.skip = Skip::InSt;
+                        self.ground = false;
+                        self.run = 0;
+                        index += 1;
+                        continue;
+                    }
+                    self.ext_buf.push(byte);
+                    index += 1;
+                    continue;
+                }
                 Skip::In | Skip::InEsc if matches!(byte, 0x07 | 0x18 | 0x1a) || (self.skip == Skip::InEsc && byte == b'\\') => {
                     self.skip = Skip::Off;
                     self.ground = true;
                     self.in_sequence = false;
                 }
+                Skip::InEsc if byte != 0x1b => {
+                    self.skip = Skip::Esc;
+                    self.ground = false;
+                    self.run = 0;
+                    continue;
+                }
                 Skip::In | Skip::InEsc => {
                     self.skip = if byte == 0x1b { Skip::InEsc } else { Skip::In };
+                    index += 1;
+                    continue;
+                }
+                Skip::InSt | Skip::InStEsc if matches!(byte, 0x18 | 0x1a) || (self.skip == Skip::InStEsc && byte == b'\\') => {
+                    self.skip = Skip::Off;
+                    self.ground = true;
+                    self.in_sequence = false;
+                }
+                Skip::InStEsc if byte != 0x1b => {
+                    self.skip = Skip::Esc;
+                    self.ground = false;
+                    self.run = 0;
+                    continue;
+                }
+                Skip::InSt | Skip::InStEsc => {
+                    self.skip = if byte == 0x1b { Skip::InStEsc } else { Skip::InSt };
                     index += 1;
                     continue;
                 }
@@ -1173,10 +1592,11 @@ impl Terminal {
                 self.probe_soft_reset = false;
                 observe(&pass, false);
                 self.flush(&mut pass);
-                let mut handler = Tracked {
-                    term: self.term.get_mut(),
-                    extra: &mut self.extra,
-                };
+                let mut handler = Tracked::<true>::new(
+                    self.term.get_mut(),
+                    &mut self.extra,
+                    &self.events,
+                );
                 handler.soft_reset();
             }
             index += 1;
@@ -1190,16 +1610,198 @@ impl Terminal {
         cut
     }
 
-    fn flush_slice(&mut self, bytes: &[u8]) {
-        let mut handler = Tracked {
-            term: self.term.get_mut(),
-            extra: &mut self.extra,
+    fn dispatch_ext_osc(
+        &mut self,
+        body: &[u8],
+        bell: bool,
+        pass: &mut Vec<u8>,
+        observe: &mut dyn FnMut(&[u8], bool),
+    ) {
+        // Large iTerm2 inline image (`OSC 1337;File=...`)
+        if let Some(file_rest) = body.strip_prefix(b"1337;").filter(|r| r.starts_with(b"File=")) {
+            observe(pass, false);
+            self.flush(pass);
+            let cursor = self.cursor();
+            let screen = (usize::from(self.size.0), usize::from(self.size.1));
+            let cell_px = self.extra.cell_px;
+            let eff = self.extra.graphics.handle_iterm2_osc(file_rest, cursor, screen, cell_px);
+            self.apply_graphic_cursor(eff.cursor_advance);
+            return;
+        }
+        // Position-anchored shell integration (`OSC 133` / `OSC 633`)
+        if let Some((osc_num, rest)) = body
+            .strip_prefix(b"133;")
+            .map(|r| (133u16, r))
+            .or_else(|| body.strip_prefix(b"633;").map(|r| (633u16, r)))
+        {
+            observe(pass, false);
+            self.flush(pass);
+            let cursor = self.cursor();
+            self.extra.prompt_marks.record(cursor.0, cursor.1, osc_num, rest);
+            return;
+        }
+        // Position-anchored Kitty text sizing (`OSC 66;<meta>;<text>`)
+        if let Some(rest) = body.strip_prefix(b"66;") {
+            observe(pass, false);
+            self.flush(pass);
+            if let Some(sep) = rest.iter().position(|&b| b == b';') {
+                let cursor = self.cursor();
+                let advance = self.extra.sized_text.record(cursor.0, cursor.1, &rest[..sep], &rest[sep + 1..]);
+                if advance > 0 {
+                    let cols = usize::from(self.size.0);
+                    let next_col = (cursor.1 + advance).min(cols.saturating_sub(1));
+                    self.term.get_mut().goto(cursor.0 as i32, next_col);
+                }
+            }
+            return;
+        }
+        // Large OSC 52 clipboard payload: forward verbatim to observer (bypassing alacritty's 256 KiB cap)
+        if body.starts_with(b"52;") && body.len() > MAX_SEQUENCE {
+            observe(pass, false);
+            self.flush(pass);
+            let mut full = Vec::with_capacity(body.len() + 4);
+            full.extend_from_slice(b"\x1b]");
+            full.extend_from_slice(body);
+            full.extend_from_slice(if bell { b"\x07" } else { b"\x1b\\" });
+            observe(&full, false);
+            return;
+        }
+        // Standard & stateful OSCs (`<= MAX_SEQUENCE`)
+        let params: Vec<&[u8]> = body.split(|&b| b == b';').collect();
+        let route = self.extra.side_state.apply_osc(&params);
+        let mut full = Vec::with_capacity(body.len() + 4);
+        full.extend_from_slice(b"\x1b]");
+        full.extend_from_slice(body);
+        full.extend_from_slice(if bell { b"\x07" } else { b"\x1b\\" });
+        match route {
+            OscRoute::State => {
+                // Keep alacritty's internal palette synced for OSC 4/10/11/12/104/110/111/112,
+                // while SideState owns emission/restore/reset (never duplicated in Effects::bytes).
+                if matches!(params.first().copied(), Some(b"4" | b"10" | b"11" | b"12" | b"104" | b"110" | b"111" | b"112")) {
+                    observe(pass, false);
+                    self.flush(pass);
+                    self.flush_slice(&full);
+                }
+            }
+            OscRoute::Query | OscRoute::PassThrough | OscRoute::Anchored => {
+                pass.extend_from_slice(&full);
+            }
+        }
+    }
+
+    fn dispatch_ext_apc(
+        &mut self,
+        body: &[u8],
+        pass: &mut Vec<u8>,
+        observe: &mut dyn FnMut(&[u8], bool),
+    ) {
+        if let Some(kitty_body) = body.strip_prefix(b"G") {
+            observe(pass, false);
+            self.flush(pass);
+            let cursor = self.cursor();
+            let screen = (usize::from(self.size.0), usize::from(self.size.1));
+            let cell_px = self.extra.cell_px;
+            let eff = self.extra.graphics.handle_kitty_apc(kitty_body, cursor, screen, cell_px);
+            self.apply_graphic_cursor(eff.cursor_advance);
+        }
+    }
+
+    fn dispatch_ext_dcs(
+        &mut self,
+        body: &[u8],
+        pass: &mut Vec<u8>,
+        observe: &mut dyn FnMut(&[u8], bool),
+    ) {
+        // Nested multiplexer passthrough (`DCS tmux;...` or GNU `screen` `DCS \x1b\x1b...`)
+        if self.ext_depth < 2 {
+            if let Some(inner) = terminal_ext::unwrap_mux_dcs(body) {
+                observe(pass, false);
+                self.flush(pass);
+                self.ext_depth += 1;
+                self.feed_observed(&inner, observe);
+                self.ext_depth -= 1;
+                // An unterminated sequence inside a complete outer DCS must not
+                // poison the outer parser's ground/skip invariants.
+                if !self.ground || self.skip != Skip::Off {
+                    self.skip = Skip::Off;
+                    self.ground = true;
+                    self.in_sequence = false;
+                    self.seq_is_csi = false;
+                    self.after_esc = false;
+                    self.run = 0;
+                    self.ext_buf.clear();
+                    self.probe = Parser::new();
+                    self.parser = Processor::new();
+                    observe(&[], true);
+                }
+                return;
+            }
+        }
+        // Sixel graphics (`DCS [params] q <sixel> ST`)
+        if terminal_ext::is_sixel_dcs(body) {
+            observe(pass, false);
+            self.flush(pass);
+            let mut full = Vec::with_capacity(body.len() + 4);
+            full.extend_from_slice(b"\x1bP");
+            full.extend_from_slice(body);
+            full.extend_from_slice(b"\x1b\\");
+            let cursor = self.cursor();
+            let screen = (usize::from(self.size.0), usize::from(self.size.1));
+            let cell_px = self.extra.cell_px;
+            let eff = self.extra.graphics.handle_sixel_dcs(&full, cursor, screen, cell_px);
+            self.apply_graphic_cursor(eff.cursor_advance);
+            return;
+        }
+        // Capability queries (`XTGETTCAP` `+q...`, `DECRQSS` `$q...`): forward via Effects
+        if body.len() <= MAX_DCS_EFFECT {
+            let mut full = Vec::with_capacity(body.len() + 4);
+            full.extend_from_slice(b"\x1bP");
+            full.extend_from_slice(body);
+            full.extend_from_slice(b"\x1b\\");
+            observe(pass, false);
+            self.flush(pass);
+            observe(&full, false);
+        }
+    }
+
+    fn apply_graphic_cursor(&mut self, advance: Option<(usize, usize)>) {
+        let Some((down, col)) = advance else {
+            return;
         };
-        self.parser.advance(&mut handler, bytes);
-        // Synchronized output is the user's terminal's to hold; this copy
-        // applies everything at once.
-        if self.parser.sync_timeout().sync_timeout().is_some() {
-            self.parser.stop_sync(&mut handler);
+        let rows = usize::from(self.size.1).max(1);
+        let cols = usize::from(self.size.0).max(1);
+        let cur = self.cursor();
+        let target_row = cur.0 + down;
+        if target_row >= rows {
+            let scroll = (target_row + 1 - rows).min(rows);
+            let mut handler = Tracked::<true>::new(self.term.get_mut(), &mut self.extra, &self.events);
+            handler.scroll_up(scroll);
+        }
+        let next_row = target_row.min(rows - 1);
+        let next_col = col.min(cols - 1);
+        self.term.get_mut().goto(next_row as i32, next_col);
+    }
+
+    fn flush_slice(&mut self, bytes: &[u8]) {
+        let has_ext = !self.extra.graphics.placements_empty()
+            || !self.extra.sized_text.is_empty()
+            || !self.extra.prompt_marks.visible.is_empty()
+            || !self.extra.prompt_marks.history.is_empty()
+            || self.extra.saved_primary_marks.is_some()
+            || !self.extra.saved_primary_placements.is_empty()
+            || self.extra.saved_primary_sized.is_some();
+        if has_ext {
+            let mut handler = Tracked::<true>::new(self.term.get_mut(), &mut self.extra, &self.events);
+            self.parser.advance(&mut handler, bytes);
+            if self.parser.sync_timeout().sync_timeout().is_some() {
+                self.parser.stop_sync(&mut handler);
+            }
+        } else {
+            let mut handler = Tracked::<false>::new(self.term.get_mut(), &mut self.extra, &self.events);
+            self.parser.advance(&mut handler, bytes);
+            if self.parser.sync_timeout().sync_timeout().is_some() {
+                self.parser.stop_sync(&mut handler);
+            }
         }
     }
 
@@ -1227,6 +1829,7 @@ impl Terminal {
             self.probe_soft_reset |= probe.soft_reset;
             if let Some(sync) = probe.sync {
                 self.synchronized = sync;
+                self.extra.synchronized_active = sync;
             }
         } else {
             // C0/DEL executed in Escape state do not leave Escape state in VT500/VTE.
@@ -1256,7 +1859,7 @@ impl Terminal {
 
     /// A local terminal host answers queries itself instead of asking the
     /// physical terminal, whose cursor can temporarily point at an overlay.
-    pub(crate) fn capture_events(&mut self) {
+    pub fn capture_events(&mut self) {
         *self.events.captured.lock().unwrap() = Some(Vec::new());
     }
 
@@ -1264,7 +1867,7 @@ impl Terminal {
         *self.events.captured.lock().unwrap() = None;
     }
 
-    pub(crate) fn take_events(&self) -> Vec<Event> {
+    pub fn take_events(&self) -> Vec<Event> {
         self.events.captured.lock().unwrap().as_mut().map(std::mem::take).unwrap_or_default()
     }
 
@@ -1290,7 +1893,7 @@ impl Terminal {
         self.kept.clear();
     }
 
-    pub(crate) fn scroll_display(&mut self, lines: i32) {
+    pub fn scroll_display(&mut self, lines: i32) {
         if lines > 0 { self.restore_history(); }
         self.term.get_mut().scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
     }
@@ -1309,6 +1912,130 @@ impl Terminal {
 
     pub(crate) fn pixel_mouse(&self) -> bool {
         self.extra.modes.contains(&1016)
+    }
+
+    pub fn side_state(&self) -> &SideState {
+        &self.extra.side_state
+    }
+
+    pub fn prompt_marks(&self) -> &PromptMarks {
+        &self.extra.prompt_marks
+    }
+
+    pub fn graphics(&self) -> &GraphicsStore {
+        &self.extra.graphics
+    }
+
+    pub fn graphics_mut(&mut self) -> &mut GraphicsStore {
+        &mut self.extra.graphics
+    }
+
+    pub fn sized_text(&self) -> &SizedTextSpans {
+        &self.extra.sized_text
+    }
+
+    pub fn set_cell_px(&mut self, cell_px: (u16, u16)) {
+        self.extra.cell_px = cell_px;
+    }
+
+    pub fn mode_enabled(&self, mode: u16) -> bool {
+        self.extra.modes.contains(&mode)
+    }
+
+    pub fn has_pending_extensions(&self, emitted_marks: u64, emitted_sized: u64) -> bool {
+        self.extra.graphics.has_pending()
+            || self.extra.prompt_marks.latest_seq() > emitted_marks
+            || self.extra.sized_text.spans.iter().any(|s| s.seq_id > emitted_sized)
+    }
+
+    /// Emits extension deltas (side-state diff, anchored prompt marks, anchored
+    /// OSC 66 spans, and inline graphics). When `restore_graphics` is true (e.g.
+    /// initial frame or after `ED`), queued image transmits/placements are
+    /// replaced by a single `emit_restore` while preserving one-shot effects
+    /// (`a=q`, `a=d`, non-inline downloads).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_incremental_extensions(
+        &mut self,
+        prev_side: &SideState,
+        emitted_marks: &mut u64,
+        emitted_sized: &mut u64,
+        full_marks: bool,
+        full_sized: bool,
+        restore_graphics: bool,
+        out: &mut Vec<u8>,
+    ) {
+        self.extra.side_state.emit_diff(prev_side, out);
+        self.extra.prompt_marks.emit_anchored(
+            self.display_offset(),
+            usize::from(self.size.1),
+            emitted_marks,
+            full_marks,
+            out,
+        );
+        self.extra.sized_text.emit_anchored(emitted_sized, full_sized, out);
+        if restore_graphics {
+            self.extra.graphics.drain_pending_effects_only(out);
+            self.extra.graphics.emit_restore(out);
+        } else {
+            self.extra.graphics.drain_pending(out);
+        }
+    }
+
+    /// Returns a sequence that temporarily resets Origin Mode and DECSTBM so
+    /// absolute `CUP` moves in anchored extensions land on exact screen rows,
+    /// paired with a suffix that restores them if active.
+    pub(crate) fn anchored_origin_wrap(&self) -> (Vec<u8>, Vec<u8>) {
+        let rows = usize::from(self.size.1);
+        let (top, bottom) = self.extra.region;
+        let has_region = top != 0 || bottom != rows;
+        let has_origin = self.origin_mode();
+        if !has_region && !has_origin {
+            return (Vec::new(), Vec::new());
+        }
+        let prefix = b"\x1b[?6l\x1b[r".to_vec();
+        let mut suffix = String::new();
+        if has_region {
+            let _ = write!(suffix, "\x1b[{};{}r", top + 1, bottom);
+        }
+        if has_origin {
+            suffix.push_str("\x1b[?6h");
+        }
+        (prefix, suffix.into_bytes())
+    }
+
+    pub fn save_ext_state(&self, w: &mut Writer) {
+        self.extra.side_state.save(w);
+        self.extra.prompt_marks.save(w);
+        self.extra.graphics.save(w, &self.extra.saved_primary_placements);
+        self.extra.sized_text.save(w);
+        w.u8(u8::from(self.extra.saved_primary_marks.is_some()));
+        if let Some(marks) = &self.extra.saved_primary_marks {
+            marks.save(w);
+        }
+        w.u8(u8::from(self.extra.saved_primary_sized.is_some()));
+        if let Some(sized) = &self.extra.saved_primary_sized {
+            sized.save(w);
+        }
+        GraphicsStore::save_placements(&self.extra.saved_primary_placements, w);
+    }
+
+    pub fn load_ext_state(&mut self, r: &mut Reader<'_>) -> Option<()> {
+        self.extra.side_state = SideState::load(r)?;
+        self.extra.prompt_marks = PromptMarks::load(r)?;
+        self.extra.graphics = GraphicsStore::load(r)?;
+        self.extra.sized_text = SizedTextSpans::load(r)?;
+        self.extra.saved_primary_marks = match r.u8()? {
+            0 => None,
+            1 => Some(PromptMarks::load(r)?),
+            _ => return None,
+        };
+        self.extra.saved_primary_sized = match r.u8()? {
+            0 => None,
+            1 => Some(SizedTextSpans::load(r)?),
+            _ => return None,
+        };
+        self.extra.saved_primary_placements = GraphicsStore::load_placements(r)?;
+        Some(())
     }
 
     pub(crate) fn application_cursor(&self) -> bool {
@@ -1514,25 +2241,38 @@ impl Terminal {
     }
 
     /// Copy-mode screen without transferring any history to the client.
-    pub(crate) fn render_view(&self) -> Vec<u8> {
+    pub fn render_view(&self) -> Vec<u8> {
         let mut out = String::from("\x18\x1b[?2026h\x1b]8;;\x1b\\\x1b[0m\x1b(B\x0f\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?1049l\x1b[H\x1b[2J");
         for (row, bytes) in self.display_rows().iter().enumerate() {
             let _ = write!(out, "\x1b[{};1H", row + 1);
             out.push_str(&String::from_utf8_lossy(bytes));
         }
         self.render_modes(&mut out);
+        let mut ext_bytes = Vec::new();
+        self.extra.side_state.emit_restore(&mut ext_bytes);
+        let mut dummy_marks = 0u64;
+        self.extra.prompt_marks.emit_anchored(
+            self.display_offset(),
+            usize::from(self.size.1),
+            &mut dummy_marks,
+            true,
+            &mut ext_bytes,
+        );
+        out.push_str(&String::from_utf8_lossy(&ext_bytes));
         out.push_str("\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?25l\x1b]2;\x07\x1b[?2026l");
         out.into_bytes()
     }
 
-    pub(crate) fn display_modes_key(&self, pixel_mouse: bool) -> DisplayModesKey {
+    pub(crate) fn display_modes_key(&self, pixel_mouse: bool, server_scroll: bool) -> DisplayModesKey {
         let mode = self.mode();
         let tracking = if mode.contains(TermMode::MOUSE_MOTION) {
             1003
         } else if mode.contains(TermMode::MOUSE_DRAG) {
             1002
-        } else {
+        } else if server_scroll || self.mouse_mode() {
             1000
+        } else {
+            0
         };
         DisplayModesKey {
             app_cursor: mode.contains(TermMode::APP_CURSOR),
@@ -1543,13 +2283,19 @@ impl Terminal {
             modify_other_keys: self.extra.modify_other_keys,
             cursor_style: self.extra.cursor_style,
             tracking,
-            pixel_mouse,
+            pixel_mouse: tracking != 0 && pixel_mouse,
+            grapheme_2027: self.extra.modes.contains(&2027),
+            color_scheme_2031: self.extra.modes.contains(&2031),
+            inband_resize_2048: false,
         }
     }
 
     /// Input modes for a physical terminal owned by the client. Drawing is
     /// absolute and never inherits the program's origin/insert/wrap modes.
-    pub(crate) fn display_modes(&self, pixel_mouse: bool) -> Vec<u8> {
+    /// Mode `2048` is intentionally handled by `Viewport` directly (using
+    /// `CSI 16t` cell pixel dimensions) rather than enabled on the physical
+    /// terminal, preventing duplicate `CSI 48 t` reports.
+    pub(crate) fn display_modes(&self, pixel_mouse: bool, server_scroll: bool) -> Vec<u8> {
         let mut out = String::new();
         let mode = self.mode();
         for (flag, number) in [
@@ -1559,17 +2305,34 @@ impl Terminal {
         ] {
             let _ = write!(out, "\x1b[?{number}{}", if mode.contains(flag) { 'h' } else { 'l' });
         }
+        for number in [2027u16, 2031] {
+            let _ = write!(
+                out,
+                "\x1b[?{number}{}",
+                if self.extra.modes.contains(&number) { 'h' } else { 'l' }
+            );
+        }
         out.push_str(if mode.contains(TermMode::APP_KEYPAD) { "\x1b=" } else { "\x1b>" });
         let _ = write!(out, "\x1b[={}u\x1b[>4;{}m\x1b[{} q", self.kitty_flags(), self.extra.modify_other_keys.unwrap_or(0), self.extra.cursor_style);
         // SGR coordinates match the full application screen. Tracking lets
-        // the client catch wheel events even when the shell uses no mouse.
+        // the client catch wheel events in server-scroll mode; in passthrough
+        // (`--tmux --inspect`) mouse stays off unless tmux itself requested it.
         out.push_str("\x1b[?1000l\x1b[?1002l\x1b[?1003l");
-        let tracking = if mode.contains(TermMode::MOUSE_MOTION) { 1003 } else if mode.contains(TermMode::MOUSE_DRAG) { 1002 } else { 1000 };
-        let _ = write!(out, "\x1b[?{tracking}h");
+        let tracking = if mode.contains(TermMode::MOUSE_MOTION) {
+            1003
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            1002
+        } else if server_scroll || self.mouse_mode() {
+            1000
+        } else {
+            0
+        };
         // Ghostty resets to X10 when ANY encoding is disabled. Reset the
         // alternatives first, then enable the chosen encoding last.
         out.push_str("\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1007l");
-        let _ = write!(out, "\x1b[?{}h", if pixel_mouse { 1016 } else { 1006 });
+        if tracking != 0 {
+            let _ = write!(out, "\x1b[?{tracking}h\x1b[?{}h", if pixel_mouse { 1016 } else { 1006 });
+        }
         out.into_bytes()
     }
 
@@ -1704,8 +2467,20 @@ impl Terminal {
 
     /// The whole state as bytes for a fresh terminal of the same size: up
     /// to `scrollback` lines of history, the primary screen, the alternate
-    /// screen if in use, the scroll region, the modes and the cursor.
+    /// screen if in use, anchored extensions, the scroll region, the modes
+    /// and the cursor.
     pub fn render(&self, scrollback: usize) -> Vec<u8> {
+        self.render_inner(scrollback, true)
+    }
+
+    /// Like [`render`], but omits extension restore payloads for `RSHUP5` live
+    /// handoff where `save_ext_state` serializes them directly without doubling
+    /// graphics memory in the handoff blob.
+    pub(crate) fn render_for_handoff(&self, scrollback: usize) -> Vec<u8> {
+        self.render_inner(scrollback, false)
+    }
+
+    fn render_inner(&self, scrollback: usize, include_ext: bool) -> Vec<u8> {
         let mut out = String::new();
         out.push_str("\x18\x1b[?2026h\x1b]8;;\x1b\\\x1b[0m\x1b(B\x0f\x1b[r\x1b[?6l\x1b[?7h\x1b[4l\x1b[?1049l\x1b[H\x1b[2J");
         let flags = KeyboardModes::from_bits_truncate(self.kitty_flags());
@@ -1751,14 +2526,31 @@ impl Terminal {
             }
             rows
         };
+        let mut out_bytes = out.into_bytes();
+        // Emit anchored extensions BEFORE restoring scroll region & Origin Mode (`?6h`)
+        // so absolute `CUP` coordinates always land on exact screen rows.
+        if include_ext {
+            self.extra.side_state.emit_restore(&mut out_bytes);
+            let mut dummy_marks = 0u64;
+            self.extra
+                .prompt_marks
+                .emit_anchored(0, rows, &mut dummy_marks, true, &mut out_bytes);
+            let mut dummy_sized = 0u64;
+            self.extra
+                .sized_text
+                .emit_anchored(&mut dummy_sized, true, &mut out_bytes);
+            self.extra.graphics.emit_restore(&mut out_bytes);
+        }
+        let mut tail = String::new();
         let (top, bottom) = self.extra.region;
         if top != 0 || bottom != rows {
-            let _ = write!(out, "\x1b[{};{}r", top + 1, bottom);
+            let _ = write!(tail, "\x1b[{};{}r", top + 1, bottom);
         }
-        self.render_modes(&mut out);
-        out.push_str(&String::from_utf8_lossy(&self.cursor_sequence()));
-        out.push_str("\x1b[?2026l");
-        out.into_bytes()
+        self.render_modes(&mut tail);
+        out_bytes.extend_from_slice(tail.as_bytes());
+        out_bytes.extend_from_slice(&self.cursor_sequence());
+        out_bytes.extend_from_slice(b"\x1b[?2026l");
+        out_bytes
     }
 
     fn render_modes(&self, out: &mut String) {
@@ -2345,14 +3137,17 @@ impl Terminal {
     /// Bytes that turn off every mode the program enabled, used when the
     /// client hands its tty back to the local shell.
     pub fn reset_sequence(&self) -> Vec<u8> {
-        format_reset_sequence(
+        let mut out = format_reset_sequence(
             self.mode(),
             &self.extra.modes,
             self.extra.alternate_scroll,
             self.extra.kitty_used,
             self.extra.modify_other_keys.is_some(),
             self.extra.cursor_style,
-        )
+        );
+        self.extra.side_state.emit_reset(&mut out);
+        self.extra.graphics.emit_reset(&mut out);
+        out
     }
 }
 
@@ -2378,6 +3173,11 @@ pub(crate) struct ScreenSnapshot {
     cursor_style: u8,
     title: String,
     at_ground: bool,
+    pub(crate) side_state: SideState,
+    pub(crate) emitted_marks: u64,
+    pub(crate) emitted_sized: u64,
+    pub(crate) display_offset: usize,
+    kitty_graphics_used: bool,
     #[cfg(debug_assertions)]
     oracle: Option<Terminal>,
 }
@@ -2430,6 +3230,11 @@ impl ScreenSnapshot {
             cursor_style: term.extra.cursor_style,
             title: term.title().chars().take(1024).collect(),
             at_ground: term.at_ground(),
+            side_state: term.extra.side_state.clone(),
+            emitted_marks: term.extra.prompt_marks.latest_seq(),
+            emitted_sized: term.extra.sized_text.spans.iter().map(|s| s.seq_id).max().unwrap_or(0),
+            display_offset: 0,
+            kitty_graphics_used: term.extra.graphics.kitty_used(),
             #[cfg(debug_assertions)]
             oracle,
         }
@@ -2470,6 +3275,11 @@ impl ScreenSnapshot {
             cursor_style: term.extra.cursor_style,
             title: String::new(),
             at_ground: true,
+            side_state: term.extra.side_state.clone(),
+            emitted_marks: term.extra.prompt_marks.latest_seq(),
+            emitted_sized: term.extra.sized_text.spans.iter().map(|s| s.seq_id).max().unwrap_or(0),
+            display_offset: term.display_offset(),
+            kitty_graphics_used: term.extra.graphics.kitty_used(),
             #[cfg(debug_assertions)]
             oracle,
         }
@@ -2511,6 +3321,9 @@ impl ScreenSnapshot {
         self.title.clear();
         self.title.extend(term.title().chars().take(1024));
         self.at_ground = term.at_ground();
+        self.side_state.clone_from(&term.extra.side_state);
+        self.display_offset = 0;
+        self.kitty_graphics_used = term.extra.graphics.kitty_used();
     }
 
     /// Updates this snapshot in place from `term`'s current display view
@@ -2538,6 +3351,9 @@ impl ScreenSnapshot {
         self.cursor_style = term.extra.cursor_style;
         self.title.clear();
         self.at_ground = true;
+        self.side_state.clone_from(&term.extra.side_state);
+        self.display_offset = term.display_offset();
+        self.kitty_graphics_used = term.extra.graphics.kitty_used();
     }
 
     /// In debug/test builds, feeds `diff` into the shadow `Terminal` oracle
@@ -2594,7 +3410,10 @@ impl ScreenSnapshot {
             && term.extra.alternate_scroll == self.alternate_scroll
             && term.kitty_flags() == self.kitty_flags
             && term.extra.modify_other_keys == self.modify_other_keys
-            && term.extra.cursor_style == self.cursor_style;
+            && term.extra.cursor_style == self.cursor_style
+            && term.extra.side_state == self.side_state
+            && offset == self.display_offset
+            && !term.has_pending_extensions(self.emitted_marks, self.emitted_sized);
         if !common_modes {
             return false;
         }
@@ -2642,14 +3461,19 @@ impl ScreenSnapshot {
     }
 
     pub(crate) fn reset_sequence(&self) -> Vec<u8> {
-        format_reset_sequence(
+        let mut out = format_reset_sequence(
             self.mode,
             &self.extra_modes,
             self.alternate_scroll,
             self.kitty_used,
             self.modify_other_keys.is_some(),
             self.cursor_style,
-        )
+        );
+        self.side_state.emit_reset(&mut out);
+        if self.kitty_graphics_used {
+            out.extend_from_slice(b"\x1b_Ga=d,d=A,q=2\x1b\\");
+        }
+        out
     }
 
     /// Serializes the snapshot as a full screen repaint (used during live
@@ -4300,12 +5124,65 @@ pub fn sgr_from(old: &Attr, new: &Attr) -> String {
 }
 
 /// alacritty's handler, watched for the state it keeps private.
-struct Tracked<'a> {
+/// `HAS_EXT = false` specializes away all anchored-extension checks at compile
+/// time when a session has no active prompt marks, inline graphics, or OSC 66 spans.
+struct Tracked<'a, const HAS_EXT: bool> {
     term: &'a mut Term<Events>,
     extra: &'a mut Extra,
+    events: &'a Events,
+    has_overlay: bool,
+    has_scroll_ext: bool,
 }
 
-impl Tracked<'_> {
+impl<'a, const HAS_EXT: bool> Tracked<'a, HAS_EXT> {
+    #[inline(always)]
+    fn new(term: &'a mut Term<Events>, extra: &'a mut Extra, events: &'a Events) -> Self {
+        let has_overlay = !extra.graphics.placements_empty() || !extra.sized_text.is_empty();
+        let has_scroll_ext =
+            has_overlay || !extra.prompt_marks.visible.is_empty() || !extra.prompt_marks.history.is_empty();
+        Self { term, extra, events, has_overlay, has_scroll_ext }
+    }
+
+    #[inline(always)]
+    fn refresh_ext_flags(&mut self) {
+        self.has_overlay = !self.extra.graphics.placements_empty() || !self.extra.sized_text.is_empty();
+        self.has_scroll_ext = self.has_overlay
+            || !self.extra.prompt_marks.visible.is_empty()
+            || !self.extra.prompt_marks.history.is_empty();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_cell_write_slow(&mut self) {
+        let pt = self.term.grid().cursor.point;
+        let row = pt.line.0.max(0) as usize;
+        let col = pt.column.0;
+        self.extra.graphics.on_cell_write(row, col);
+        self.extra.sized_text.on_cell_write(row, col);
+        self.refresh_ext_flags();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_wrap_scroll_slow(&mut self) {
+        if self.term.mode().contains(TermMode::LINE_WRAP) && self.term.grid().cursor.input_needs_wrap {
+            self.on_linefeed_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_linefeed_slow(&mut self) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let row = self.term.grid().cursor.point.line.0.max(0) as usize;
+        let (top, bottom) = self.extra.region;
+        if row + 1 == bottom {
+            self.extra.prompt_marks.on_scroll_up(top, bottom, 1, !alt);
+            self.extra.graphics.on_scroll_up(top, bottom, 1);
+            self.extra.sized_text.on_scroll_up(top, bottom, 1);
+            self.refresh_ext_flags();
+        }
+    }
     /// DECSTR, as xterm: insert, origin, application keys and keypad off,
     /// wrap and cursor on, full scroll region, default pen and character
     /// sets, no saved cursor; the cursor stays where it is.
@@ -4347,6 +5224,9 @@ impl Tracked<'_> {
 
     fn private_mode(&mut self, mode: &PrivateMode, on: bool) {
         match mode {
+            PrivateMode::Named(NamedPrivateMode::SyncUpdate) | PrivateMode::Unknown(2026) => {
+                self.extra.synchronized_active = on;
+            }
             PrivateMode::Named(NamedPrivateMode::AlternateScroll) => self.extra.alternate_scroll = on,
             // The older alternate screen modes, which alacritty does not
             // know: as xterm, both screens share the cursor, the alternate
@@ -4381,6 +5261,23 @@ impl Tracked<'_> {
             _ => {}
         }
     }
+
+    fn sync_alt_extensions(&mut self, was_alt: bool) {
+        let now_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if was_alt == now_alt {
+            return;
+        }
+        let saved_marks = self.extra.saved_primary_marks.get_or_insert_with(PromptMarks::default);
+        self.extra.prompt_marks.swap_screen(saved_marks, now_alt);
+        let saved_sized = self.extra.saved_primary_sized.get_or_insert_with(SizedTextSpans::default);
+        self.extra.sized_text.swap_screen(saved_sized, now_alt);
+        if !now_alt {
+            self.extra.saved_primary_marks = None;
+            self.extra.saved_primary_sized = None;
+        }
+        self.extra.graphics.swap_placements(&mut self.extra.saved_primary_placements, now_alt);
+        self.refresh_ext_flags();
+    }
 }
 
 macro_rules! forward {
@@ -4389,9 +5286,8 @@ macro_rules! forward {
     };
 }
 
-impl Handler for Tracked<'_> {
+impl<const HAS_EXT: bool> Handler for Tracked<'_, HAS_EXT> {
     forward! {
-        fn input(&mut self, c: char);
         fn goto(&mut self, line: i32, col: usize);
         fn goto_line(&mut self, line: i32);
         fn goto_col(&mut self, col: usize);
@@ -4403,30 +5299,21 @@ impl Handler for Tracked<'_> {
         fn put_tab(&mut self, count: u16);
         fn backspace(&mut self);
         fn carriage_return(&mut self);
-        fn linefeed(&mut self);
         fn bell(&mut self);
         fn substitute(&mut self);
-        fn newline(&mut self);
         fn set_horizontal_tabstop(&mut self);
-        fn scroll_up(&mut self, count: usize);
-        fn scroll_down(&mut self, count: usize);
-        fn insert_blank_lines(&mut self, count: usize);
-        fn delete_lines(&mut self, count: usize);
         fn erase_chars(&mut self, count: usize);
         fn delete_chars(&mut self, count: usize);
         fn move_backward_tabs(&mut self, count: u16);
         fn move_forward_tabs(&mut self, count: u16);
         fn save_cursor_position(&mut self);
         fn restore_cursor_position(&mut self);
-        fn clear_line(&mut self, mode: LineClearMode);
         fn clear_tabs(&mut self, mode: TabulationClearMode);
         fn set_tabs(&mut self, interval: u16);
-        fn reverse_index(&mut self);
         fn terminal_attribute(&mut self, attr: ansi::Attr);
         fn set_mode(&mut self, mode: Mode);
         fn unset_mode(&mut self, mode: Mode);
         fn report_mode(&mut self, mode: Mode);
-        fn report_private_mode(&mut self, mode: PrivateMode);
         fn set_keypad_application_mode(&mut self);
         fn unset_keypad_application_mode(&mut self);
         fn configure_charset(&mut self, index: CharsetIndex, charset: StandardCharset);
@@ -4502,20 +5389,65 @@ impl Handler for Tracked<'_> {
         self.term.set_cursor_style(style);
     }
 
+    #[inline(always)]
+    fn input(&mut self, c: char) {
+        if HAS_EXT {
+            if self.has_scroll_ext {
+                self.on_wrap_scroll_slow();
+            }
+            if self.has_overlay {
+                self.on_cell_write_slow();
+            }
+        }
+        self.term.input(c);
+    }
+
+    fn insert_blank_lines(&mut self, count: usize) {
+        if HAS_EXT && self.has_scroll_ext {
+            let row = self.term.grid().cursor.point.line.0.max(0) as usize;
+            let (top, bottom) = self.extra.region;
+            if row >= top && row < bottom {
+                self.extra.prompt_marks.on_scroll_down(row, bottom, count);
+                self.extra.graphics.on_scroll_down(row, bottom, count);
+                self.extra.sized_text.on_scroll_down(row, bottom, count);
+                self.refresh_ext_flags();
+            }
+        }
+        self.term.insert_blank_lines(count);
+    }
+
+    fn delete_lines(&mut self, count: usize) {
+        if HAS_EXT && self.has_scroll_ext {
+            let row = self.term.grid().cursor.point.line.0.max(0) as usize;
+            let (top, bottom) = self.extra.region;
+            if row >= top && row < bottom {
+                self.extra.prompt_marks.on_scroll_up(row, bottom, count, false);
+                self.extra.graphics.on_scroll_up(row, bottom, count);
+                self.extra.sized_text.on_scroll_up(row, bottom, count);
+                self.refresh_ext_flags();
+            }
+        }
+        self.term.delete_lines(count);
+    }
+
     fn set_private_mode(&mut self, mode: PrivateMode) {
+        let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.private_mode(&mode, true);
         // DECCOLM would clear the screen and the region; xterm ignores it by
         // default, and so did the user's terminal.
         if mode != PrivateMode::Named(NamedPrivateMode::ColumnMode) {
             self.term.set_private_mode(mode);
         }
+        self.sync_alt_extensions(was_alt);
     }
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
+        let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.private_mode(&mode, false);
         if mode != PrivateMode::Named(NamedPrivateMode::ColumnMode) {
             self.term.unset_private_mode(mode);
         }
+        self.sync_alt_extensions(was_alt);
     }
 
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
@@ -4549,10 +5481,136 @@ impl Handler for Tracked<'_> {
     }
 
     fn clear_screen(&mut self, mode: ClearMode) {
-        if matches!(mode, ClearMode::Saved) && !self.term.mode().contains(TermMode::ALT_SCREEN) {
-            self.extra.history_cleared = true;
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if (HAS_EXT && self.has_scroll_ext) || matches!(mode, ClearMode::Saved) {
+            match mode {
+                ClearMode::All => {
+                    self.extra.prompt_marks.on_clear_screen();
+                    self.extra.graphics.on_clear_screen();
+                    self.extra.sized_text.on_clear_screen();
+                    self.refresh_ext_flags();
+                }
+                ClearMode::Below => {
+                    let row = self.term.grid().cursor.point.line.0.max(0) as usize;
+                    let rows = self.term.screen_lines();
+                    if row == 0 {
+                        self.extra.prompt_marks.on_clear_screen();
+                        self.extra.graphics.on_clear_screen();
+                        self.extra.sized_text.on_clear_screen();
+                    } else {
+                        for r in row..rows {
+                            self.extra.prompt_marks.on_clear_row(r);
+                            self.extra.graphics.on_clear_row(r);
+                            self.extra.sized_text.on_clear_row(r);
+                        }
+                    }
+                    self.refresh_ext_flags();
+                }
+                ClearMode::Above => {
+                    let row = self.term.grid().cursor.point.line.0.max(0) as usize;
+                    for r in 0..=row {
+                        self.extra.prompt_marks.on_clear_row(r);
+                        self.extra.graphics.on_clear_row(r);
+                        self.extra.sized_text.on_clear_row(r);
+                    }
+                    self.refresh_ext_flags();
+                }
+                ClearMode::Saved if !alt => {
+                    self.extra.history_cleared = true;
+                    self.extra.prompt_marks.on_clear_history();
+                }
+                _ => {}
+            }
         }
         self.term.clear_screen(mode);
+    }
+
+    #[inline(always)]
+    fn clear_line(&mut self, mode: LineClearMode) {
+        if HAS_EXT && self.has_scroll_ext && matches!(mode, LineClearMode::All) {
+            let row = self.term.grid().cursor.point.line.0.max(0) as usize;
+            self.extra.prompt_marks.on_clear_row(row);
+            self.extra.graphics.on_clear_row(row);
+            self.extra.sized_text.on_clear_row(row);
+            self.refresh_ext_flags();
+        }
+        self.term.clear_line(mode);
+    }
+
+    #[inline(always)]
+    fn linefeed(&mut self) {
+        if HAS_EXT && self.has_scroll_ext {
+            self.on_linefeed_slow();
+        }
+        self.term.linefeed();
+    }
+
+    #[inline(always)]
+    fn newline(&mut self) {
+        if HAS_EXT && self.has_scroll_ext {
+            self.on_linefeed_slow();
+        }
+        self.term.newline();
+    }
+
+    fn scroll_up(&mut self, count: usize) {
+        if HAS_EXT && self.has_scroll_ext {
+            let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+            let (top, bottom) = self.extra.region;
+            self.extra.prompt_marks.on_scroll_up(top, bottom, count, !alt);
+            self.extra.graphics.on_scroll_up(top, bottom, count);
+            self.extra.sized_text.on_scroll_up(top, bottom, count);
+            self.refresh_ext_flags();
+        }
+        self.term.scroll_up(count);
+    }
+
+    fn scroll_down(&mut self, count: usize) {
+        if HAS_EXT && self.has_scroll_ext {
+            let (top, bottom) = self.extra.region;
+            self.extra.prompt_marks.on_scroll_down(top, bottom, count);
+            self.extra.graphics.on_scroll_down(top, bottom, count);
+            self.extra.sized_text.on_scroll_down(top, bottom, count);
+            self.refresh_ext_flags();
+        }
+        self.term.scroll_down(count);
+    }
+
+    fn reverse_index(&mut self) {
+        if HAS_EXT && self.has_scroll_ext {
+            let row = self.term.grid().cursor.point.line.0.max(0) as usize;
+            let (top, bottom) = self.extra.region;
+            if row == top {
+                self.extra.prompt_marks.on_scroll_down(top, bottom, 1);
+                self.extra.graphics.on_scroll_down(top, bottom, 1);
+                self.extra.sized_text.on_scroll_down(top, bottom, 1);
+                self.refresh_ext_flags();
+            }
+        }
+        self.term.reverse_index();
+    }
+
+    /// Accurate `DECRQM` (`CSI ? <mode> $ p`) answers for modes managed by `rsh`
+    /// that `alacritty_terminal` does not recognize natively (2026, 2027, 2031,
+    /// 2048, 1007, 5, 1001, 1015, 1016).
+    fn report_private_mode(&mut self, mode: PrivateMode) {
+        let handled = match mode {
+            PrivateMode::Named(NamedPrivateMode::SyncUpdate) | PrivateMode::Unknown(2026) => {
+                Some((2026u16, if self.extra.synchronized_active { 1u8 } else { 2u8 }))
+            }
+            PrivateMode::Named(NamedPrivateMode::AlternateScroll) | PrivateMode::Unknown(1007) => {
+                Some((1007u16, if self.extra.alternate_scroll { 1u8 } else { 2u8 }))
+            }
+            PrivateMode::Unknown(n @ (5 | 1001 | 1015 | 1016 | 2027 | 2031 | 2048)) => {
+                Some((n, if self.extra.modes.contains(&n) { 1u8 } else { 2u8 }))
+            }
+            _ => None,
+        };
+        if let Some((num, status)) = handled {
+            self.events.send_event(Event::PtyWrite(format!("\x1b[?{num};{status}$y")));
+            return;
+        }
+        self.term.report_private_mode(mode);
     }
 }
 
@@ -5843,6 +6901,12 @@ mod tests {
 /// answer, so programs still see the virtual terminal's capabilities.
 pub(crate) const LOCAL_DA1: &str = "\x1b[?6c";
 
+/// Returns true if `reply` is `alacritty_terminal`'s static secondary DA2 reply
+/// (`\x1b[>0;...c`), which is suppressed when `Effects` forwards DA2 to the real terminal.
+pub(crate) fn is_local_da2_reply(reply: &str) -> bool {
+    reply.starts_with("\x1b[>0;") && reply.ends_with('c')
+}
+
 #[derive(Default)]
 pub(crate) struct Effects {
     pub bytes: Vec<u8>,
@@ -5851,6 +6915,14 @@ pub(crate) struct Effects {
     pub suppress_titles: bool,
     pub relay_size_queries: bool,
     pub icon_title: Option<Vec<u8>>,
+    dcs_buf: Vec<u8>,
+    dcs_overflow: bool,
+}
+
+impl Effects {
+    pub(crate) fn managed() -> Self {
+        Self { suppress_titles: true, relay_size_queries: true, ..Self::default() }
+    }
 }
 
 impl Perform for Effects {
@@ -5858,6 +6930,52 @@ impl Perform for Effects {
         if byte == 7 {
             self.bytes.push(byte);
         }
+    }
+
+    fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        self.dcs_buf.clear();
+        self.dcs_overflow = ignore;
+        if ignore {
+            return;
+        }
+        self.dcs_buf.extend_from_slice(b"\x1bP");
+        for (idx, param) in params.iter().enumerate() {
+            if idx > 0 {
+                self.dcs_buf.push(b';');
+            }
+            for (sub, val) in param.iter().enumerate() {
+                if sub > 0 {
+                    self.dcs_buf.push(b':');
+                }
+                if *val != 0 || params.len() > 1 {
+                    let _ = write!(self.dcs_buf_str(), "{val}");
+                }
+            }
+        }
+        self.dcs_buf.extend_from_slice(intermediates);
+        let mut ch_buf = [0u8; 4];
+        self.dcs_buf.extend_from_slice(action.encode_utf8(&mut ch_buf).as_bytes());
+    }
+
+    fn put(&mut self, byte: u8) {
+        if self.dcs_overflow {
+            return;
+        }
+        if self.dcs_buf.len() >= MAX_DCS_EFFECT {
+            self.dcs_buf.clear();
+            self.dcs_overflow = true;
+            return;
+        }
+        self.dcs_buf.push(byte);
+    }
+
+    fn unhook(&mut self) {
+        if !self.dcs_overflow && !self.dcs_buf.is_empty() {
+            self.bytes.extend_from_slice(&self.dcs_buf);
+            self.bytes.extend_from_slice(b"\x1b\\");
+        }
+        self.dcs_buf.clear();
+        self.dcs_overflow = false;
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _: bool, byte: u8) {
@@ -5902,6 +7020,23 @@ impl Perform for Effects {
             self.bytes.extend_from_slice(b"\x1b[c");
             return;
         }
+        // Secondary/tertiary DA (`CSI > c` / `CSI = c`) and XTVERSION (`CSI > 0 q`)
+        // forward to the real terminal so modern TUI apps see host capabilities.
+        if action == 'c' && matches!(intermediates, b">" | b"=") && params.iter().next().is_none_or(|p| p.first() == Some(&0)) {
+            self.bytes.extend_from_slice(b"\x1b[");
+            self.bytes.extend_from_slice(intermediates);
+            self.bytes.push(b'c');
+            return;
+        }
+        if action == 'q' && intermediates == b">" && params.iter().next().is_none_or(|p| p.first() == Some(&0)) {
+            self.bytes.extend_from_slice(b"\x1b[>0q");
+            return;
+        }
+        // Color scheme query (`CSI ? 996 n`, paired with Mode 2031).
+        if action == 'n' && intermediates == b"?" && params.iter().next().is_some_and(|p| p == [996]) {
+            self.bytes.extend_from_slice(b"\x1b[?996n");
+            return;
+        }
         // Preserve window operations other than size queries, answered above.
         if action != 't'
             || !intermediates.is_empty()
@@ -5926,5 +7061,20 @@ impl Perform for Effects {
         }
         sequence.push(action);
         self.bytes.extend_from_slice(sequence.as_bytes());
+    }
+}
+
+impl Effects {
+    fn dcs_buf_str(&mut self) -> EffectsBufWriter<'_> {
+        EffectsBufWriter(&mut self.dcs_buf)
+    }
+}
+
+struct EffectsBufWriter<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for EffectsBufWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
     }
 }

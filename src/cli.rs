@@ -275,8 +275,8 @@ struct Cli {
     /// far links), none; over `compress` in ~/.rsh/config.yaml (always)
     #[arg(long, value_name = "MODE", value_parser = parse_compress)]
     compress: Option<crate::config::Compress>,
-    /// Show header stats (fps, RTT, KB/s) and frame diff tint in ordinary interactive sessions ({k}i toggles diff)
-    #[arg(long, conflicts_with = "tmux")]
+    /// Show header stats (fps, RTT, KB/s) and frame diff tint ({k}i toggles diff)
+    #[arg(long)]
     inspect: bool,
     /// Forward a local port to host:port as seen from the server
     #[arg(short = 'L', value_name = "[bind:]port:host:port", value_parser = Spec::parse)]
@@ -1285,8 +1285,9 @@ fn attach(
                 frames: frames.clone(),
                 tmux: tmux.clone(),
                 clipboard_read: config.clipboard_read,
+                notifications: config.notifications,
                 show_stats: opts.inspect || config.show_stats,
-                inspect: (opts.inspect || config.inspect) && tmux.is_none(),
+                inspect: opts.inspect || config.inspect,
                 controls: Some(controls.clone()),
             },
         )
@@ -2341,7 +2342,8 @@ mod tests {
             assert!(text.contains(command), "{command} in {text}");
         }
         assert!(Options::parse(&args(&["--inspect", "host"])).unwrap().inspect);
-        assert!(Options::parse(&args(&["--inspect", "--tmux", "host"])).is_err());
+        let tmux_inspect = Options::parse(&args(&["--inspect", "--tmux", "host"])).unwrap();
+        assert!(tmux_inspect.inspect && tmux_inspect.tmux);
         let opts = Options::parse(&args(&["host", "--name", "x", "--", "ls", "-l"])).unwrap();
         assert_eq!(opts.host.as_deref(), Some("host"));
         assert_eq!(opts.run, args(&["ls", "-l"]));

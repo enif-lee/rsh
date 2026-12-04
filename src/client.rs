@@ -163,6 +163,11 @@ pub struct Options<'a> {
     /// OSC 52 clipboard reads reach the terminal (`clipboard_read` in
     /// `~/.rsh/config.yaml`).
     pub clipboard_read: bool,
+    /// Desktop notification OSCs (`9;<msg>`, `777;notify`, `99`,
+    /// `1337;RequestAttention`) reach the terminal (`notifications` in
+    /// `~/.rsh/config.yaml`). Progress bar (`OSC 9;4`) and CWD (`OSC 9;9`)
+    /// always pass through.
+    pub notifications: bool,
     pub show_stats: bool,
     pub inspect: bool,
     pub controls: Option<crate::session_ui::Controls>,
@@ -489,14 +494,17 @@ fn next_unit(bytes: &[u8], alt_meta: bool) -> (usize, Unit) {
         }
         b'O' if bytes.len() >= 3 => (3, Unit::Key(None)),
         b'O' => (2, Unit::Partial),
-        // Answers to OSC and DCS queries, up to BEL or ST.
-        b']' | b'P' => (2..bytes.len())
-            .find_map(|i| match bytes[i] {
-                0x07 => Some(i + 1),
-                0x1b if bytes.get(i + 1) == Some(&b'\\') => Some(i + 2),
-                _ => None,
-            })
-            .map_or((bytes.len(), Unit::Partial), |end| (end, Unit::Report)),
+        // Answers to OSC, DCS, and APC (e.g. Kitty Graphics) queries, up to BEL or ST.
+        b']' | b'P' | b'_' => {
+            let allow_bel = bytes[1] != b'_';
+            (2..bytes.len())
+                .find_map(|i| match bytes[i] {
+                    0x07 if allow_bel => Some(i + 1),
+                    0x1b if bytes.get(i + 1) == Some(&b'\\') => Some(i + 2),
+                    _ => None,
+                })
+                .map_or((bytes.len(), Unit::Partial), |end| (end, Unit::Report))
+        }
         // Alt+<key>: ESC followed by a printable ASCII byte or Backspace/Enter.
         // Only coalesced for session input (not modal windows where Esc+key is close-then-key).
         b if alt_meta && ((0x20..=0x7f).contains(&b) || matches!(b, 0x08 | b'\r' | b'\n')) => (2, Unit::Key(None)),
@@ -721,6 +729,10 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         let mut viewport = Viewport::new(size);
         viewport.set_inspecting(opts.inspect);
         out.viewport = Some(viewport);
+    } else if tty && opts.inspect {
+        let mut viewport = Viewport::new_passthrough(size);
+        viewport.set_inspecting(true);
+        out.viewport = Some(viewport);
     }
     let mut mirror = Terminal::with_history(size.0, size.1, 0);
     // Input stays resent on its timeout over TCP too: the server takes only
@@ -730,7 +742,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
     let mut escape = Escape::new(if tty { opts.escape } else { None });
     let host = attached.host.rsplit('@').next().unwrap_or(&attached.host);
     let mut decor = Decor {
-        badge: (tty && !managed).then(|| format!(" {}:{host} ", crate::cli::printable(&attached.label))),
+        badge: (tty && out.viewport.is_none()).then(|| format!(" {}:{host} ", crate::cli::printable(&attached.label))),
         armed: false,
         selected: None,
         window: None,
@@ -788,7 +800,9 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         let now = Instant::now();
         let mut wait = wake.heartbeat(now).saturating_sub(now.duration_since(link.last_sent));
         if let Some(viewport) = &mut out.viewport {
-            link.scroll = Some(viewport.request);
+            if viewport.server_scroll() {
+                link.scroll = Some(viewport.request);
+            }
             if !viewport.replies.is_empty() {
                 let replies = std::mem::take(&mut viewport.replies);
                 if tx.pending() + replies.len() <= INPUT_BACKLOG { tx.push(&replies); }
@@ -866,7 +880,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         if tty && WINCH.swap(false, Ordering::Relaxed) {
             let next = crate::pty::window_size(stdin_fd.unwrap_or(0));
             if next != size {
-                if managed { out.prepare_viewport(); }
+                if out.viewport.is_some() { out.prepare_viewport(); }
                 size = next;
                 // The terminal moved what rsh drew; a repaint clears it.
                 if !decor.drawn.is_empty() {
@@ -1032,13 +1046,16 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     // for the next datagram, so the notice, badge and guesses
                     // are never written into the middle of one.
                     let cut = mirror.feed_to_ground(&new);
+                    // `mirror` is a local state mirror and never drains incremental
+                    // graphics queues; clear them so memory stays strictly bounded.
+                    mirror.graphics_mut().clear_pending();
                     if cut > 0 {
                         let mut chunk = std::mem::take(&mut held);
                         chunk.extend_from_slice(&new[..cut]);
                         if let Some(count) = &opts.frames {
                             chunk = count.lock().map(|mut count| count.take(&chunk, now)).unwrap_or(chunk);
                         }
-                        out.write_all(&strip_queries(&chunk, opts.clipboard_read))?;
+                        out.write_all(&filter_output(&chunk, opts.clipboard_read, opts.notifications))?;
                         out.remote_pending = true;
                         held.clear();
                         held.extend_from_slice(&new[cut..]);
@@ -1047,7 +1064,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                         held.extend_from_slice(&new);
                     }
                     if held.len() > HOLD_LIMIT {
-                        out.write_all(&strip_queries_clamped(&held, opts.clipboard_read))?;
+                        out.write_all(&filter_output_clamped(&held, opts.clipboard_read, opts.notifications))?;
                         out.remote_pending = true;
                         held.clear();
                         local_ground = mirror.at_ground();
@@ -1094,7 +1111,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     return Ok(Outcome::Detached);
                 }
                 let mut incoming = if n > 0 { buf[..n as usize].to_vec() } else { Vec::new() };
-                if managed {
+                if out.viewport.is_some() {
                     out.prepare_viewport();
                     incoming = out.viewport.as_mut().unwrap().input(&incoming, decor.window.is_some(), now);
                     if out.viewport.as_ref().unwrap().partial_expired {
@@ -1139,9 +1156,17 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                                 out.prepare_viewport();
                                 if let Some(viewport) = &mut out.viewport {
                                     viewport.set_inspecting(value);
+                                } else if value && tty {
+                                    out.flush()?;
+                                    let mut viewport = Viewport::new_passthrough(size);
+                                    viewport.feed(&mirror.render(0));
+                                    viewport.set_inspecting(true);
+                                    out.viewport = Some(viewport);
+                                    decor.badge = None;
                                 }
                             }
                             Effect::Clipboard(value) => opts.clipboard_read = value,
+                            Effect::Notifications(value) => opts.notifications = value,
                             Effect::EscapeKey(key) => {
                                 escape.key = Some(key);
                                 opts.escape = Some(key);
@@ -1249,8 +1274,8 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                                 let window = if matches!(command, Command::Rename) {
                                     crate::session_ui::Modal::rename(here.clone(), label.clone())
                                 } else {
-                                    let inspect = out.viewport.as_ref().map(|v| v.inspecting());
-                                    crate::session_ui::Modal::settings(controls, opts.clipboard_read, prediction_mode, opts.show_stats, inspect, escape.key)
+                                    let inspect = out.viewport.as_ref().is_some_and(|v| v.inspecting());
+                                    crate::session_ui::Modal::settings(controls, opts.clipboard_read, opts.notifications, prediction_mode, opts.show_stats, inspect, escape.key)
                                 };
                                 out.write_all(&decor.undo(&mirror))?;
                                 decor.window = Some(window.lines(controls, &attached.host, &attached.peer.to_string(), &label, opts.tmux.is_some()).into_iter().map(Line::from).collect());
@@ -1268,13 +1293,23 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                         }
                         Command::Redraw => redraw_wanted = Some(rx.gen),
                         Command::Inspect => {
+                            out.prepare_viewport();
                             if let Some(viewport) = &mut out.viewport {
                                 let next = !viewport.inspecting();
                                 opts.inspect = next;
                                 viewport.set_inspecting(next);
+                            } else if tty {
+                                opts.inspect = true;
+                                out.write_all(&decor.undo(&mirror))?;
+                                out.flush()?;
+                                let mut viewport = Viewport::new_passthrough(size);
+                                viewport.feed(&mirror.render(0));
+                                viewport.set_inspecting(true);
+                                out.viewport = Some(viewport);
+                                decor.badge = None;
                             } else {
                                 out.write_all(&decor.undo(&mirror))?;
-                                decor.window = Some(vec![Line::from("Frame diff inspect"), Line::from("Inspect mode is available in ordinary rsh sessions.")]);
+                                decor.window = Some(vec![Line::from("Frame diff inspect"), Line::from("Inspect mode requires a tty.")]);
                                 decor.selected = None;
                             }
                             wrote = true;
@@ -1438,8 +1473,10 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             flags |= FLAG_REDRAW;
         }
         if let Some(viewport) = &out.viewport {
-            link.scroll = Some(viewport.request);
-            if link.scroll_at().is_some_and(|at| now >= at) { force_send = true; }
+            if viewport.server_scroll() {
+                link.scroll = Some(viewport.request);
+                if link.scroll_at().is_some_and(|at| now >= at) { force_send = true; }
+            }
         }
         let mut sent = false;
         while let Some((offset, data)) = tx.next_chunk(now) {
@@ -2000,11 +2037,22 @@ fn finish(out: &mut Paced, mirror: &Terminal, predictor: &mut Predictor, decor: 
 /// leading zeros (`052`, `020`), and CAN/SUB/nested-ESC aborts without
 /// corrupting valid multibyte UTF-8. Everything else passes unchanged.
 pub fn strip_queries(bytes: &[u8], clipboard_read: bool) -> std::borrow::Cow<'_, [u8]> {
-    strip_queries_inner(bytes, clipboard_read, false)
+    strip_queries_inner(bytes, clipboard_read, true, false)
 }
 
+/// Like [`strip_queries`], plus drops desktop notification OSCs when
+/// `notifications` is `false` (preserving `OSC 9;4` progress bar and `OSC 9;9` CWD).
+pub fn filter_output(bytes: &[u8], clipboard_read: bool, notifications: bool) -> std::borrow::Cow<'_, [u8]> {
+    strip_queries_inner(bytes, clipboard_read, notifications, false)
+}
+
+fn filter_output_clamped(bytes: &[u8], clipboard_read: bool, notifications: bool) -> std::borrow::Cow<'_, [u8]> {
+    strip_queries_inner(bytes, clipboard_read, notifications, true)
+}
+
+#[cfg(test)]
 fn strip_queries_clamped(bytes: &[u8], clipboard_read: bool) -> std::borrow::Cow<'_, [u8]> {
-    strip_queries_inner(bytes, clipboard_read, true)
+    filter_output_clamped(bytes, clipboard_read, true)
 }
 
 fn is_osc52_read(body: &[u8]) -> bool {
@@ -2067,7 +2115,12 @@ fn valid_utf8_len(bytes: &[u8]) -> Option<usize> {
     std::str::from_utf8(slice).ok().map(|_| len)
 }
 
-fn strip_queries_inner(bytes: &[u8], clipboard_read: bool, cancel_unterminated: bool) -> std::borrow::Cow<'_, [u8]> {
+fn strip_queries_inner(
+    bytes: &[u8],
+    clipboard_read: bool,
+    notifications: bool,
+    cancel_unterminated: bool,
+) -> std::borrow::Cow<'_, [u8]> {
     let mut out: Option<Vec<u8>> = None;
     let mut copied = 0;
     let mut i = 0;
@@ -2152,7 +2205,12 @@ fn strip_queries_inner(bytes: &[u8], clipboard_read: bool, cancel_unterminated: 
                 continue;
             }
             let Some((body_end, end)) = term else {
-                if cancel_unterminated && !clipboard_read && is_osc52_prefix_dangerous(&bytes[body_start..]) {
+                let prefix = &bytes[body_start..];
+                if cancel_unterminated
+                    && ((!clipboard_read && is_osc52_prefix_dangerous(prefix))
+                        || (!notifications
+                            && crate::terminal_ext::is_notification_osc_prefix_dangerous(prefix)))
+                {
                     let buf = out.get_or_insert_with(Vec::new);
                     buf.extend_from_slice(&bytes[copied..i]);
                     buf.push(0x18);
@@ -2161,7 +2219,9 @@ fn strip_queries_inner(bytes: &[u8], clipboard_read: bool, cancel_unterminated: 
                 break;
             };
             let body = &bytes[body_start..body_end];
-            if !clipboard_read && is_osc52_read(body) {
+            if (!clipboard_read && is_osc52_read(body))
+                || (!notifications && crate::terminal_ext::is_notification_osc(body))
+            {
                 let buf = out.get_or_insert_with(Vec::new);
                 buf.extend_from_slice(&bytes[copied..i]);
                 copied = end;
@@ -3395,5 +3455,25 @@ mod diff_cancel_interop_tests {
                 assert_eq!(command_comma(seq.as_bytes()), super_only && ev != 3, "m={m} ev={ev}");
             }
         }
+    }
+
+    #[test]
+    fn apc_and_osc99_replies_are_classified_as_reports_and_do_not_break_escape() {
+        assert_eq!(next_unit(b"\x1b_Gi=1;OK\x1b\\", true), (11, Unit::Report));
+        assert_eq!(next_unit(b"\x1b_Gi=1;OK", true), (9, Unit::Partial));
+        // BEL does NOT terminate APC (only ST does).
+        assert_eq!(next_unit(b"\x1b_Gi=1\x07rest\x1b\\", true), (13, Unit::Report));
+        assert_eq!(next_unit(b"\x1b]99;i=42;OK\x1b\\", true), (14, Unit::Report));
+        assert_eq!(next_unit(b"\x1bP>|Ghostty 1.1\x1b\\", true), (17, Unit::Report));
+        assert_eq!(next_unit(b"\x1b[?997;1n", true), (9, Unit::Report));
+        assert_eq!(next_unit(b"\x1b[48;24;80;384;640t", true), (19, Unit::Report));
+        assert_eq!(next_unit(b"\x1b[?69;2$y", true), (9, Unit::Report));
+
+        // Escape state machine passes APC reply straight through without disarming ~.
+        let mut esc = Escape::new(Some(b'~'));
+        let mut out = Vec::new();
+        let cmds = esc.filter_input(b"\r~\x1b_Gi=1;OK\x1b\\.", &mut out, true);
+        assert_eq!(out, b"\r\x1b_Gi=1;OK\x1b\\");
+        assert!(matches!(cmds.as_slice(), [Command::Detach]));
     }
 }

@@ -261,7 +261,7 @@ impl ServerScroll {
     fn new(now: Instant) -> Self {
         Self { request: Default::default(), status: Default::default(), next_status: None, dirty: false,
             active: false, skipped: false, mode_reset: Vec::new(), at: now.checked_sub(SCROLL_FRAME_GAP).unwrap_or(now),
-            parser: Parser::new(), effects: Effects { suppress_titles: true, relay_size_queries: true, ..Effects::default() }, sync_since: None }
+            parser: Parser::new(), effects: Effects::managed(), sync_since: None }
     }
 
     fn apply(&mut self, term: &mut Terminal, request: proto::ScrollRequest) {
@@ -793,8 +793,8 @@ fn pick_level(current: Option<u8>, ratio: f64, limited: bool, held: Option<Durat
 
 /// Version of the state `export` writes; a binary that reads another one
 /// is refused before exec (`rsh --handoff-format`).
-pub const HANDOFF_FORMAT: u32 = 4;
-const HANDOFF_MAGIC: &[u8] = b"RSHUP4";
+pub const HANDOFF_FORMAT: u32 = 5;
+const HANDOFF_MAGIC: &[u8] = b"RSHUP5";
 
 fn age_ms(at: Instant, now: Instant) -> u64 {
     now.saturating_duration_since(at).as_millis() as u64
@@ -854,6 +854,7 @@ fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
         term.feed(r.bytes()?);
         let tail = r.bytes()?.to_vec();
         term.feed(&tail);
+        term.load_ext_state(&mut r)?;
         let pty_in: VecDeque<u8> = r.bytes()?.iter().copied().collect();
         let last_active = since(now, r.u64()?);
         let last_client = since(now, r.u64()?);
@@ -1078,9 +1079,10 @@ impl State {
             w.u8(u8::from(s.ended_at.is_some()))
                 .u16(cols)
                 .u16(rows)
-                .bytes(&s.term.render(usize::MAX))
-                .bytes(&s.tail)
-                .bytes(&pty_in)
+                .bytes(&s.term.render_for_handoff(usize::MAX))
+                .bytes(&s.tail);
+            s.term.save_ext_state(&mut w);
+            w.bytes(&pty_in)
                 .u64(age_ms(s.last_active, now))
                 .u64(age_ms(s.last_client, now));
             match &s.attach {
@@ -2833,8 +2835,47 @@ impl Session {
                 if !previous.verify_diff_view(&self.term, &bytes) {
                     return None;
                 }
+                let prev_side = previous.side_state.clone();
+                let offset_changed = offset != previous.display_offset;
+                let mut ext = Vec::new();
+                self.term.emit_incremental_extensions(
+                    &prev_side,
+                    &mut previous.emitted_marks,
+                    &mut previous.emitted_sized,
+                    offset_changed,
+                    false,
+                    false,
+                    &mut ext,
+                );
                 previous.update_display_view(&self.term);
-                Some(bytes)
+                if ext.is_empty() {
+                    Some(bytes)
+                } else {
+                    let (wrap_pre, wrap_post) = if offset == 0 {
+                        self.term.anchored_origin_wrap()
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    let mut combined = bytes;
+                    if combined.ends_with(b"\x1b[?2026l") {
+                        combined.truncate(combined.len() - b"\x1b[?2026l".len());
+                        combined.extend_from_slice(&wrap_pre);
+                        combined.extend_from_slice(&ext);
+                        combined.extend_from_slice(&wrap_post);
+                        if offset == 0 {
+                            combined.extend_from_slice(&self.term.cursor_sequence());
+                        }
+                        combined.extend_from_slice(b"\x1b[?2026l");
+                    } else {
+                        combined.extend_from_slice(&wrap_pre);
+                        combined.extend_from_slice(&ext);
+                        combined.extend_from_slice(&wrap_post);
+                        if offset == 0 {
+                            combined.extend_from_slice(&self.term.cursor_sequence());
+                        }
+                    }
+                    Some(combined)
+                }
             })
         };
         let effects = std::mem::take(&mut attach.scroll.as_mut().unwrap().effects.bytes);
@@ -2856,6 +2897,10 @@ impl Session {
             }
         } else {
             let screen = if offset > 0 { self.term.render_view() } else { self.term.render(0) };
+            // Full repaint already emits active stored images via `emit_restore`;
+            // preserve one-shot graphics effects (`a=q`, `a=d`, non-inline downloads).
+            let mut gfx_effects = Vec::new();
+            self.term.graphics_mut().drain_pending_effects_only(&mut gfx_effects);
             let mut fresh = vec![0x18];
             fresh.extend_from_slice(&reset);
             fresh.extend_from_slice(&screen);
@@ -2865,6 +2910,7 @@ impl Session {
             } else {
                 fresh.extend_from_slice(b"\x1b]2;\x07");
             }
+            fresh.extend_from_slice(&gfx_effects);
             fresh.extend_from_slice(&effects);
             attach.reset_output(&fresh);
             let len = attach.output.pending();
@@ -2934,8 +2980,38 @@ impl Session {
                     if !s.verify_diff_live(&self.term, &bytes) {
                         return None;
                     }
+                    let prev_side = s.side_state.clone();
+                    let mut ext = Vec::new();
+                    self.term.emit_incremental_extensions(
+                        &prev_side,
+                        &mut s.emitted_marks,
+                        &mut s.emitted_sized,
+                        false,
+                        false,
+                        false,
+                        &mut ext,
+                    );
                     s.update_live(&self.term);
-                    Some(bytes)
+                    if ext.is_empty() {
+                        Some(bytes)
+                    } else {
+                        let (wrap_pre, wrap_post) = self.term.anchored_origin_wrap();
+                        let mut combined = bytes;
+                        if combined.ends_with(b"\x1b[?2026l") {
+                            combined.truncate(combined.len() - b"\x1b[?2026l".len());
+                            combined.extend_from_slice(&wrap_pre);
+                            combined.extend_from_slice(&ext);
+                            combined.extend_from_slice(&wrap_post);
+                            combined.extend_from_slice(&self.term.cursor_sequence());
+                            combined.extend_from_slice(b"\x1b[?2026l");
+                        } else {
+                            combined.extend_from_slice(&wrap_pre);
+                            combined.extend_from_slice(&ext);
+                            combined.extend_from_slice(&wrap_post);
+                            combined.extend_from_slice(&self.term.cursor_sequence());
+                        }
+                        Some(combined)
+                    }
                 })
             };
             if let Some(bytes) = diff {
@@ -2949,7 +3025,10 @@ impl Session {
                 return;
             }
         }
-        let screen = self.screen(0);
+        let mut screen = self.screen(0);
+        let mut gfx_effects = Vec::new();
+        self.term.graphics_mut().drain_pending_effects_only(&mut gfx_effects);
+        screen.extend_from_slice(&gfx_effects);
         let (cols, rows) = self.term.size();
         let attach = self.attach.as_mut().expect("attachment");
         attach.reset_output(&screen);
@@ -3003,7 +3082,13 @@ impl Session {
         let cut = if let Some(scroll) = self.attach.as_mut().and_then(|a| a.scroll.as_mut()) {
             self.term.feed_with_effects(bytes, &mut scroll.parser, &mut scroll.effects)
         } else {
-            self.term.feed_to_ground(bytes)
+            let cut = self.term.feed_to_ground(bytes);
+            if self.attach.as_ref().is_none_or(|a| a.syncing_until.is_none()) {
+                // Detached or raw-streaming sessions do not consume incremental
+                // graphics queues; clear them so memory stays strictly bounded.
+                self.term.graphics_mut().clear_pending();
+            }
+            cut
         };
         if cut > 0 {
             self.tail.clear();
@@ -3052,10 +3137,16 @@ impl Session {
             // A disconnected or slow viewer has the same memory bound as
             // the normal output stream. These are complete side effects;
             // dropping them cannot split a sequence in the next frame.
-            if scroll.effects.bytes.len() > OUTPUT_BACKLOG { scroll.effects.bytes.clear(); }
+            if scroll.effects.bytes.len() > OUTPUT_BACKLOG + crate::terminal_ext::MAX_OSC52_BYTES {
+                scroll.effects.bytes.clear();
+            }
             for event in events {
                 let reply = match event {
-                    Event::PtyWrite(reply) if reply != LOCAL_DA1 => Some(reply.into_bytes()),
+                    Event::PtyWrite(reply)
+                        if reply != LOCAL_DA1 && !crate::terminal::is_local_da2_reply(&reply) =>
+                    {
+                        Some(reply.into_bytes())
+                    }
                     _ => None,
                 };
                 if let Some(reply) = reply.filter(|reply| self.pty_in.len() + reply.len() <= INPUT_BACKLOG) { self.pty_in.extend(reply); }

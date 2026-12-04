@@ -4,10 +4,15 @@
 use super::{next_unit, Unit, PARTIAL_WAIT};
 use crate::proto::{ScrollRequest, ScrollStatus};
 use crate::terminal::{
-    find_scroll_moves, plan_row_diff_into_bytes, plan_row_diff_with, restore_row_tail,
-    same_row_cells, Attr, DiffScratch, Effects, RowDiffPlan, RowSnapshot, Terminal, LOCAL_DA1,
+    find_scroll_moves, find_split_scroll_moves, is_local_da2_reply, plan_row_diff_into_bytes,
+    plan_row_diff_with, restore_row_tail, same_row_cells, Attr, DiffScratch, Effects, RowDiffPlan,
+    RowSnapshot, Terminal, LOCAL_DA1,
 };
+use crate::terminal_ext::{parse_decrpm, SideState};
 use alacritty_terminal::event::{Event, WindowSize};
+use alacritty_terminal::grid::Row;
+use alacritty_terminal::index::Column;
+use alacritty_terminal::term::cell::Cell as GridCell;
 use alacritty_terminal::vte::Parser;
 #[cfg(test)]
 use std::fmt::Write as _;
@@ -83,10 +88,29 @@ pub(super) struct Viewport {
     pixel_mouse: bool,
     last_modes: Option<crate::terminal::DisplayModesKey>,
     diff_scratch: DiffScratch,
+    /// True for ordinary managed sessions (`FEATURE_SCROLL`), false for `--tmux` passthrough Viewport.
+    server_scroll: bool,
+    /// True when the physical terminal answered `DECRQM(?69)` with supported (1 or 2).
+    declrmm_supported: bool,
+    declrmm_requested: bool,
+    last_side_state: SideState,
+    emitted_marks: u64,
+    emitted_sized: u64,
+    inband_2048_active: bool,
 }
 
 impl Viewport {
     pub fn new(size: (u16, u16)) -> Self {
+        Self::new_with_scroll(size, true)
+    }
+
+    /// Viewport without server-managed history scrolling (`--tmux` sessions):
+    /// preserves tmux copy-mode/wheel/keys while enabling frame diff and `inspect`.
+    pub fn new_passthrough(size: (u16, u16)) -> Self {
+        Self::new_with_scroll(size, false)
+    }
+
+    fn new_with_scroll(size: (u16, u16), server_scroll: bool) -> Self {
         let mut terminal = Terminal::with_history(size.0, size.1, 0);
         terminal.capture_events();
         Self {
@@ -118,7 +142,28 @@ impl Viewport {
             pixel_mouse: false,
             last_modes: None,
             diff_scratch: DiffScratch::default(),
+            server_scroll,
+            declrmm_supported: false,
+            declrmm_requested: false,
+            last_side_state: SideState::default(),
+            emitted_marks: 0,
+            emitted_sized: 0,
+            inband_2048_active: false,
         }
+    }
+
+
+    pub fn server_scroll(&self) -> bool {
+        self.server_scroll
+    }
+
+    fn push_inband_resize(&mut self) {
+        let (cols, rows) = self.terminal.size();
+        let px_w = u32::from(cols) * u32::from(self.cell_size.0);
+        let px_h = u32::from(rows) * u32::from(self.cell_size.1);
+        self.replies.extend_from_slice(
+            format!("\x1b[48;{rows};{cols};{px_h};{px_w}t").as_bytes(),
+        );
     }
 
     pub fn set_inspecting(&mut self, enabled: bool) {
@@ -143,6 +188,9 @@ impl Viewport {
     pub fn resize(&mut self, size: (u16, u16)) {
         self.terminal.resize(size.0, size.1);
         self.invalidate();
+        if self.terminal.mode_enabled(2048) {
+            self.push_inband_resize();
+        }
         self.refresh_cell_size();
     }
 
@@ -222,16 +270,30 @@ impl Viewport {
             since = None;
             if self.cell_size_requested {
                 if let Some(size) = cell_size_report(raw) {
+                    let changed = self.cell_size != (0, 0) && self.cell_size != size;
                     self.cell_size = size;
+                    self.terminal.set_cell_px(size);
                     self.cell_size_requested = false;
                     self.dirty = true;
+                    if changed && self.terminal.mode_enabled(2048) {
+                        self.push_inband_resize();
+                    }
+                    continue;
+                }
+            }
+            if self.declrmm_requested {
+                if let Some((69, status)) = parse_decrpm(raw) {
+                    self.declrmm_supported = matches!(status, 1 | 2);
+                    self.declrmm_requested = false;
                     continue;
                 }
             }
             // The real terminal's DA1 answer stands in for the virtual
-            // terminal's, whose capabilities programs talk to.
+            // terminal's, whose capabilities programs talk to. Preserve Sixel
+            // (`;4`) when the host terminal advertises it, since `rsh` tracks
+            // Sixel graphics in `GraphicsStore`.
             if !self.pasting && unit == Unit::Report && raw.starts_with(b"\x1b[?") && raw.ends_with(b"c") {
-                out.extend_from_slice(LOCAL_DA1.as_bytes());
+                out.extend_from_slice(filter_da1_reply(raw));
                 continue;
             }
             if raw == b"\x1b[200~" {
@@ -251,7 +313,7 @@ impl Viewport {
                     self.scroll_until = Some(now + std::time::Duration::from_millis(100));
                 }
                 let lines = if released { None } else { wheel_lines(button) };
-                if !window && self.scrolling {
+                if self.server_scroll && !window && self.scrolling {
                     if let Some(lines) = lines {
                         self.scroll(lines);
                     }
@@ -260,11 +322,11 @@ impl Viewport {
                         out.extend(self.terminal.mouse_report(button, x, y, released));
                     }
                 } else if let Some(lines) = lines.filter(|_| !window) {
-                    if !self.terminal.alt_screen() {
+                    if self.server_scroll && !self.terminal.alt_screen() {
                         if lines > 0 || self.scrolling {
                             self.scroll(lines);
                         }
-                    } else {
+                    } else if self.terminal.alt_screen() {
                         // Full-screen programs without mouse reporting retain
                         // the usual alternate-screen wheel-as-arrow behavior.
                         let arrow = if lines > 0 { b'A' } else { b'B' };
@@ -286,13 +348,13 @@ impl Viewport {
             let page = i32::from(self.terminal.size().1.saturating_sub(1).max(1));
             let scrolled = self.scrolling;
             let alt = self.terminal.alt_screen();
-            if !window && !alt && (raw == b"\x1b[5;2~" || scrolled && raw == b"\x1b[5~") {
+            if self.server_scroll && !window && !alt && (raw == b"\x1b[5;2~" || scrolled && raw == b"\x1b[5~") {
                 self.scroll(page);
-            } else if !window && !alt && (raw == b"\x1b[6;2~" || scrolled && raw == b"\x1b[6~") {
+            } else if self.server_scroll && !window && !alt && (raw == b"\x1b[6;2~" || scrolled && raw == b"\x1b[6~") {
                 if scrolled {
                     self.scroll(-page);
                 }
-            } else if !window && scrolled && raw == b"\x1b" {
+            } else if self.server_scroll && !window && scrolled && raw == b"\x1b" {
                 self.live();
             } else {
                 if !matches!(unit, Unit::Report) {
@@ -349,7 +411,9 @@ impl Viewport {
         let (cols, rows) = self.terminal.size();
         for event in self.terminal.take_events() {
             match event {
-                Event::PtyWrite(reply) if reply != LOCAL_DA1 => self.replies.extend_from_slice(reply.as_bytes()),
+                Event::PtyWrite(reply) if reply != LOCAL_DA1 && !is_local_da2_reply(&reply) => {
+                    self.replies.extend_from_slice(reply.as_bytes());
+                }
                 Event::TextAreaSizeRequest(format) => self.replies.extend_from_slice(
                     format(WindowSize {
                         num_lines: rows,
@@ -362,6 +426,11 @@ impl Viewport {
                 _ => {}
             }
         }
+        let now_2048 = self.terminal.mode_enabled(2048);
+        if now_2048 && !self.inband_2048_active {
+            self.push_inband_resize();
+        }
+        self.inband_2048_active = now_2048;
         self.dirty |= !bytes.is_empty();
     }
 
@@ -420,10 +489,12 @@ impl Viewport {
     pub fn draw_into(&mut self, out: &mut Vec<u8>) {
         if !self.started {
             out.extend_from_slice(b"\x1b[?1049h\x1b[2J");
-            // Cell dimensions answer pixel size queries from remote apps.
-            // This report is consumed locally.
-            out.extend_from_slice(b"\x1b[16t");
+            // Cell dimensions answer pixel size queries from remote apps, and
+            // DECRQM(?69) probes DECLRMM for split-pane hardware scrolling.
+            // Both reports are consumed locally.
+            out.extend_from_slice(b"\x1b[16t\x1b[?69$p");
             self.cell_size_requested = true;
+            self.declrmm_requested = true;
             self.started = true;
         }
         out.append(&mut self.effects.bytes);
@@ -699,11 +770,30 @@ impl Viewport {
             }
         }
         self.pixel_mouse = self.terminal.pixel_mouse() && self.cell_size.1 > 0;
-        let mode_key = self.terminal.display_modes_key(self.pixel_mouse);
+        let mode_key = self.terminal.display_modes_key(self.pixel_mouse, self.server_scroll);
         if self.last_modes != Some(mode_key) {
-            out.extend_from_slice(&self.terminal.display_modes(self.pixel_mouse));
+            out.extend_from_slice(&self.terminal.display_modes(self.pixel_mouse, self.server_scroll));
             self.last_modes = Some(mode_key);
         }
+        // Emit stateful OSC diffs, position-anchored prompt marks (OSC 133/633),
+        // Kitty text sizing (OSC 66), and inline graphics AFTER body diff and
+        // BEFORE restoring the live cursor. On initial frame or after `ED`,
+        // emit full restores once without duplicating queued image transmits.
+        let full_restore = ed_used || prev_rows_len == 0;
+        let mut ext = Vec::new();
+        self.terminal.emit_incremental_extensions(
+            &self.last_side_state,
+            &mut self.emitted_marks,
+            &mut self.emitted_sized,
+            full_restore,
+            full_restore,
+            full_restore,
+            &mut ext,
+        );
+        if !ext.is_empty() {
+            out.extend_from_slice(&ext);
+        }
+        self.last_side_state = self.terminal.side_state().clone();
         if self.offset == 0 && self.terminal.cursor_visible() {
             let (row, col) = self.terminal.cursor();
             out.extend_from_slice(format!("\x1b[{};{}H\x1b[?25h", row + 1, col + 1).as_bytes());
@@ -893,6 +983,135 @@ impl Viewport {
                 plans: after_plans,
             });
         }
+        // When the physical terminal supports DECLRMM (`CSI ? 69 h` + `DECSLRM`)
+        // and full-width scrolling did not win (e.g. left/right split panes in
+        // tmux or vim), try horizontal-margin-restricted vertical scrolling.
+        if self.declrmm_supported && result.accepted.is_empty() {
+            let split_moves = find_split_scroll_moves(
+                current,
+                previous,
+                &blank.line,
+                blank.hash,
+                cols,
+                |r| &next[r].line,
+                |r| &self.rows[r].line,
+            );
+            for sm in split_moves {
+                let m = sm.scroll;
+                let (top, bottom, k) = (m.top, m.bottom, m.k);
+                let (left, right) = (sm.left, sm.right);
+                let n = k.unsigned_abs();
+                let control = format!(
+                    "\x1b[0m\x1b[?69h\x1b[{};{}r\x1b[{};{}s\x1b[{};{}H\x1b[{}{}\x1b[r\x1b[?69l",
+                    top + 1,
+                    bottom + 1,
+                    left + 1,
+                    right,
+                    top + 1,
+                    left + 1,
+                    n,
+                    if k > 0 { 'S' } else { 'T' }
+                );
+                // Simulate shifting only `left..right` on `self.rows[top..=bottom]`.
+                let mut simulated: Vec<RowSnapshot> = Vec::with_capacity(bottom + 1 - top);
+                for row in top..=bottom {
+                    let from = row as isize + k;
+                    let src_row: &Row<GridCell> = if from >= top as isize && from <= bottom as isize {
+                        &self.rows[from as usize].line
+                    } else {
+                        &blank.line
+                    };
+                    let mut merged = (*self.rows[row].line).clone();
+                    for c in left..right.min(cols) {
+                        merged[Column(c)] = src_row[Column(c)].clone();
+                    }
+                    simulated.push(RowSnapshot::of(merged, cols));
+                }
+                let mut after = control.len();
+                let mut pen_after = Attr::default();
+                let mut after_plans = if cache_plans {
+                    Vec::with_capacity(bottom + 1 - top)
+                } else {
+                    Vec::new()
+                };
+                for (idx, row) in (top..=bottom).enumerate() {
+                    let cur = &next[row];
+                    let prev = &simulated[idx];
+                    if cur.hash == prev.hash && same_row_cells(&cur.line, &prev.line, cur.cols) {
+                        if cache_plans {
+                            after_plans.push(None);
+                        }
+                        continue;
+                    }
+                    if let Some(plan) = plan_row_diff_with(
+                        row,
+                        &cur.line,
+                        Some(&prev.line),
+                        cur.cols,
+                        pen_after,
+                        false,
+                        &mut self.diff_scratch,
+                    ) {
+                        after += plan.bytes.len();
+                        pen_after = plan.pen;
+                        if cache_plans {
+                            after_plans.push(Some(plan));
+                        }
+                    } else if cache_plans {
+                        after_plans.push(None);
+                    }
+                }
+                let mut before = 0usize;
+                let mut pen_before = Attr::default();
+                let mut scroll_wins = false;
+                for (row, cur) in next.iter().enumerate().take(bottom + 1).skip(top) {
+                    let old = &self.rows[row];
+                    if cur.hash == old.hash && same_row_cells(&cur.line, &old.line, cur.cols) {
+                        continue;
+                    }
+                    if let Some(plan) = plan_row_diff_with(
+                        row,
+                        &cur.line,
+                        Some(&old.line),
+                        cur.cols,
+                        pen_before,
+                        false,
+                        &mut self.diff_scratch,
+                    ) {
+                        before += plan.bytes.len();
+                        pen_before = plan.pen;
+                        if before > after {
+                            scroll_wins = true;
+                            break;
+                        }
+                    }
+                }
+                if !scroll_wins && after >= before {
+                    continue;
+                }
+                for (idx, row) in (top..=bottom).enumerate() {
+                    self.rows[row] = simulated[idx].clone();
+                }
+                let exposed = if k > 0 {
+                    (bottom + 1 - n)..(bottom + 1)
+                } else {
+                    top..(top + n)
+                };
+                if self.inspecting {
+                    let painted = &mut self.inspect_painted[top..=bottom];
+                    painted.fill(None);
+                }
+                result.rejected.retain(|b| b.bottom < top || b.top > bottom);
+                result.accepted.push(ShiftBlock {
+                    control: control.into_bytes(),
+                    top,
+                    bottom,
+                    moved: m.a..m.b,
+                    exposed,
+                    plans: after_plans,
+                });
+            }
+        }
         result
     }
 
@@ -902,7 +1121,10 @@ impl Viewport {
         }
         self.started = false;
         self.last_modes = None;
-        b"\x1b[?2026l\x1b[<99u\x1b[>4;0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[0 q\x1b[?7h\x1b[?25h\x1b[?1049l".to_vec()
+        let mut out = b"\x1b[?2026l\x1b[?69l\x1b[<99u\x1b[>4;0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?2027l\x1b[?2031l\x1b[?2048l\x1b[?1l\x1b>\x1b[0 q\x1b[?7h\x1b[?25h\x1b[?1049l".to_vec();
+        self.terminal.side_state().emit_reset(&mut out);
+        self.terminal.graphics().emit_reset(&mut out);
+        out
     }
 }
 
@@ -1028,6 +1250,16 @@ fn mouse_input(raw: &[u8]) -> Option<MouseInput> {
         }
     }
     Some(MouseInput::Incomplete)
+}
+
+fn filter_da1_reply(raw: &[u8]) -> &'static [u8] {
+    let params = &raw[3..raw.len() - 1];
+    let has_sixel = params.split(|&b| b == b';').skip(1).any(|p| p == b"4");
+    if has_sixel {
+        b"\x1b[?62;4c"
+    } else {
+        LOCAL_DA1.as_bytes()
+    }
 }
 
 fn cell_size_report(raw: &[u8]) -> Option<(u16, u16)> {
@@ -1545,7 +1777,7 @@ mod tests {
         let terminal = Terminal::with_size(80, 5);
         for (pixel, expected) in [(false, 1006), (true, 1016)] {
             let mut encoding = Encoding::default();
-            Parser::new().advance(&mut encoding, &terminal.display_modes(pixel));
+            Parser::new().advance(&mut encoding, &terminal.display_modes(pixel, true));
             assert_eq!(encoding.0, expected);
         }
     }
@@ -1687,16 +1919,18 @@ mod tests {
         view.draw();
         view.feed(b"\x1b]11;?\x07\x1b[c\x1b[0c\x1b[5n");
         view.feed(b"\x1bZ\x1b[0;1c\x1b[>c");
-        // DA2 is still answered here; DA1 and DECID are not.
+        // DA1, DECID, and DA2 are forwarded to the real terminal; DSR (`CSI 5 n`) is answered locally.
         let replies = String::from_utf8_lossy(&view.replies).into_owned();
-        assert!(replies.starts_with("\x1b[0n\x1b[>0;") && replies.ends_with(";1c") && !replies.contains("?6c"), "{replies:?}");
+        assert_eq!(replies, "\x1b[0n", "{replies:?}");
         let output = view.draw();
-        assert!(String::from_utf8_lossy(&output).contains("\x1b]11;?\x07\x1b[c\x1b[c"));
-        assert_eq!(String::from_utf8_lossy(&output).matches("\x1b[c").count(), 4, "DA1, CSI 0 c, DECID, CSI 0;1 c");
-        // The real terminal's answer (sixel and all) reaches the program as
-        // the virtual terminal's.
+        let output_str = String::from_utf8_lossy(&output);
+        assert!(output_str.contains("\x1b]11;?\x07\x1b[c\x1b[c"));
+        assert!(output_str.contains("\x1b[>c"), "DA2 must be forwarded to the real terminal");
+        assert_eq!(output_str.matches("\x1b[c").count(), 4, "DA1, CSI 0 c, DECID, CSI 0;1 c");
+        // The real terminal's DA1 preserves Sixel (`;4`) when present and falls back to LOCAL_DA1 otherwise.
         let now = Instant::now();
-        assert_eq!(view.input(b"\x1b]11;rgb:0/0/0\x07\x1b[?62;4;22c", false, now), b"\x1b]11;rgb:0/0/0\x07\x1b[?6c");
+        assert_eq!(view.input(b"\x1b]11;rgb:0/0/0\x07\x1b[?62;4;22c", false, now), b"\x1b]11;rgb:0/0/0\x07\x1b[?62;4c");
+        assert_eq!(view.input(b"\x1b[?62;22c", false, now), b"\x1b[?6c");
     }
 
     #[test]
@@ -2113,5 +2347,183 @@ mod tests {
                 "alert_active failed to suppress badge at cols={cols}"
             );
         }
+    }
+
+    #[test]
+    fn viewport_declrmm_probe_and_split_pane_scroll() {
+        let mut view = Viewport::new((40, 10));
+        let init = view.draw();
+        let init_str = String::from_utf8_lossy(&init);
+        assert!(init_str.contains("\x1b[16t"), "must probe cell pixel size");
+        assert!(init_str.contains("\x1b[?69$p"), "must probe DECLRMM support via DECRQM");
+
+        // Host confirms DECLRMM support (`status = 2`, reset/supported); reply consumed locally.
+        let now = Instant::now();
+        assert!(view.input(b"\x1b[?69;2$y", false, now).is_empty());
+        assert!(view.declrmm_supported);
+
+        // Draw a 50:50 split pane: left pane cols 0..19, vertical bar col 19, right pane cols 20..40.
+        let left_line = |n: usize| -> String {
+            let word = ["alpha", "bravo", "charl", "delta", "echo_", "foxtr", "golf_", "hotel", "india", "julie", "kilo_"][n % 11];
+            format!("{n:02}-{word}-{:04x}-left", (n * 7919 + 13) & 0xffff)
+        };
+        let mut frame1 = String::from("\x1b[H\x1b[2J");
+        for r in 0..10 {
+            let _ = write!(frame1, "\x1b[{};1H{:<19}|R{r:02}-right-static---", r + 1, left_line(r));
+        }
+        view.feed(frame1.as_bytes());
+        let _ = view.draw();
+
+        // Scroll ONLY the left pane up by 1 line while right pane stays identical.
+        let mut frame2 = String::new();
+        for r in 0..9 {
+            let _ = write!(frame2, "\x1b[{};1H{:<19}", r + 1, left_line(r + 1));
+        }
+        let _ = write!(frame2, "\x1b[10;1H{:<19}", left_line(10));
+        view.feed(frame2.as_bytes());
+        let delta = view.draw();
+        let delta_str = String::from_utf8_lossy(&delta);
+        assert!(delta_str.contains("\x1b[?69h"), "expected DECLRMM enable on split-pane scroll: {delta_str:?}");
+        assert!(delta_str.contains("\x1b[1;13s"), "expected minimal DECSLRM left pane 1..13: {delta_str:?}");
+        assert!(delta_str.contains("\x1b[1S"), "expected hardware scroll-up inside split pane: {delta_str:?}");
+        assert!(delta_str.contains("\x1b[?69l"), "must disable DECLRMM after split scroll: {delta_str:?}");
+        assert!(!delta_str.contains("01-bravo"), "scrolled rows 1..9 must be reused via DECLRMM, not redrawn");
+        assert!(delta_str.contains("10-kilo_"), "newly revealed bottom row must be painted");
+
+        // When host reports DECLRMM unsupported (`status = 0`), fall back cleanly without `?69h`.
+        let mut view2 = Viewport::new((40, 10));
+        let _ = view2.draw();
+        assert!(view2.input(b"\x1b[?69;0$y", false, now).is_empty());
+        assert!(!view2.declrmm_supported);
+        view2.feed(frame1.as_bytes());
+        let _ = view2.draw();
+        view2.feed(frame2.as_bytes());
+        let delta2 = view2.draw();
+        assert!(!String::from_utf8_lossy(&delta2).contains("\x1b[?69h"));
+    }
+
+    #[test]
+    fn viewport_mode_2048_in_band_resize_and_finish_cleanup() {
+        let mut view = Viewport::new((80, 24));
+        let _ = view.draw();
+        let now = Instant::now();
+        // Report cell size 8x16 px (CSI 6;16;8 t).
+        assert!(view.input(b"\x1b[6;16;8t", false, now).is_empty());
+        assert_eq!(view.cell_size, (8, 16));
+
+        // Enable Mode 2048 (in-band resize) + Mode 2027 + Mode 2031 + progress bar + pointer + Kitty graphic.
+        view.feed(b"\x1b[?2048h\x1b[?2027h\x1b[?2031h\x1b]9;4;1;60\x07\x1b]22;pointer\x07\x1b_Ga=T,f=100,i=1,c=2,r=1;iVBORw==\x1b\\");
+        let drawn = view.draw();
+        let drawn_str = String::from_utf8_lossy(&drawn);
+        assert!(!drawn_str.contains("\x1b[?2048h"), "Viewport synthesizes CSI 48 t itself; must not duplicate via physical ?2048h");
+        assert!(drawn_str.contains("\x1b[?2027h"));
+        assert!(drawn_str.contains("\x1b[?2031h"));
+        assert!(drawn_str.contains("\x1b]9;4;1;60\x07"));
+        assert!(drawn_str.contains("\x1b]22;pointer\x1b\\"));
+        // Graphics must NOT be emitted twice on the initial draw.
+        assert_eq!(drawn_str.matches("\x1b_Ga=t,i=1").count(), 1, "double-emitted Kitty image on first frame: {drawn_str:?}");
+        // Initial Mode 2048 notification emitted automatically upon enabling.
+        let initial_reply = String::from_utf8_lossy(&view.replies).into_owned();
+        assert!(initial_reply.contains("\x1b[48;24;80;384;640t"), "got {initial_reply:?}");
+        view.replies.clear();
+
+        // Resizing emits updated CSI 48 report with pixel dimensions.
+        view.resize((100, 30));
+        let resize_reply = String::from_utf8_lossy(&view.replies).into_owned();
+        assert_eq!(resize_reply, "\x1b[48;30;100;480;800t");
+
+        // Detach/finish cleans up every mode and stateful extension.
+        let finish = view.finish();
+        let finish_str = String::from_utf8_lossy(&finish);
+        assert!(finish_str.contains("\x1b[?69l"));
+        assert!(finish_str.contains("\x1b[?2027l"));
+        assert!(finish_str.contains("\x1b[?2031l"));
+        assert!(finish_str.contains("\x1b[?2048l"));
+        assert!(finish_str.contains("\x1b]9;4;0\x07"));
+        assert!(finish_str.contains("\x1b]22;\x1b\\"));
+        assert!(finish_str.contains("\x1b_Ga=d,d=A,q=2\x1b\\"));
+    }
+
+    #[test]
+    fn viewport_passthrough_mode_inspects_without_hijacking_scroll_or_wheel() {
+        let mut view = Viewport::new_passthrough((80, 10));
+        assert!(!view.server_scroll());
+        view.set_inspecting(true);
+        view.feed(b"tmux pane line\r\n");
+        let out = view.draw();
+        assert!(String::from_utf8_lossy(&out).contains("[inspect]"));
+        let now = Instant::now();
+        // Shift+PageUp and SGR wheel pass straight through to tmux instead of entering rsh scroll.
+        assert_eq!(view.input(b"\x1b[5;2~", false, now), b"\x1b[5;2~");
+        assert!(!view.interactive);
+        assert_eq!(view.request.position, 0);
+        // Enable mouse in remote tmux: wheel event forwards cleanly without local scroll.
+        view.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(view.input(b"\x1b[<64;10;5M", false, now), b"\x1b[<64;10;5M");
+        assert!(!view.interactive);
+    }
+
+    #[test]
+    fn viewport_forwards_dcs_xtgettcap_decrqss_xtversion_and_theme_query() {
+        let mut view = Viewport::new((80, 10));
+        let _ = view.draw();
+        view.feed(b"\x1bP+q544e\x1b\\\x1bP$qm\x1b\\\x1b[>0q\x1b[?996n\x1b[=c");
+        let drawn = view.draw();
+        let s = String::from_utf8_lossy(&drawn);
+        assert!(s.contains("\x1bP+q544e\x1b\\"), "XTGETTCAP missing: {s:?}");
+        assert!(s.contains("\x1bP$qm\x1b\\"), "DECRQSS missing: {s:?}");
+        assert!(s.contains("\x1b[>0q"), "XTVERSION missing: {s:?}");
+        assert!(s.contains("\x1b[?996n"), "CSI ? 996 n theme query missing: {s:?}");
+        assert!(s.contains("\x1b[=c"), "DA3 missing: {s:?}");
+    }
+
+    #[test]
+    fn viewport_preserves_large_osc52_above_256kib_without_truncation() {
+        let mut view = Viewport::new((80, 10));
+        let _ = view.draw();
+        let payload = "A".repeat(512 * 1024);
+        let seq = format!("\x1b]52;c;{payload}\x07");
+        view.feed(seq.as_bytes());
+        let drawn = view.draw();
+        assert!(
+            String::from_utf8_lossy(&drawn).contains(&seq),
+            "512 KiB OSC 52 must pass through Effects without truncation (drawn len = {})",
+            drawn.len()
+        );
+    }
+
+    #[test]
+    fn reviewer_regression_passthrough_mouse_off_and_wide_declrmm_boundary() {
+        // 1. Passthrough viewport (`--tmux --inspect`) must NOT force mouse tracking when tmux has mouse off.
+        let mut pt = Viewport::new_passthrough((80, 10));
+        pt.set_inspecting(true);
+        pt.feed(b"plain tmux\r\n");
+        let drawn = pt.draw();
+        let s = String::from_utf8_lossy(&drawn);
+        assert!(!s.contains("\x1b[?1000h"), "passthrough viewport must not enable mouse when remote mouse is off: {s:?}");
+
+        // 2. Wide CJK glyph straddling split margin must reject DECLRMM split-scroll candidate.
+        let mut view = Viewport::new((40, 10));
+        let _ = view.draw();
+        let now = Instant::now();
+        assert!(view.input(b"\x1b[?69;2$y", false, now).is_empty());
+        let mut f1 = String::from("\x1b[H\x1b[2J");
+        for r in 0..10 {
+            let _ = write!(f1, "\x1b[{};1H{:02}-abcdefghi한|RIGHT-{r:02}-static", r + 1, r);
+        }
+        view.feed(f1.as_bytes());
+        let _ = view.draw();
+        // Scroll cols 0..12 while `한` sits across cols 12..13 (boundary straddle if col_hi lands on 13).
+        let mut f2 = String::new();
+        for r in 0..9 {
+            let _ = write!(f2, "\x1b[{};1H{:02}-abcdefghi", r + 1, r + 1);
+        }
+        let _ = write!(f2, "\x1b[10;1H10-abcdefghi");
+        view.feed(f2.as_bytes());
+        let delta = view.draw();
+        assert!(
+            !String::from_utf8_lossy(&delta).contains("\x1b[?69h"),
+            "must not emit DECLRMM when wide glyph touches margin boundary"
+        );
     }
 }

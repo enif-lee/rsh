@@ -142,7 +142,7 @@ Type these keys at the start of a line:
 | `~l` | Open the session list; `m` renames the selected session |
 | `~m` | Rename the current rsh or tmux session |
 | `~,` | Open settings; arrows navigate and change values, Enter activates |
-| `~i` | Toggle frame diff inspect (ordinary sessions) |
+| `~i` | Toggle frame diff inspect (interactive sessions, including `--tmux`) |
 | `~r` | Request a repaint |
 | `~h` | Show escape-key help |
 | `~~` | Send a literal tilde |
@@ -200,26 +200,40 @@ The client compares consecutive visible frames to detect row movement in
 either direction, including a TUI transcript between a fixed title and input
 area. When it reduces output bytes, it scrolls only that body region and
 updates the remaining changed rows with the same cell-versus-row cost check.
+When the local terminal confirms `DECLRMM` (`CSI ? 69 $ p`) support, vertical
+splits (side-by-side panes) also use left/right-margin hardware scrolling
+(`DECSLRM`) on the client output path.
 Detection uses frame contents rather than wheel events or history offsets;
 resizing forces a fresh render.
 
-Use `rsh --inspect <host> [name]` to enable both header statistics (`fps`,
-`RTT`, `KB/s`) and the client's body frame diff overlay, or toggle frame diff
-inspect via `~,` settings or `~i` at the start of a line during an ordinary
-session: faint **green** rows moved and were reused, faint **amber** spans
-were patched at the cell level, faint **red** rows were rewritten in full,
-and faint **gray** cells stayed unchanged. `[inspect]` marks the mode in the
-header.
+Use `rsh --inspect <host> [name]` (or `rsh --tmux --inspect <host> [name]`) to
+enable both header statistics (`fps`, `RTT`, `KB/s`) and the client's body frame
+diff overlay, or toggle frame diff inspect via `~,` settings or `~i` at the
+start of a line during any interactive session: faint **green** rows moved and
+were reused, faint **amber** spans were patched at the cell level, faint **red**
+rows were rewritten in full, and faint **gray** cells stayed unchanged.
+`[inspect]` marks the mode in the header.
+In `--tmux` sessions, the inspect viewport operates in passthrough mode so tmux
+keeps its own copy-mode and mouse handling.
 The diagnostic backgrounds leave the application and server history intact;
 toggling off restores original colors. Diagnostic colors follow reused rows
 and repaint only when needed. They still add drawing work, so disable
 inspect mode when measuring render time or throughput.
-Frame diff inspect is unavailable for tmux attachments and noninteractive output.
+Frame diff inspect is unavailable for noninteractive (piped) output.
 
-The local viewport renders text cells, colors and hyperlinks. Inline bitmap
-graphics protocols such as Kitty graphics and sixel are not supported by
-its terminal model. New ordinary interactive shells receive
-`TERM=xterm-256color` and `TERM_PROGRAM=rsh` to describe this terminal host.
+In addition to text cells, colors, styled underlines, and `OSC 8` hyperlinks,
+`rsh` tracks and restores modern terminal extensions across reattach and live
+server upgrades (`RSHUP5`), and cleans them up on detach/exit so remote state
+never leaks into the local terminal:
+
+- **Stateful OSCs**: progress bar (`OSC 9;4`), working directory (`OSC 7`, `OSC 9;9`, `OSC 1337;CurrentDir`), pointer shape (`OSC 22`), dynamic palette & colors (`OSC 4/10/11/12` & `104/110/111/112`), and iTerm2 badges/user vars (`OSC 1337;SetBadgeFormat` / `SetUserVar`).
+- **Large clipboard & notifications**: `OSC 52` payloads up to 4 MiB (decoupled from the 256 KiB control-sequence cap) and configurable desktop notifications (`OSC 9`, `OSC 777;notify`, `OSC 99`, `OSC 1337;RequestAttention`) via `notifications` without blocking `OSC 9;4` or `OSC 9;9`.
+- **Capability queries & modern modes**: forwards `DCS` queries (`XTGETTCAP`, `DECRQSS`), `XTVERSION`, `DA2`/`DA3`, `CSI ? 996 n` theme queries, and nested `DCS tmux;` / GNU `screen` passthrough; answers `DECRQM` (`CSI ? <m> $ p`) accurately for `?2026`, `?2027`, `?2031`, `?2048`, `?1007`, and `?1016`; tracks `?2027` (grapheme width), `?2031` (color scheme updates), and `?2048` (in-band pixel resize `CSI 48 t`).
+- **Position-anchored shell integration & text sizing**: preserves `OSC 133` / `OSC 633` semantic prompt marks (including scrollback history) and `OSC 66` Kitty text sizing spans at their exact `(row, col)` coordinates across diffs, scrolls, and alternate-screen transitions.
+- **Inline graphics**: bounded per-session LRU store (32 MiB) for **Kitty Graphics** (`APC \x1b_G...`, chunked transfers, queries `a=q`, direct placements, deletions, and `U=1` Unicode Placeholders), **Sixel** (`DCS ... q`, preserving `;4` in `DA1` when the host terminal advertises it), and **iTerm2** (`OSC 1337;File=...`) with cell-size tracking (`CSI 16t`), scroll shifting, overwrite invalidation, reattach restore, and detach cleanup.
+
+New ordinary interactive shells receive `TERM=xterm-256color` and
+`TERM_PROGRAM=rsh` to describe this terminal host.
 
 Terminal output uses cyan for hosts/session names, magenta for session types,
 green/yellow for attachment state, and red for failures. The in-session `~l`
@@ -257,6 +271,7 @@ Use `rsh --help` for connection, server and forwarding options.
 ```yaml
 compress: always
 clipboard_read: false
+notifications: true
 show_stats: false
 inspect: false
 escape_key: "~"
@@ -265,7 +280,10 @@ auto_update: true
 
 `compress` accepts `always` (the default), `adaptive`, or `none`.
 `--compress` overrides the file setting. `clipboard_read: false` blocks
-remote OSC 52 clipboard reads; the default is `true`.
+remote OSC 52 clipboard reads; the default is `true`. `notifications: false`
+blocks desktop notification OSCs (`OSC 9;<msg>`, `OSC 777;notify`, `OSC 99`,
+`OSC 1337;RequestAttention`) while keeping `OSC 9;4` progress bars and `OSC 9;9`
+CWD updates; the default is `true`.
 
 `auto_update: false` stops the installed client (`~/.rsh/bin/rsh`) from
 checking for and installing new releases; the default is `true`.
@@ -291,13 +309,13 @@ Backspace, Tab, Enter, Ctrl-Z, Esc, NUL) cannot be the escape key.
 `RSH_ESCAPE_KEY` takes precedence.
 
 The `~,` settings window shows the version, host, session, peer and config
-path. Its **Session** scope changes clipboard reads, local echo prediction,
-header statistics and frame diff inspect immediately for the current
-connection. Its **Global** scope saves clipboard, compression, header
-statistics and frame diff inspect defaults for new attachments, and auto update,
-preserving other settings and comments; `--compress` and `--inspect` still take
-precedence. Auto update is a global setting only: the Session scope shows the
-saved value but does not change it.
+path. Its **Session** scope changes clipboard reads, notifications, local echo
+prediction, header statistics and frame diff inspect immediately for the current
+connection. Its **Global** scope saves clipboard, notifications, compression,
+header statistics and frame diff inspect defaults for new attachments, and auto
+update, preserving other settings and comments; `--compress` and `--inspect`
+still take precedence. Auto update is a global setting only: the Session scope
+shows the saved value but does not change it.
 “Prefix key” saves a new escape key and uses it at once, in either scope
 (unless `RSH_ESCAPE_KEY` sets the key of this rsh process): press Enter
 (or Left/Right), then the key (Esc cancels). Switch

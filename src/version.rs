@@ -13,7 +13,7 @@ pub fn build() -> &'static str {
 /// Wire format of packets; peers with another number cannot talk at all.
 pub const PROTOCOL: u32 = 4;
 
-/// `rsh --version`: `rsh 0.1.0 build 1a2b3c4d5e6f protocol 4 handoff 4 platform linux-x86_64`.
+/// `rsh --version`: `rsh 0.1.0 build 1a2b3c4d5e6f protocol 4 handoff 5 platform linux-x86_64`.
 pub fn describe() -> String {
     format!(
         "rsh {VERSION} build {} protocol {PROTOCOL} handoff {} platform {}",
