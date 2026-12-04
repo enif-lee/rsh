@@ -42,9 +42,16 @@ pub const MAX_SCROLLBACK_LIMIT: usize = 500_000;
 /// Older lines are continuously spilled to `kept` as compact ANSI strings.
 pub(crate) const HOT_HISTORY_CAP: usize = 2048;
 /// When alacritty's hot ring reaches this many lines, spill down to `SPILL_KEEP`.
-const SPILL_THRESHOLD: usize = 1024;
+/// Kept below alacritty's `MAX_CACHE_SIZE` (1000) so `shrink_lines` never triggers
+/// `truncate()`/`rezero()` + row deallocation/reallocation during active bursts.
+const SPILL_THRESHOLD: usize = 900;
 /// Hot lines retained in alacritty after an incremental spill during active output.
-const SPILL_KEEP: usize = 256;
+const SPILL_KEEP: usize = 100;
+/// Maximum byte chunk fed per `flush_slice_unit` when `history > HOT_HISTORY_CAP`:
+/// `SPILL_THRESHOLD - 1 + FLUSH_CHUNK_MAX < HOT_HISTORY_CAP`, so even a stream of
+/// bare `\n` bytes can never overflow alacritty's hot ring, while normal 1100-byte
+/// network datagrams are never split.
+const FLUSH_CHUNK_MAX: usize = 1140;
 /// History kept as alacritty's cells once output goes quiet (`trim`): 24
 /// bytes a cell, so older lines are kept as compact ANSI strings in `kept`.
 const RECENT_HISTORY: usize = 100;
@@ -1018,33 +1025,155 @@ impl RowHashCache {
     }
 }
 
-/// One compacted scrollback row stored outside alacritty's hot cell ring.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HistoryLine {
-    /// Column-independent ANSI representation (`render_row_for_history`).
-    ansi: String,
-    /// True when the original physical row ended with `Flags::WRAPLINE`
-    /// (soft-wrapped continuation into the next row), enabling lossless reflow.
+const HISTORY_CHUNK_LINES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LineMeta {
+    end: u32,
     wrapped: bool,
+}
+
+/// Contiguous byte arena storing up to `HISTORY_CHUNK_LINES` compacted rows,
+/// avoiding per-line heap allocations and cold pointer chasing during bursts.
+struct HistoryChunk {
+    data: Vec<u8>,
+    lines: Vec<LineMeta>,
+    head: usize,
+}
+
+impl HistoryChunk {
+    fn new() -> Self {
+        Self {
+            data: Vec::with_capacity(64 * 1024),
+            lines: Vec::with_capacity(HISTORY_CHUNK_LINES),
+            head: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.data.clear();
+        self.lines.clear();
+        self.head = 0;
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.lines.len() - self.head
+    }
+
+    #[inline]
+    fn line(&self, idx: usize) -> (&[u8], bool) {
+        let slot = self.head + idx;
+        let start = if slot == 0 { 0 } else { self.lines[slot - 1].end as usize };
+        let meta = self.lines[slot];
+        (&self.data[start..meta.end as usize], meta.wrapped)
+    }
 }
 
 /// Compacted scrollback older than alacritty's hot ring, all at width `cols`.
 struct ScrollbackStore {
-    lines: VecDeque<HistoryLine>,
+    chunks: VecDeque<HistoryChunk>,
+    spare: Option<HistoryChunk>,
+    total_lines: usize,
     cols: u16,
     gen: u64,
 }
 
 impl ScrollbackStore {
     fn new(cols: u16) -> Self {
-        Self { lines: VecDeque::new(), cols, gen: 1 }
+        Self {
+            chunks: VecDeque::new(),
+            spare: None,
+            total_lines: 0,
+            cols,
+            gen: 1,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.total_lines
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.total_lines == 0
     }
 
     fn clear(&mut self, cols: u16) {
-        if !self.lines.is_empty() || self.cols != cols {
-            self.lines.clear();
+        self.spare = None;
+        if self.total_lines > 0 || !self.chunks.is_empty() || self.cols != cols {
+            self.chunks.clear();
+            self.total_lines = 0;
             self.cols = cols;
             self.gen = self.gen.wrapping_add(1).max(1);
+        }
+    }
+
+    #[inline]
+    fn push_with(&mut self, wrapped: bool, write: impl FnOnce(&mut Vec<u8>)) {
+        let need_new = self
+            .chunks
+            .back()
+            .is_none_or(|c| c.lines.len() >= HISTORY_CHUNK_LINES || c.data.len() > 256 * 1024);
+        if need_new {
+            let mut chunk = self.spare.take().unwrap_or_else(HistoryChunk::new);
+            chunk.clear();
+            self.chunks.push_back(chunk);
+        }
+        let chunk = self.chunks.back_mut().expect("chunk just pushed");
+        write(&mut chunk.data);
+        let end = u32::try_from(chunk.data.len()).expect("history chunk exceeds 4 GiB");
+        chunk.lines.push(LineMeta { end, wrapped });
+        self.total_lines += 1;
+    }
+
+    fn drop_front(&mut self, mut count: usize) {
+        while count > 0 {
+            let Some(front) = self.chunks.front_mut() else {
+                break;
+            };
+            let avail = front.len();
+            if count >= avail {
+                count -= avail;
+                self.total_lines -= avail;
+                if let Some(popped) = self.chunks.pop_front() {
+                    if self.spare.is_none() && popped.data.capacity() <= 512 * 1024 {
+                        self.spare = Some(popped);
+                    }
+                }
+            } else {
+                front.head += count;
+                self.total_lines -= count;
+                break;
+            }
+        }
+    }
+
+    fn get(&self, mut idx: usize) -> (&[u8], bool) {
+        for chunk in &self.chunks {
+            let len = chunk.len();
+            if idx < len {
+                return chunk.line(idx);
+            }
+            idx -= len;
+        }
+        (&[], false)
+    }
+
+    fn for_each_from(&self, mut skip: usize, mut f: impl FnMut(&[u8], bool)) {
+        for chunk in &self.chunks {
+            let len = chunk.len();
+            if skip >= len {
+                skip -= len;
+                continue;
+            }
+            for i in skip..len {
+                let (bytes, wrapped) = chunk.line(i);
+                f(bytes, wrapped);
+            }
+            skip = 0;
         }
     }
 
@@ -1218,7 +1347,7 @@ impl Terminal {
         self.term.get_mut().resize(TermSize::new(usize::from(cols.max(2)), usize::from(rows)));
         self.hash_cache.get_mut().invalidate();
         self.view_window.get_mut().invalidate();
-        if self.kept.get_mut().lines.is_empty() {
+        if self.kept.get_mut().is_empty() {
             self.kept.get_mut().cols = cols;
         }
         self.extra.region = (0, usize::from(rows));
@@ -1877,8 +2006,8 @@ impl Terminal {
     }
 
     fn flush_slice(&mut self, bytes: &[u8]) {
-        if self.history > HOT_HISTORY_CAP && bytes.len() > SPILL_THRESHOLD {
-            for chunk in bytes.chunks(SPILL_THRESHOLD) {
+        if self.history > HOT_HISTORY_CAP && bytes.len() > FLUSH_CHUNK_MAX {
+            for chunk in bytes.chunks(FLUSH_CHUNK_MAX) {
                 self.flush_slice_unit(chunk);
             }
         } else {
@@ -1958,7 +2087,7 @@ impl Terminal {
         }
         if self.view_offset.get() > 0 {
             let hot = self.term.get_mut().grid().history_size();
-            let max_off = (self.kept.get_mut().lines.len() + hot).min(self.history);
+            let max_off = (self.kept.get_mut().len() + hot).min(self.history);
             if self.view_offset.get() > max_off {
                 self.view_offset.set(max_off);
             }
@@ -1976,29 +2105,28 @@ impl Terminal {
             // Ensure existing `kept` lines match current width before appending new ones.
             let needs_reflow = {
                 let kept = self.kept.get_mut();
-                !kept.lines.is_empty() && kept.cols != self.size.0
+                !kept.is_empty() && kept.cols != self.size.0
             };
             if needs_reflow {
-                self.ensure_kept_reflowed();
+                self.ensure_kept_reflowed_with_hot(hot);
             }
             let term = self.term.get_mut();
             let cols = term.columns();
             let kept = self.kept.get_mut();
             kept.cols = self.size.0;
             let max_kept = self.history.saturating_sub(keep);
-            for back in (keep + 1..=hot).rev() {
-                let row = &term.grid()[Line(-(back as i32))];
-                let wrapped = row_is_wrapped(row, cols);
-                let mut ansi = if max_kept > 0 && kept.lines.len() >= max_kept {
-                    let mut reused = kept.lines.pop_front().map(|h| h.ansi).unwrap_or_default();
-                    reused.clear();
-                    reused
-                } else {
-                    String::new()
-                };
-                render_row_for_history(&mut ansi, row, cols, wrapped);
-                if max_kept > 0 {
-                    kept.lines.push_back(HistoryLine { ansi, wrapped });
+            if max_kept > 0 {
+                let grid = term.grid();
+                for back in (keep + 1..=hot).rev() {
+                    let row = &grid[Line(-(back as i32))];
+                    let wrapped = row_is_wrapped(row, cols);
+                    kept.push_with(wrapped, |buf| {
+                        render_row_for_history(buf, row, cols, wrapped);
+                    });
+                }
+                if kept.len() > max_kept {
+                    let excess = kept.len() - max_kept;
+                    kept.drop_front(excess);
                 }
             }
             kept.bump();
@@ -2012,12 +2140,12 @@ impl Terminal {
         term.grid_mut().update_history(hot_cap);
         let recent = term.grid().history_size();
         let kept = self.kept.get_mut();
-        let mut popped = false;
-        while kept.lines.len() + recent > self.history {
-            kept.lines.pop_front();
-            popped = true;
+        if truncate {
+            kept.spare = None;
         }
-        if popped {
+        let excess = (kept.len() + recent).saturating_sub(self.history);
+        if excess > 0 {
+            kept.drop_front(excess);
             kept.bump();
         }
     }
@@ -2100,14 +2228,14 @@ impl Terminal {
             if kept.cols == target_cols {
                 return;
             }
-            if kept.lines.is_empty() {
+            if kept.is_empty() {
                 kept.cols = target_cols;
                 return;
             }
         }
-        let old_lines = {
+        let old_store = {
             let mut kept = self.kept.borrow_mut();
-            std::mem::take(&mut kept.lines)
+            std::mem::replace(&mut *kept, ScrollbackStore::new(target_cols))
         };
         let grid_cols = usize::from(target_cols.max(2));
         let mut reflow = Term::new(
@@ -2119,8 +2247,8 @@ impl Terminal {
             Events::default(),
         );
         let mut parser: Processor = Processor::new();
-        let mut new_lines: VecDeque<HistoryLine> = VecDeque::with_capacity(old_lines.len());
-        let drain_reflow = |reflow: &mut Term<Events>, out: &mut VecDeque<HistoryLine>| {
+        let mut new_store = ScrollbackStore::new(target_cols);
+        let drain_reflow = |reflow: &mut Term<Events>, out: &mut ScrollbackStore| {
             let h = reflow.grid().history_size();
             if h == 0 {
                 return;
@@ -2129,36 +2257,37 @@ impl Terminal {
             for back in (1..=h).rev() {
                 let row = &reflow.grid()[Line(-(back as i32))];
                 let wrapped = row_is_wrapped(row, cols);
-                let mut ansi = String::new();
-                render_row_for_history(&mut ansi, row, cols, wrapped);
-                out.push_back(HistoryLine { ansi, wrapped });
+                out.push_with(wrapped, |buf| {
+                    render_row_for_history(buf, row, cols, wrapped);
+                });
             }
             reflow.grid_mut().clear_history();
         };
         let mut last_wrapped = false;
-        for line in old_lines {
-            parser.advance(&mut reflow, line.ansi.as_bytes());
-            last_wrapped = line.wrapped;
-            if !line.wrapped {
+        old_store.for_each_from(0, |ansi, wrapped| {
+            parser.advance(&mut reflow, ansi);
+            last_wrapped = wrapped;
+            if !wrapped {
                 parser.advance(&mut reflow, b"\r\n");
             }
             if reflow.grid().history_size() >= SPILL_THRESHOLD {
-                drain_reflow(&mut reflow, &mut new_lines);
+                drain_reflow(&mut reflow, &mut new_store);
             }
-        }
+        });
         if last_wrapped {
             parser.advance(&mut reflow, b"\r\n");
         }
-        drain_reflow(&mut reflow, &mut new_lines);
+        drain_reflow(&mut reflow, &mut new_store);
         let max_kept = self.history.saturating_sub(hot);
-        while new_lines.len() > max_kept {
-            new_lines.pop_front();
+        if new_store.len() > max_kept {
+            let excess = new_store.len() - max_kept;
+            new_store.drop_front(excess);
         }
         {
             let mut kept = self.kept.borrow_mut();
-            kept.lines = new_lines;
-            kept.cols = target_cols;
-            kept.bump();
+            let next_gen = old_store.gen.wrapping_add(1).max(1);
+            *kept = new_store;
+            kept.gen = next_gen;
         }
         self.view_window.borrow_mut().invalidate();
         self.hash_cache.borrow_mut().invalidate();
@@ -2169,7 +2298,7 @@ impl Terminal {
     }
 
     fn scrollback_len_raw(&self, hot: usize) -> usize {
-        let kept_len = self.kept.borrow().lines.len();
+        let kept_len = self.kept.borrow().len();
         (kept_len + hot).min(self.history)
     }
 
@@ -2204,7 +2333,7 @@ impl Terminal {
         }
         let needs_reflow = {
             let kept = self.kept.borrow();
-            !kept.lines.is_empty() && kept.cols != self.size.0
+            !kept.is_empty() && kept.cols != self.size.0
         };
         if needs_reflow {
             self.ensure_kept_reflowed_with_hot(hot);
@@ -2233,13 +2362,14 @@ impl Terminal {
         );
         let mut parser: Processor = Processor::new();
         parser.advance(&mut scratch, b"\x1b[?7l");
-        let kept_len = kept.lines.len();
+        let kept_len = kept.len();
         for r in 0..first_hot_row {
             let back_into_kept = offset - hot - r;
             parser.advance(&mut scratch, b"\x1b[H\x1b[0m\x1b[2K");
             if back_into_kept <= kept_len {
                 let kept_idx = kept_len - back_into_kept;
-                parser.advance(&mut scratch, kept.lines[kept_idx].ansi.as_bytes());
+                let (ansi, _) = kept.get(kept_idx);
+                parser.advance(&mut scratch, ansi);
             }
             win.kept_rows.push(scratch.grid()[Line(0)].clone());
         }
@@ -2392,15 +2522,15 @@ impl Terminal {
         GraphicsStore::save_placements(&self.extra.saved_primary_placements, w);
         let kept = self.kept.borrow();
         let hot = self.term.borrow().grid().history_size();
-        let over = (kept.lines.len() + hot).saturating_sub(self.history);
-        let count = kept.lines.len().saturating_sub(over);
+        let over = (kept.len() + hot).saturating_sub(self.history);
+        let count = kept.len().saturating_sub(over);
         w.u32(self.history as u32);
         w.u16(kept.cols);
         w.u32(count as u32);
-        for line in kept.lines.iter().skip(over) {
-            w.u8(u8::from(line.wrapped));
-            w.bytes(line.ansi.as_bytes());
-        }
+        kept.for_each_from(over, |ansi, wrapped| {
+            w.u8(u8::from(wrapped));
+            w.bytes(ansi);
+        });
     }
 
     pub fn load_ext_state(&mut self, r: &mut Reader<'_>) -> Option<()> {
@@ -2428,7 +2558,7 @@ impl Terminal {
         if kept_len > MAX_SCROLLBACK_LIMIT {
             return None;
         }
-        let mut lines = VecDeque::with_capacity(kept_len.min(4096));
+        let mut store = ScrollbackStore::new(kept_cols);
         for _ in 0..kept_len {
             let wrapped = match r.u8()? {
                 0 => false,
@@ -2439,8 +2569,8 @@ impl Terminal {
             if raw.len() > MAX_SEQUENCE {
                 return None;
             }
-            let ansi = std::str::from_utf8(raw).ok()?.to_string();
-            lines.push_back(HistoryLine { ansi, wrapped });
+            std::str::from_utf8(raw).ok()?;
+            store.push_with(wrapped, |buf| buf.extend_from_slice(raw));
         }
         self.history = history;
         let hot_cap = history.min(HOT_HISTORY_CAP);
@@ -2460,9 +2590,9 @@ impl Terminal {
         }
         {
             let kept = self.kept.get_mut();
-            kept.lines = lines;
-            kept.cols = kept_cols;
-            kept.bump();
+            let next_gen = kept.gen.wrapping_add(1).max(1);
+            *kept = store;
+            kept.gen = next_gen;
         }
         if self.history > HOT_HISTORY_CAP
             && !self.term.get_mut().mode().contains(TermMode::ALT_SCREEN)
@@ -2895,7 +3025,7 @@ impl Terminal {
 
     /// Lines of `kept` past the history limit (alacritty's grew since).
     fn kept_over(&self) -> usize {
-        (self.kept.borrow().lines.len() + self.term.borrow().grid().history_size()).saturating_sub(self.history)
+        (self.kept.borrow().len() + self.term.borrow().grid().history_size()).saturating_sub(self.history)
     }
 
     pub fn scrollback_len(&self) -> usize {
@@ -2907,9 +3037,11 @@ impl Terminal {
     pub fn scrollback_line(&self, index: usize) -> String {
         self.ensure_kept_reflowed();
         let over = self.kept_over();
-        let kept_len = self.kept.borrow().lines.len() - over;
+        let kept_len = self.kept.borrow().len() - over;
         if index < kept_len {
-            return drawn_text(&self.kept.borrow().lines[over + index].ansi);
+            let kept = self.kept.borrow();
+            let (ansi, _) = kept.get(over + index);
+            return drawn_text(&String::from_utf8_lossy(ansi));
         }
         let index = index - kept_len;
         let term = self.term.borrow();
@@ -2984,12 +3116,13 @@ impl Terminal {
             let kept_count = if include_kept && scrollback > history {
                 self.ensure_kept_reflowed_with_hot(hot);
                 let kept_store = self.kept.borrow();
-                let usable = (kept_store.lines.len() + hot).min(self.history) - hot.min(self.history);
+                let usable = (kept_store.len() + hot).min(self.history) - hot.min(self.history);
                 let take = scrollback.saturating_sub(history).min(usable);
-                for line in kept_store.lines.range(kept_store.lines.len() - take..) {
-                    out.push_str(&line.ansi);
+                let skip = kept_store.len() - take;
+                kept_store.for_each_from(skip, |ansi, _| {
+                    out.push_str(&String::from_utf8_lossy(ansi));
                     out.push_str("\r\n");
-                }
+                });
                 take
             } else {
                 0
@@ -4481,66 +4614,103 @@ fn row_is_wrapped(row: &Row<GridCell>, cols: usize) -> bool {
     cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE)
 }
 
-/// Renders a grid row into a compact, column-independent ANSI string for `kept`.
+/// Renders a grid row into compact, column-independent UTF-8/ANSI bytes for `kept`.
 /// Omits absolute `\x1b[nG` jumps so the line can be losslessly reflowed to any
 /// width on resize, and preserves trailing spaces on soft-wrapped rows.
-fn render_row_for_history(out: &mut String, row: &Row<GridCell>, cols: usize, wrapped: bool) {
+fn render_row_for_history(out: &mut Vec<u8>, row: &Row<GridCell>, cols: usize, wrapped: bool) {
     use alacritty_terminal::vte::ansi::NamedColor;
-    let mut end = cols;
+    let cells: &[GridCell] = &row[..];
+    let mut end = cols.min(cells.len());
+    let def_fg = AnsiColor::Named(NamedColor::Foreground);
+    let def_bg = AnsiColor::Named(NamedColor::Background);
     if wrapped {
-        if end > 0 && row[Column(end - 1)].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+        if end > 0 && cells[end - 1].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
             end -= 1;
         }
     } else {
-        while end > 0 && is_default_blank(&row[Column(end - 1)]) {
-            end -= 1;
+        while end > 0 {
+            let cell = &cells[end - 1];
+            let fast_blank = cell.c == ' '
+                && cell.flags.is_empty()
+                && cell.extra.is_none()
+                && cell.fg == def_fg
+                && cell.bg == def_bg;
+            if fast_blank || is_default_blank(cell) {
+                end -= 1;
+            } else {
+                break;
+            }
         }
     }
+    if end == 0 {
+        return;
+    }
+    out.reserve(end);
     let mut attr = Attr::default();
+    let mut raw_fg = def_fg;
+    let mut raw_bg = def_bg;
+    let mut raw_style = Flags::empty();
+    let mut raw_valid = true;
     let mut link: Option<alacritty_terminal::term::cell::Hyperlink> = None;
-    for col in 0..end {
-        let cell = &row[Column(col)];
-        // Fast path for unstyled non-wide cells with default colors and no extra metadata.
-        if cell.flags.is_empty()
-            && cell.extra.is_none()
-            && cell.fg == AnsiColor::Named(NamedColor::Foreground)
-            && cell.bg == AnsiColor::Named(NamedColor::Background)
-        {
-            if link.is_some() {
-                out.push_str("\x1b]8;;\x1b\\");
-                link = None;
-            }
-            if attr != Attr::default() {
-                out.push_str("\x1b[0m");
-                attr = Attr::default();
+    let mut col = 0;
+    let mut utf8 = [0u8; 4];
+    while col < end {
+        let cell = &cells[col];
+        let flags = cell.flags;
+        col += 1;
+        if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            continue;
+        }
+        // Fast path: no extra metadata (no hyperlink, no zerowidth, no underline color)
+        // and unchanged raw fg/bg/style flags.
+        if cell.extra.is_none() && link.is_none() {
+            let style = flags & STYLE_FLAGS;
+            if !raw_valid || cell.fg != raw_fg || cell.bg != raw_bg || style != raw_style {
+                let ours = Attr::of(cell);
+                if ours != attr {
+                    let sgr = format_sgr_full(&ours);
+                    if sgr.is_empty() {
+                        out.extend_from_slice(b"\x1b[0m");
+                    } else {
+                        out.extend_from_slice(sgr.as_str().as_bytes());
+                    }
+                    attr = ours;
+                }
+                raw_fg = cell.fg;
+                raw_bg = cell.bg;
+                raw_style = style;
+                raw_valid = true;
             }
             let ch = cell.c;
-            out.push(if ch == '\t' { ' ' } else { ch });
+            if ch.is_ascii() {
+                out.push(if ch == '\t' { b' ' } else { ch as u8 });
+            } else {
+                out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+            }
             continue;
         }
-        if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-            continue;
-        }
-        if cell.extra.is_some() || link.is_some() {
-            sync_hyperlink(out, &mut link, cell);
-        }
+        // Slow path: cell has hyperlink, combining marks, or underline color.
+        raw_valid = false;
+        let mut tmp = String::new();
+        sync_hyperlink(&mut tmp, &mut link, cell);
         let ours = Attr::of(cell);
         if ours != attr {
             let sgr = format_sgr_full(&ours);
             if sgr.is_empty() {
-                out.push_str("\x1b[0m");
+                tmp.push_str("\x1b[0m");
             } else {
-                out.push_str(sgr.as_str());
+                tmp.push_str(sgr.as_str());
             }
             attr = ours;
         }
-        push_cell(out, cell);
+        push_cell(&mut tmp, cell);
+        out.extend_from_slice(tmp.as_bytes());
     }
     if link.is_some() {
-        out.push_str("\x1b]8;;\x1b\\");
+        out.extend_from_slice(b"\x1b]8;;\x1b\\");
     }
     if attr != Attr::default() {
-        out.push_str("\x1b[0m");
+        out.extend_from_slice(b"\x1b[0m");
     }
 }
 
@@ -6432,7 +6602,7 @@ mod tests {
         let text: String = (1..=3000).map(|n| format!("\x1b[3{}m{n}\r\n", n % 8)).collect();
         t.feed(text.as_bytes());
         assert!(t.trim());
-        assert_eq!(t.kept.borrow().lines.len(), 1000 - RECENT_HISTORY);
+        assert_eq!(t.kept.borrow().len(), 1000 - RECENT_HISTORY);
         assert_eq!(t.scrollback_len(), 1000);
         for (index, n) in (1992..2992).enumerate() {
             assert_eq!(t.scrollback_line(index), n.to_string());
@@ -7554,8 +7724,8 @@ mod tests {
 
         assert_eq!(dst.history_limit(), 12_345);
         assert_eq!(
-            (dst.kept.borrow().lines.len(), dst.term.borrow().grid().history_size()),
-            (src.kept.borrow().lines.len(), src.term.borrow().grid().history_size()),
+            (dst.kept.borrow().len(), dst.term.borrow().grid().history_size()),
+            (src.kept.borrow().len(), src.term.borrow().grid().history_size()),
             "kept/hot counts must match after handoff"
         );
         assert_eq!(dst.scrollback_len(), expected_len);
@@ -7603,7 +7773,7 @@ mod tests {
         for i in 1..=1400 {
             mid.feed(format!("mid-{i:04}\r\n").as_bytes());
         }
-        assert_eq!(mid.kept.borrow().lines.len(), 0);
+        assert_eq!(mid.kept.borrow().len(), 0);
         let mid_expected = mid.scrollback_len();
         let mid_hot = mid.render_for_handoff();
         let mut w = Writer::new();
