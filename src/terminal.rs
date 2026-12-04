@@ -3289,14 +3289,13 @@ impl Terminal {
             && self.same_rows(other)
     }
 
-    /// The state a managed viewer needs. Hidden cursor/pen/region changes
-    /// stay on the server; the next visible update restores their latest
-    /// values before any later text is drawn.
+    /// The state a managed viewer needs. A hidden caret still anchors local
+    /// IME composition. Pen and region changes can wait for a later update.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn same_view(&self, other: &Terminal) -> bool {
         self.size() == other.size()
             && self.alt_screen() == other.alt_screen()
-            && (!self.cursor_visible() || self.cursor() == other.cursor())
+            && self.cursor() == other.cursor()
             && self.modes_text() == other.modes_text()
             && self.title().chars().take(1024).eq(other.title().chars().take(1024))
             && self.same_rows(other)
@@ -4069,7 +4068,7 @@ impl ScreenSnapshot {
             let live_mask = TermMode::LINE_WRAP | TermMode::ORIGIN | TermMode::INSERT | TermMode::SHOW_CURSOR;
             if term.alt_screen() != self.alt_screen
                 || (term.mode() & live_mask) != (self.mode & live_mask)
-                || (term.cursor_visible() && term.cursor() != self.cursor)
+                || term.cursor() != self.cursor
                 || !term.title().chars().take(1024).eq(self.title.chars().take(1024))
             {
                 return false;
