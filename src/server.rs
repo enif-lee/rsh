@@ -3978,19 +3978,28 @@ mod server_scroll_tests {
     }
 
     #[test]
-    fn identical_live_rows_hidden_cursor_moves_and_titles_send_no_output() {
+    fn hidden_live_caret_moves_reach_the_client_without_repainting_unchanged_rows() {
         let (server, id) = fixture();
         let mut state = server.state();
         let session = state.sessions.get_mut(&id).unwrap();
         let now = Instant::now();
-        drain(session, now);
+        let mut client = Terminal::with_history(80, 12, 0);
+        client.feed(&drain(session, now));
         let frame = b"\x1b[?2026h\x1b[?25l\x1b[0m\x1b[2;1Hsteady body\x1b[K\x1b]2;steady title\x07\x1b[?2026l";
         session.output(frame);
         let first = drain(session, now);
         assert!(!first.is_empty());
+        client.feed(&first);
+        assert!(!client.cursor_visible());
+        session.output(b"\x1b[4;9H");
+        let moved = drain(session, now);
+        assert!(!String::from_utf8_lossy(&moved).contains("steady body"));
+        client.feed(&moved);
+        assert_eq!(client.cursor(), (3, 8));
+        assert!(!client.cursor_visible());
         for i in 0..120 {
             session.output(frame);
-            session.output(format!("\x1b[{};{}H\x1b[31m", i % 12 + 1, i % 50 + 1).as_bytes());
+            session.output(b"\x1b[4;9H\x1b[31m");
             let attach = session.attach.as_ref().unwrap();
             let generation = attach.output.gen;
             let end = attach.output.end();
