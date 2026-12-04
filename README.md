@@ -169,14 +169,18 @@ Ordinary interactive sessions use the full terminal size. The header overlays
 only the upper-right portion of the first row and hides when the cursor
 reaches it. Its underlying text is restored before scrolling or repainting,
 so the header never becomes part of the body or server history.
-The server keeps the last 1000 body lines. Mouse-wheel scrolling and
-Shift+PageUp / Shift+PageDown select a view of that server history; the
-client retains only the visible screen and previous frame for rendering.
-While viewing history, PageUp / PageDown also work; Esc or typing returns to the live screen. New output keeps the
-history view anchored. Hold Shift while dragging to use the terminal app's
-text selection. The client uses the alternate screen and restores the local
-screen on detach or exit. tmux attachments keep their existing rendering and
-tmux copy-mode scrolling.
+The server keeps the last 50,000 body lines by default (configurable via
+`history_limit` in `~/.rsh/config.yaml` or `rsh serve --history-limit`, up to
+500,000 lines), using a bounded hot grid plus compacted ANSI history with lazy
+full-history reflow on resize and O(visible rows) scroll materialization.
+Mouse-wheel scrolling and Shift+PageUp / Shift+PageDown / Shift+Up /
+Shift+Down / Shift+Home select a view of that server history; the client
+retains only the visible screen and previous frame for rendering. While viewing
+history, PageUp / PageDown and Home / End also navigate; Shift+End, End, Esc,
+or typing returns to the live screen. New output keeps the history view anchored. Hold Shift while
+dragging to use the terminal app's text selection. The client uses the
+alternate screen and restores the local screen on detach or exit. tmux
+attachments keep their existing rendering and tmux copy-mode scrolling.
 
 Consecutive scroll requests are combined at an 8 ms frame interval; only
 the latest requested position is rendered, with bounded output in flight.
@@ -273,10 +277,13 @@ show_stats: false
 inspect: false
 escape_key: "~"
 auto_update: true
+history_limit: 50000
 ```
 
 `compress` accepts `always` (the default), `adaptive`, or `none`.
-`--compress` overrides the file setting. `clipboard_read: false` blocks
+`--compress` overrides the file setting. `history_limit` sets how many
+scrollback lines the server retains per session (`0`–`500000`, default
+`50000`; `rsh serve --history-limit` overrides it). `clipboard_read: false` blocks
 remote OSC 52 clipboard reads; the default is `true`. `notifications: false`
 blocks desktop notification OSCs (`OSC 9;<msg>`, `OSC 777;notify`, `OSC 99`,
 `OSC 1337;RequestAttention`) while keeping `OSC 9;4` progress bars and `OSC 9;9`

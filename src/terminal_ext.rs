@@ -27,9 +27,9 @@ pub const MAX_PLACEMENTS: usize = 512;
 /// Maximum DCS query/passthrough payload forwarded through `Effects`.
 pub const MAX_DCS_EFFECT: usize = 64 * 1024;
 /// Maximum anchored prompt marks retained (live + scrollback).
-pub const MAX_PROMPT_MARKS: usize = 1024;
-/// Maximum lines of prompt mark history retained (matches server scrollback).
-pub const MAX_PROMPT_HISTORY: usize = 1000;
+pub const MAX_PROMPT_MARKS: usize = 4096;
+/// Maximum lines of prompt mark history retained (matches max server scrollback).
+pub const MAX_PROMPT_HISTORY: usize = crate::terminal::MAX_SCROLLBACK_LIMIT;
 /// Maximum anchored OSC 66 text-sizing spans retained.
 pub const MAX_SIZED_SPANS: usize = 256;
 

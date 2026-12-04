@@ -28,19 +28,25 @@ use alacritty_terminal::vte::ansi::{
     ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
 };
 use alacritty_terminal::vte::{Params, Parser, Perform};
-use std::cell::RefCell;
+use std::cell::{Cell as StdCell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Lines of history a session keeps: as many as an attaching client gets
-/// (`server::ATTACH_HISTORY`); more would only cost memory.
-const SCROLLBACK_LIMIT: usize = 1000;
+/// Default lines of scrollback history a session keeps.
+pub const DEFAULT_SCROLLBACK_LIMIT: usize = 50_000;
+/// Maximum configurable scrollback history limit (`history_limit`).
+pub const MAX_SCROLLBACK_LIMIT: usize = 500_000;
+/// Maximum lines kept inside alacritty's hot grid ring (~24 B/cell) at any time.
+/// Older lines are continuously spilled to `kept` as compact ANSI strings.
+pub(crate) const HOT_HISTORY_CAP: usize = 2048;
+/// When alacritty's hot ring reaches this many lines, spill down to `SPILL_KEEP`.
+const SPILL_THRESHOLD: usize = 1024;
+/// Hot lines retained in alacritty after an incremental spill during active output.
+const SPILL_KEEP: usize = 256;
 /// History kept as alacritty's cells once output goes quiet (`trim`): 24
-/// bytes a cell, so 1000 lines of 160 columns took 3.8 MB a session; older
-/// lines are kept as the bytes that draw them (`render_row`), about a tenth
-/// of that.
+/// bytes a cell, so older lines are kept as compact ANSI strings in `kept`.
 const RECENT_HISTORY: usize = 100;
 /// An escape sequence or string longer than this is cut off and the rest of
 /// it skipped, so program output cannot grow the parsers' buffers.
@@ -996,6 +1002,7 @@ struct RowHashCache {
     cols: usize,
     rows: usize,
     offset: usize,
+    kept_gen: u64,
     alt_screen: bool,
     next_gen: u64,
     hashes: Vec<u64>,
@@ -1008,6 +1015,70 @@ impl RowHashCache {
         self.hashes.clear();
         self.gens.clear();
         self.dirty.clear();
+    }
+}
+
+/// One compacted scrollback row stored outside alacritty's hot cell ring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryLine {
+    /// Column-independent ANSI representation (`render_row_for_history`).
+    ansi: String,
+    /// True when the original physical row ended with `Flags::WRAPLINE`
+    /// (soft-wrapped continuation into the next row), enabling lossless reflow.
+    wrapped: bool,
+}
+
+/// Compacted scrollback older than alacritty's hot ring, all at width `cols`.
+struct ScrollbackStore {
+    lines: VecDeque<HistoryLine>,
+    cols: u16,
+    gen: u64,
+}
+
+impl ScrollbackStore {
+    fn new(cols: u16) -> Self {
+        Self { lines: VecDeque::new(), cols, gen: 1 }
+    }
+
+    fn clear(&mut self, cols: u16) {
+        if !self.lines.is_empty() || self.cols != cols {
+            self.lines.clear();
+            self.cols = cols;
+            self.gen = self.gen.wrapping_add(1).max(1);
+        }
+    }
+
+    fn bump(&mut self) {
+        self.gen = self.gen.wrapping_add(1).max(1);
+    }
+}
+
+/// O(visible_rows) materialized window for scrolled rows that fall into `kept`.
+#[derive(Default)]
+struct ViewWindow {
+    offset: usize,
+    cols: usize,
+    rows: usize,
+    hot: usize,
+    kept_gen: u64,
+    first_hot_row: usize,
+    kept_rows: Vec<Row<GridCell>>,
+}
+
+impl ViewWindow {
+    fn valid(&self, offset: usize, cols: usize, rows: usize, hot: usize, kept_gen: u64) -> bool {
+        self.offset == offset
+            && self.cols == cols
+            && self.rows == rows
+            && self.hot == hot
+            && self.kept_gen == kept_gen
+            && self.kept_rows.len() == self.first_hot_row
+    }
+
+    fn invalidate(&mut self) {
+        self.kept_gen = 0;
+        self.first_hot_row = 0;
+        self.kept_rows.clear();
     }
 }
 
@@ -1038,10 +1109,15 @@ pub struct Terminal {
     /// The size asked for; the grid has at least 2 columns, as alacritty
     /// panics or hangs on wide characters in 1.
     size: (u16, u16),
-    /// History older than alacritty's, oldest first, each line as the
-    /// bytes that draw it (`trim`); with alacritty's, `history` lines at
-    /// most count. Not reflowed on a resize: drawn at the width it had.
-    kept: VecDeque<Box<str>>,
+    /// History older than alacritty's hot ring, oldest first, lazily reflowed
+    /// to `self.size.0` on demand.
+    kept: RefCell<ScrollbackStore>,
+    /// Virtual scroll offset (`0` = live; `1..=scrollback_len()` = scrolled back).
+    /// Always `0` while on the alternate screen.
+    view_offset: StdCell<usize>,
+    /// Materialized `kept` rows for the visible viewport when `view_offset > hot`.
+    view_window: RefCell<ViewWindow>,
+    /// Total scrollback limit (`kept + hot`).
     history: usize,
     /// `feed_to_ground`'s buffer, kept: a large allocation each feed cost
     /// more than the parsing in musl's allocator.
@@ -1082,16 +1158,18 @@ impl Terminal {
     }
 
     pub fn with_size(cols: u16, rows: u16) -> Self {
-        Self::with_history(cols, rows, SCROLLBACK_LIMIT)
+        Self::with_history(cols, rows, DEFAULT_SCROLLBACK_LIMIT)
     }
 
     /// `history` lines of scrollback; a client's mirror needs none.
     pub fn with_history(cols: u16, rows: u16, history: usize) -> Self {
         let size = (cols.max(1), rows.max(1));
+        let history = history.min(MAX_SCROLLBACK_LIMIT);
+        let hot_cap = history.min(HOT_HISTORY_CAP);
         let (cols, rows) = (usize::from(size.0.max(2)), usize::from(size.1));
         let events = Events::default();
         let config = Config {
-            scrolling_history: history,
+            scrolling_history: hot_cap,
             kitty_keyboard: true,
             ..Config::default()
         };
@@ -1116,9 +1194,15 @@ impl Terminal {
             run: 0,
             skip: Skip::Off,
             size,
-            kept: VecDeque::new(),
+            kept: RefCell::new(ScrollbackStore::new(size.0)),
+            view_offset: StdCell::new(0),
+            view_window: RefCell::new(ViewWindow::default()),
             history,
         }
+    }
+
+    pub fn history_limit(&self) -> usize {
+        self.history
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -1133,6 +1217,10 @@ impl Terminal {
         self.size = (cols, rows);
         self.term.get_mut().resize(TermSize::new(usize::from(cols.max(2)), usize::from(rows)));
         self.hash_cache.get_mut().invalidate();
+        self.view_window.get_mut().invalidate();
+        if self.kept.get_mut().lines.is_empty() {
+            self.kept.get_mut().cols = cols;
+        }
         self.extra.region = (0, usize::from(rows));
         self.extra.kept_alt = None;
         self.extra.prompt_marks.on_resize(usize::from(rows), usize::from(cols));
@@ -1196,7 +1284,10 @@ impl Terminal {
                 index = end;
                 if index == bytes.len() {
                     if std::mem::take(&mut self.extra.history_cleared) {
-                        self.kept.clear();
+                        self.kept.get_mut().clear(self.size.0);
+                        self.view_offset.set(0);
+                        self.view_window.get_mut().invalidate();
+                        self.hash_cache.get_mut().invalidate();
                     }
                     return cut;
                 }
@@ -1605,7 +1696,10 @@ impl Terminal {
         self.flush(&mut pass);
         self.pass = pass;
         if std::mem::take(&mut self.extra.history_cleared) {
-            self.kept.clear();
+            self.kept.get_mut().clear(self.size.0);
+            self.view_offset.set(0);
+            self.view_window.get_mut().invalidate();
+            self.hash_cache.get_mut().invalidate();
         }
         cut
     }
@@ -1783,6 +1877,27 @@ impl Terminal {
     }
 
     fn flush_slice(&mut self, bytes: &[u8]) {
+        if self.history > HOT_HISTORY_CAP && bytes.len() > SPILL_THRESHOLD {
+            for chunk in bytes.chunks(SPILL_THRESHOLD) {
+                self.flush_slice_unit(chunk);
+            }
+        } else {
+            self.flush_slice_unit(bytes);
+        }
+    }
+
+    fn flush_slice_unit(&mut self, bytes: &[u8]) {
+        let was_offset = self.view_offset.get();
+        let was_alt = self.term.get_mut().mode().contains(TermMode::ALT_SCREEN);
+        let before_hist = if was_offset > 0 && !was_alt {
+            self.term.get_mut().grid().history_size()
+        } else {
+            0
+        };
+        let probe_anchor = was_offset > 0 && !was_alt && before_hist > 0;
+        if probe_anchor {
+            self.term.get_mut().scroll_display(alacritty_terminal::grid::Scroll::Delta(1));
+        }
         let has_ext = !self.extra.graphics.placements_empty()
             || !self.extra.sized_text.is_empty()
             || !self.extra.prompt_marks.visible.is_empty()
@@ -1802,6 +1917,108 @@ impl Terminal {
             if self.parser.sync_timeout().sync_timeout().is_some() {
                 self.parser.stop_sync(&mut handler);
             }
+        }
+        let probe_delta = if probe_anchor {
+            let term = self.term.get_mut();
+            let d = term.grid().display_offset().saturating_sub(1);
+            term.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+            d
+        } else {
+            0
+        };
+        if std::mem::take(&mut self.extra.history_cleared) {
+            self.kept.get_mut().clear(self.size.0);
+            self.view_offset.set(0);
+            self.view_window.get_mut().invalidate();
+            self.hash_cache.get_mut().invalidate();
+            return;
+        }
+        let now_alt = self.term.get_mut().mode().contains(TermMode::ALT_SCREEN);
+        if now_alt {
+            if was_offset > 0 {
+                self.view_offset.set(0);
+                self.view_window.get_mut().invalidate();
+            }
+            return;
+        }
+        if was_offset > 0 {
+            let after_hist = self.term.get_mut().grid().history_size();
+            let delta = if probe_anchor {
+                probe_delta
+            } else {
+                after_hist.saturating_sub(before_hist)
+            };
+            if delta > 0 {
+                self.view_offset.set(was_offset.saturating_add(delta));
+                self.hash_cache.get_mut().invalidate();
+            }
+        }
+        if self.history > HOT_HISTORY_CAP && self.term.get_mut().grid().history_size() >= SPILL_THRESHOLD {
+            self.spill_history_inner(SPILL_KEEP, false);
+        }
+        if self.view_offset.get() > 0 {
+            let hot = self.term.get_mut().grid().history_size();
+            let max_off = (self.kept.get_mut().lines.len() + hot).min(self.history);
+            if self.view_offset.get() > max_off {
+                self.view_offset.set(max_off);
+            }
+        }
+    }
+
+    /// Moves lines older than `keep` out of alacritty's hot grid into `self.kept`.
+    /// When `truncate` is true (idle `trim`), also frees unused alacritty ring blocks.
+    fn spill_history_inner(&mut self, keep: usize, truncate: bool) {
+        if self.term.get_mut().mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let hot = self.term.get_mut().grid().history_size();
+        if hot > keep {
+            // Ensure existing `kept` lines match current width before appending new ones.
+            let needs_reflow = {
+                let kept = self.kept.get_mut();
+                !kept.lines.is_empty() && kept.cols != self.size.0
+            };
+            if needs_reflow {
+                self.ensure_kept_reflowed();
+            }
+            let term = self.term.get_mut();
+            let cols = term.columns();
+            let kept = self.kept.get_mut();
+            kept.cols = self.size.0;
+            let max_kept = self.history.saturating_sub(keep);
+            for back in (keep + 1..=hot).rev() {
+                let row = &term.grid()[Line(-(back as i32))];
+                let wrapped = row_is_wrapped(row, cols);
+                let mut ansi = if max_kept > 0 && kept.lines.len() >= max_kept {
+                    let mut reused = kept.lines.pop_front().map(|h| h.ansi).unwrap_or_default();
+                    reused.clear();
+                    reused
+                } else {
+                    String::new()
+                };
+                render_row_for_history(&mut ansi, row, cols, wrapped);
+                if max_kept > 0 {
+                    kept.lines.push_back(HistoryLine { ansi, wrapped });
+                }
+            }
+            kept.bump();
+            term.grid_mut().update_history(keep);
+        }
+        let term = self.term.get_mut();
+        if truncate {
+            term.grid_mut().truncate();
+        }
+        let hot_cap = self.history.min(HOT_HISTORY_CAP);
+        term.grid_mut().update_history(hot_cap);
+        let recent = term.grid().history_size();
+        let kept = self.kept.get_mut();
+        let mut popped = false;
+        while kept.lines.len() + recent > self.history {
+            kept.lines.pop_front();
+            popped = true;
+        }
+        if popped {
+            kept.bump();
         }
     }
 
@@ -1871,35 +2088,191 @@ impl Terminal {
         self.events.captured.lock().unwrap().as_mut().map(std::mem::take).unwrap_or_default()
     }
 
-    /// Restore only compacted history rows into the existing grid. The live
-    /// parser, saved cursor, tab stops and mode stacks must stay untouched.
-    pub(crate) fn restore_history(&mut self) {
-        if self.kept.is_empty() || self.alt_screen() { return; }
-        let over = self.kept_over();
-        let count = self.kept.len() - over;
-        let mut row = Self::with_history(self.size.0, 1, 0);
-        row.feed(b"\x1b[?7l");
-        let term = self.term.get_mut();
-        let grid = term.grid_mut();
-        let total = grid.history_size() + count;
-        grid.update_history(total);
-        grid.initialize_all();
-        grid.update_history(self.history);
-        for (index, line) in self.kept.iter().skip(over).enumerate() {
-            row.feed(b"\x1b[H\x1b[0m\x1b[2K");
-            row.feed(line.as_bytes());
-            grid[Line(index as i32 - total as i32)] = row.term.borrow().grid()[Line(0)].clone();
+    fn ensure_kept_reflowed(&self) {
+        let hot = self.term.borrow().grid().history_size();
+        self.ensure_kept_reflowed_with_hot(hot);
+    }
+
+    fn ensure_kept_reflowed_with_hot(&self, hot: usize) {
+        let target_cols = self.size.0;
+        {
+            let mut kept = self.kept.borrow_mut();
+            if kept.cols == target_cols {
+                return;
+            }
+            if kept.lines.is_empty() {
+                kept.cols = target_cols;
+                return;
+            }
         }
-        self.kept.clear();
+        let old_lines = {
+            let mut kept = self.kept.borrow_mut();
+            std::mem::take(&mut kept.lines)
+        };
+        let grid_cols = usize::from(target_cols.max(2));
+        let mut reflow = Term::new(
+            Config {
+                scrolling_history: HOT_HISTORY_CAP,
+                ..Config::default()
+            },
+            &TermSize::new(grid_cols, 1),
+            Events::default(),
+        );
+        let mut parser: Processor = Processor::new();
+        let mut new_lines: VecDeque<HistoryLine> = VecDeque::with_capacity(old_lines.len());
+        let drain_reflow = |reflow: &mut Term<Events>, out: &mut VecDeque<HistoryLine>| {
+            let h = reflow.grid().history_size();
+            if h == 0 {
+                return;
+            }
+            let cols = reflow.columns();
+            for back in (1..=h).rev() {
+                let row = &reflow.grid()[Line(-(back as i32))];
+                let wrapped = row_is_wrapped(row, cols);
+                let mut ansi = String::new();
+                render_row_for_history(&mut ansi, row, cols, wrapped);
+                out.push_back(HistoryLine { ansi, wrapped });
+            }
+            reflow.grid_mut().clear_history();
+        };
+        let mut last_wrapped = false;
+        for line in old_lines {
+            parser.advance(&mut reflow, line.ansi.as_bytes());
+            last_wrapped = line.wrapped;
+            if !line.wrapped {
+                parser.advance(&mut reflow, b"\r\n");
+            }
+            if reflow.grid().history_size() >= SPILL_THRESHOLD {
+                drain_reflow(&mut reflow, &mut new_lines);
+            }
+        }
+        if last_wrapped {
+            parser.advance(&mut reflow, b"\r\n");
+        }
+        drain_reflow(&mut reflow, &mut new_lines);
+        let max_kept = self.history.saturating_sub(hot);
+        while new_lines.len() > max_kept {
+            new_lines.pop_front();
+        }
+        {
+            let mut kept = self.kept.borrow_mut();
+            kept.lines = new_lines;
+            kept.cols = target_cols;
+            kept.bump();
+        }
+        self.view_window.borrow_mut().invalidate();
+        self.hash_cache.borrow_mut().invalidate();
+        let max_off = self.scrollback_len_raw(hot);
+        if self.view_offset.get() > max_off {
+            self.view_offset.set(max_off);
+        }
+    }
+
+    fn scrollback_len_raw(&self, hot: usize) -> usize {
+        let kept_len = self.kept.borrow().lines.len();
+        (kept_len + hot).min(self.history)
+    }
+
+    fn effective_view_offset(&self, term: &Term<Events>) -> usize {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return 0;
+        }
+        let off = self.view_offset.get();
+        if off == 0 {
+            return 0;
+        }
+        let max_off = self.scrollback_len_raw(term.grid().history_size());
+        if off > max_off {
+            self.view_offset.set(max_off);
+            max_off
+        } else {
+            off
+        }
+    }
+
+    /// Materializes ONLY the visible rows that fall into `self.kept` (at most
+    /// `screen_lines` rows) into `self.view_window`. O(1) no-op when live or
+    /// when all visible rows reside in alacritty's hot ring.
+    fn ensure_view_window(&self, term: &Term<Events>) {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let hot = term.grid().history_size();
+        let mut offset = self.effective_view_offset(term);
+        if offset <= hot {
+            return;
+        }
+        let needs_reflow = {
+            let kept = self.kept.borrow();
+            !kept.lines.is_empty() && kept.cols != self.size.0
+        };
+        if needs_reflow {
+            self.ensure_kept_reflowed_with_hot(hot);
+            offset = self.effective_view_offset(term);
+            if offset <= hot {
+                return;
+            }
+        }
+        let cols = term.columns();
+        let rows = term.screen_lines();
+        let kept = self.kept.borrow();
+        let mut win = self.view_window.borrow_mut();
+        if win.valid(offset, cols, rows, hot, kept.gen) {
+            return;
+        }
+        let first_hot_row = (offset - hot).min(rows);
+        win.kept_rows.clear();
+        win.kept_rows.reserve(first_hot_row);
+        let mut scratch = Term::new(
+            Config {
+                scrolling_history: 0,
+                ..Config::default()
+            },
+            &TermSize::new(cols, 1),
+            Events::default(),
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut scratch, b"\x1b[?7l");
+        let kept_len = kept.lines.len();
+        for r in 0..first_hot_row {
+            let back_into_kept = offset - hot - r;
+            parser.advance(&mut scratch, b"\x1b[H\x1b[0m\x1b[2K");
+            if back_into_kept <= kept_len {
+                let kept_idx = kept_len - back_into_kept;
+                parser.advance(&mut scratch, kept.lines[kept_idx].ansi.as_bytes());
+            }
+            win.kept_rows.push(scratch.grid()[Line(0)].clone());
+        }
+        win.offset = offset;
+        win.cols = cols;
+        win.rows = rows;
+        win.hot = hot;
+        win.kept_gen = kept.gen;
+        win.first_hot_row = first_hot_row;
     }
 
     pub fn scroll_display(&mut self, lines: i32) {
-        if lines > 0 { self.restore_history(); }
-        self.term.get_mut().scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
+        if self.alt_screen() {
+            self.view_offset.set(0);
+            return;
+        }
+        if lines > 0 {
+            let hot = self.term.get_mut().grid().history_size();
+            let target = self.view_offset.get().saturating_add(lines as usize);
+            if target > hot {
+                self.ensure_kept_reflowed();
+            }
+            let max_off = self.scrollback_len_raw(hot);
+            self.view_offset.set(target.min(max_off));
+        } else if lines < 0 {
+            let down = lines.unsigned_abs() as usize;
+            self.view_offset.set(self.view_offset.get().saturating_sub(down));
+        }
     }
 
     pub(crate) fn display_offset(&self) -> usize {
-        self.term.borrow().grid().display_offset()
+        let term = self.term.borrow();
+        self.effective_view_offset(&term)
     }
 
     pub(crate) fn mouse_mode(&self) -> bool {
@@ -2017,6 +2390,17 @@ impl Terminal {
             sized.save(w);
         }
         GraphicsStore::save_placements(&self.extra.saved_primary_placements, w);
+        let kept = self.kept.borrow();
+        let hot = self.term.borrow().grid().history_size();
+        let over = (kept.lines.len() + hot).saturating_sub(self.history);
+        let count = kept.lines.len().saturating_sub(over);
+        w.u32(self.history as u32);
+        w.u16(kept.cols);
+        w.u32(count as u32);
+        for line in kept.lines.iter().skip(over) {
+            w.u8(u8::from(line.wrapped));
+            w.bytes(line.ansi.as_bytes());
+        }
     }
 
     pub fn load_ext_state(&mut self, r: &mut Reader<'_>) -> Option<()> {
@@ -2035,6 +2419,59 @@ impl Terminal {
             _ => return None,
         };
         self.extra.saved_primary_placements = GraphicsStore::load_placements(r)?;
+        let history = r.u32()? as usize;
+        if history > MAX_SCROLLBACK_LIMIT {
+            return None;
+        }
+        let kept_cols = r.u16()?.max(1);
+        let kept_len = r.u32()? as usize;
+        if kept_len > MAX_SCROLLBACK_LIMIT {
+            return None;
+        }
+        let mut lines = VecDeque::with_capacity(kept_len.min(4096));
+        for _ in 0..kept_len {
+            let wrapped = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let raw = r.bytes()?;
+            if raw.len() > MAX_SEQUENCE {
+                return None;
+            }
+            let ansi = std::str::from_utf8(raw).ok()?.to_string();
+            lines.push_back(HistoryLine { ansi, wrapped });
+        }
+        self.history = history;
+        let hot_cap = history.min(HOT_HISTORY_CAP);
+        {
+            let flags = KeyboardModes::from_bits_truncate(self.kitty_flags());
+            let term = self.term.get_mut();
+            if term.mode().contains(TermMode::ALT_SCREEN) {
+                let alt_grid = term.grid().clone();
+                term.swap_alt();
+                term.grid_mut().update_history(hot_cap);
+                term.swap_alt();
+                *term.grid_mut() = alt_grid;
+                term.set_keyboard_mode(flags, KeyboardModesApplyBehavior::Replace);
+            } else {
+                term.grid_mut().update_history(hot_cap);
+            }
+        }
+        {
+            let kept = self.kept.get_mut();
+            kept.lines = lines;
+            kept.cols = kept_cols;
+            kept.bump();
+        }
+        if self.history > HOT_HISTORY_CAP
+            && !self.term.get_mut().mode().contains(TermMode::ALT_SCREEN)
+            && self.term.get_mut().grid().history_size() >= SPILL_THRESHOLD
+        {
+            self.spill_history_inner(SPILL_KEEP, false);
+        }
+        self.view_window.get_mut().invalidate();
+        self.hash_cache.get_mut().invalidate();
         Some(())
     }
 
@@ -2064,14 +2501,24 @@ impl Terminal {
     }
 
     /// Visible rows of the local viewport, with their colors and links.
-    /// Grid display_offset anchors a scrolled view as new output arrives.
+    /// Virtual `view_offset` anchors a scrolled view across both alacritty's
+    /// hot ring and compacted `kept` history.
     pub(crate) fn display_rows(&self) -> Vec<Vec<u8>> {
         let term = self.term.borrow();
+        self.ensure_view_window(&term);
         let grid = term.grid();
-        let offset = grid.display_offset() as i32;
+        let hot = grid.history_size();
+        let offset = self.effective_view_offset(&term);
+        let off = offset as i32;
+        let win = self.view_window.borrow();
         (0..grid.screen_lines()).map(|row| {
+            let line = if offset > hot && row < win.first_hot_row {
+                &win.kept_rows[row]
+            } else {
+                &grid[Line(row as i32 - off)]
+            };
             let mut bytes = String::new();
-            render_row(&mut bytes, &grid[Line(row as i32 - offset)], term.columns());
+            render_row(&mut bytes, line, term.columns());
             bytes.into_bytes()
         }).collect()
     }
@@ -2080,14 +2527,18 @@ impl Terminal {
     /// rehashing only damaged rows when geometry, scroll offset and screen
     /// mode are unchanged.
     fn sync_row_hashes(&self, term: &mut Term<Events>) {
+        self.ensure_view_window(term);
         let cols = term.columns();
         let rows = term.screen_lines();
-        let offset = term.grid().display_offset();
+        let hot = term.grid().history_size();
+        let offset = self.effective_view_offset(term);
+        let kept_gen = if offset > hot { self.kept.borrow().gen } else { 0 };
         let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         let mut cache = self.hash_cache.borrow_mut();
         let geometry_changed = cache.cols != cols
             || cache.rows != rows
             || cache.offset != offset
+            || cache.kept_gen != kept_gen
             || cache.alt_screen != alt_screen
             || cache.hashes.len() != rows
             || cache.gens.len() != rows;
@@ -2098,13 +2549,20 @@ impl Terminal {
             cache.cols = cols;
             cache.rows = rows;
             cache.offset = offset;
+            cache.kept_gen = kept_gen;
             cache.alt_screen = alt_screen;
             cache.hashes.resize(rows, 0);
             cache.gens.resize(rows, gen);
             {
                 let grid = term.grid();
+                let win = self.view_window.borrow();
                 for r in 0..rows {
-                    cache.hashes[r] = hash_row(&grid[Line(r as i32 - off)], cols);
+                    let row = if offset > hot && r < win.first_hot_row {
+                        &win.kept_rows[r]
+                    } else {
+                        &grid[Line(r as i32 - off)]
+                    };
+                    cache.hashes[r] = hash_row(row, cols);
                     cache.gens[r] = gen;
                 }
             }
@@ -2127,17 +2585,29 @@ impl Terminal {
             cache.next_gen = cache.next_gen.wrapping_add(1).max(1);
             let gen = cache.next_gen;
             let grid = term.grid();
+            let win = self.view_window.borrow();
             for r in 0..rows {
-                cache.hashes[r] = hash_row(&grid[Line(r as i32 - off)], cols);
+                let row = if offset > hot && r < win.first_hot_row {
+                    &win.kept_rows[r]
+                } else {
+                    &grid[Line(r as i32 - off)]
+                };
+                cache.hashes[r] = hash_row(row, cols);
                 cache.gens[r] = gen;
             }
         } else if !cache.dirty.is_empty() {
             cache.next_gen = cache.next_gen.wrapping_add(1).max(1);
             let gen = cache.next_gen;
             let grid = term.grid();
+            let win = self.view_window.borrow();
             for idx in 0..cache.dirty.len() {
                 let r = cache.dirty[idx];
-                cache.hashes[r] = hash_row(&grid[Line(r as i32 - off)], cols);
+                let row = if offset > hot && r < win.first_hot_row {
+                    &win.kept_rows[r]
+                } else {
+                    &grid[Line(r as i32 - off)]
+                };
+                cache.hashes[r] = hash_row(row, cols);
                 cache.gens[r] = gen;
             }
         }
@@ -2150,7 +2620,10 @@ impl Terminal {
         let cache = self.hash_cache.borrow();
         let grid = term.grid();
         let cols = term.columns();
-        let offset = grid.display_offset() as i32;
+        let hot = grid.history_size();
+        let offset = self.effective_view_offset(&term);
+        let off = offset as i32;
+        let win = self.view_window.borrow();
         (0..grid.screen_lines())
             .map(|row| {
                 let hash = cache.hashes[row];
@@ -2159,13 +2632,21 @@ impl Terminal {
                     if prev.cols == cols && prev.origin == origin {
                         return prev.clone();
                     }
-                    let line = &grid[Line(row as i32 - offset)];
+                    let line = if offset > hot && row < win.first_hot_row {
+                        &win.kept_rows[row]
+                    } else {
+                        &grid[Line(row as i32 - off)]
+                    };
                     if prev.cols == cols && prev.hash == hash && same_row_cells(line, &prev.line, cols) {
                         return RowSnapshot { line: Arc::clone(&prev.line), cols, hash, origin };
                     }
                     return RowSnapshot { line: Arc::new(line.clone()), cols, hash, origin };
                 }
-                let line = &grid[Line(row as i32 - offset)];
+                let line = if offset > hot && row < win.first_hot_row {
+                    &win.kept_rows[row]
+                } else {
+                    &grid[Line(row as i32 - off)]
+                };
                 RowSnapshot { line: Arc::new(line.clone()), cols, hash, origin }
             })
             .collect()
@@ -2218,8 +2699,16 @@ impl Terminal {
         touched: &[std::ops::Range<usize>],
     ) -> Vec<u8> {
         let term = self.term.borrow();
+        self.ensure_view_window(&term);
         let grid = term.grid();
-        let mut line = grid[Line(row as i32 - grid.display_offset() as i32)].clone();
+        let hot = grid.history_size();
+        let offset = self.effective_view_offset(&term);
+        let win = self.view_window.borrow();
+        let mut line = if offset > hot && row < win.first_hot_row {
+            win.kept_rows[row].clone()
+        } else {
+            grid[Line(row as i32 - offset as i32)].clone()
+        };
         let base = AnsiColor::Spec(Rgb {
             r: base_bg.0,
             g: base_bg.1,
@@ -2392,52 +2881,37 @@ impl Terminal {
 
     /// While output is quiet (the server calls it): moves history past
     /// `RECENT_HISTORY` out of alacritty's cells into `kept`, and gives back
-    /// the rows alacritty allocated ahead (it grows history a thousand rows
-    /// at a time). alacritty keeps its whole history limit meanwhile, so no
-    /// way of scrolling loses a line. False when it cannot (the alternate
-    /// screen is in use: the history is the primary's).
+    /// the rows alacritty allocated ahead. False when it cannot (the alternate
+    /// screen is in use or the user is scrolled back).
     pub fn trim(&mut self) -> bool {
         self.pass = Vec::new();
         self.hash_cache.get_mut().invalidate();
-        let term = self.term.get_mut();
-        if term.mode().contains(TermMode::ALT_SCREEN) || term.grid().display_offset() > 0 {
+        if self.term.get_mut().mode().contains(TermMode::ALT_SCREEN) || self.view_offset.get() > 0 {
             return false;
         }
-        let history = term.grid().history_size();
-        if history > RECENT_HISTORY {
-            let cols = term.columns();
-            for back in (RECENT_HISTORY + 1..=history).rev() {
-                let mut line = String::new();
-                render_row(&mut line, &term.grid()[Line(-(back as i32))], cols);
-                self.kept.push_back(line.into_boxed_str());
-            }
-            term.grid_mut().update_history(RECENT_HISTORY);
-        }
-        term.grid_mut().truncate();
-        term.grid_mut().update_history(self.history);
-        let recent = term.grid().history_size();
-        while self.kept.len() + recent > self.history {
-            self.kept.pop_front();
-        }
+        self.spill_history_inner(RECENT_HISTORY, true);
         true
     }
 
     /// Lines of `kept` past the history limit (alacritty's grew since).
     fn kept_over(&self) -> usize {
-        (self.kept.len() + self.term.borrow().grid().history_size()).saturating_sub(self.history)
+        (self.kept.borrow().lines.len() + self.term.borrow().grid().history_size()).saturating_sub(self.history)
     }
 
     pub fn scrollback_len(&self) -> usize {
-        self.kept.len() - self.kept_over() + self.term.borrow().grid().history_size()
+        self.ensure_kept_reflowed();
+        self.scrollback_len_raw(self.term.borrow().grid().history_size())
     }
 
     /// Text of a history line, oldest first.
     pub fn scrollback_line(&self, index: usize) -> String {
-        let kept = self.kept.len() - self.kept_over();
-        if index < kept {
-            return drawn_text(&self.kept[self.kept_over() + index]);
+        self.ensure_kept_reflowed();
+        let over = self.kept_over();
+        let kept_len = self.kept.borrow().lines.len() - over;
+        if index < kept_len {
+            return drawn_text(&self.kept.borrow().lines[over + index].ansi);
         }
-        let index = index - kept;
+        let index = index - kept_len;
         let term = self.term.borrow();
         let history = term.grid().history_size();
         if index >= history {
@@ -2470,19 +2944,25 @@ impl Terminal {
     /// screen if in use, anchored extensions, the scroll region, the modes
     /// and the cursor.
     pub fn render(&self, scrollback: usize) -> Vec<u8> {
-        self.render_inner(scrollback, true)
+        self.render_inner(scrollback, true, true)
     }
 
-    /// Like [`render`], but omits extension restore payloads for `RSHUP5` live
-    /// handoff where `save_ext_state` serializes them directly without doubling
-    /// graphics memory in the handoff blob.
-    pub(crate) fn render_for_handoff(&self, scrollback: usize) -> Vec<u8> {
-        self.render_inner(scrollback, false)
+    /// Like [`render`], but omits extension restore payloads and compacted `kept`
+    /// history for `RSHUP6` live handoff where `save_ext_state` serializes both
+    /// directly without re-parsing tens of thousands of lines on import.
+    pub(crate) fn render_for_handoff(&self) -> Vec<u8> {
+        self.render_inner(HOT_HISTORY_CAP, false, false)
     }
 
-    fn render_inner(&self, scrollback: usize, include_ext: bool) -> Vec<u8> {
+    fn render_inner(&self, scrollback: usize, include_ext: bool, include_kept: bool) -> Vec<u8> {
         let mut out = String::new();
         out.push_str("\x18\x1b[?2026h\x1b]8;;\x1b\\\x1b[0m\x1b(B\x0f\x1b[r\x1b[?6l\x1b[?7h\x1b[4l\x1b[?1049l\x1b[H\x1b[2J");
+        if !include_kept {
+            // alacritty pushes one blank row into scrollback on `ED 2` (`\x1b[2J`);
+            // clear it during internal handoff so `dst.hot` matches `src.hot` exactly
+            // with no blank gap between `kept` and `hot`.
+            out.push_str("\x1b[3J");
+        }
         let flags = KeyboardModes::from_bits_truncate(self.kitty_flags());
         let rows = {
             let mut term = self.term.borrow_mut();
@@ -2499,14 +2979,22 @@ impl Terminal {
                 None
             };
             let (cols, rows) = (term.columns(), term.screen_lines());
-            let history = scrollback.min(term.grid().history_size());
-            let usable = (self.kept.len() + term.grid().history_size()).min(self.history) - term.grid().history_size().min(self.history);
-            let kept = scrollback.saturating_sub(history).min(usable);
-            for line in self.kept.range(self.kept.len() - kept..) {
-                out.push_str(line);
-                out.push_str("\r\n");
-            }
-            if history + kept > 0 {
+            let hot = term.grid().history_size();
+            let history = scrollback.min(hot);
+            let kept_count = if include_kept && scrollback > history {
+                self.ensure_kept_reflowed_with_hot(hot);
+                let kept_store = self.kept.borrow();
+                let usable = (kept_store.lines.len() + hot).min(self.history) - hot.min(self.history);
+                let take = scrollback.saturating_sub(history).min(usable);
+                for line in kept_store.lines.range(kept_store.lines.len() - take..) {
+                    out.push_str(&line.ansi);
+                    out.push_str("\r\n");
+                }
+                take
+            } else {
+                0
+            };
+            if history + kept_count > 0 {
                 for back in (1..=history).rev() {
                     render_row(&mut out, &term.grid()[Line(-(back as i32))], cols);
                     out.push_str("\r\n");
@@ -2696,12 +3184,21 @@ impl Terminal {
             return false;
         }
         let (now, was) = (self.term.borrow(), other.term.borrow());
+        self.ensure_view_window(&now);
+        let offset = self.effective_view_offset(&now);
         let cols = usize::from(self.size.0.max(2));
+        let hot = now.grid().history_size();
         let off = offset as i32;
+        let win = self.view_window.borrow();
         let rows_match = (0..now.screen_lines()).all(|row| {
-            same_row_cells(&now.grid()[Line(row as i32 - off)], &was.grid()[Line(row as i32)], cols)
+            let now_row = if offset > hot && row < win.first_hot_row {
+                &win.kept_rows[row]
+            } else {
+                &now.grid()[Line(row as i32 - off)]
+            };
+            same_row_cells(now_row, &was.grid()[Line(row as i32)], cols)
         });
-        drop((now, was));
+        drop((win, now, was));
         rows_match && self.view_modes_match(other)
     }
 
@@ -2753,8 +3250,10 @@ impl Terminal {
             self.sync_row_hashes(&mut now_term);
             let hc_cache = self.hash_cache.borrow();
             let (cols, rows) = (now_term.columns(), now_term.screen_lines());
+            let hot = now_term.grid().history_size();
+            let offset = self.effective_view_offset(&now_term);
             let off = offset as i32;
-            let ho_owned: Option<Vec<u64>> = if was_term.grid().display_offset() == 0 {
+            let ho_owned: Option<Vec<u64>> = if prev.effective_view_offset(&was_term) == 0 {
                 prev.sync_row_hashes(&mut was_term);
                 None
             } else {
@@ -2762,12 +3261,19 @@ impl Terminal {
             };
             let ho_cache = prev.hash_cache.borrow();
             let ho: &[u64] = ho_owned.as_deref().unwrap_or(&ho_cache.hashes);
+            let win = self.view_window.borrow();
             let (body, scroll_used) = diff_body_rows(
                 rows,
                 cols,
                 &hc_cache.hashes,
                 ho,
-                |r| &now_term.grid()[Line(r as i32 - off)],
+                |r| {
+                    if offset > hot && r < win.first_hot_row {
+                        &win.kept_rows[r]
+                    } else {
+                        &now_term.grid()[Line(r as i32 - off)]
+                    }
+                },
                 |r| &was_term.grid()[Line(r as i32)],
                 scratch,
             );
@@ -2817,13 +3323,13 @@ impl Terminal {
             let mut now_term = self.term.borrow_mut();
             let mut was_term = prev.term.borrow_mut();
             let (cols, rows) = (now_term.columns(), now_term.screen_lines());
-            let hc_owned: Option<Vec<u64>> = if now_term.grid().display_offset() == 0 {
+            let hc_owned: Option<Vec<u64>> = if self.effective_view_offset(&now_term) == 0 {
                 self.sync_row_hashes(&mut now_term);
                 None
             } else {
                 Some((0..rows).map(|r| hash_row(&now_term.grid()[Line(r as i32)], cols)).collect())
             };
-            let ho_owned: Option<Vec<u64>> = if was_term.grid().display_offset() == 0 {
+            let ho_owned: Option<Vec<u64>> = if prev.effective_view_offset(&was_term) == 0 {
                 prev.sync_row_hashes(&mut was_term);
                 None
             } else {
@@ -2880,7 +3386,7 @@ impl Terminal {
             if prev.rows.len() != rows || prev.cols != cols {
                 return None;
             }
-            let hc_owned: Option<Vec<u64>> = if now_term.grid().display_offset() == 0 {
+            let hc_owned: Option<Vec<u64>> = if self.effective_view_offset(&now_term) == 0 {
                 self.sync_row_hashes(&mut now_term);
                 None
             } else {
@@ -2939,14 +3445,23 @@ impl Terminal {
             if prev.rows.len() != rows || prev.cols != cols {
                 return None;
             }
+            let hot = now_term.grid().history_size();
+            let offset = self.effective_view_offset(&now_term);
             let off = offset as i32;
             let ho: Vec<u64> = prev.rows.iter().map(|r| r.hash).collect();
+            let win = self.view_window.borrow();
             let (body, _scroll_used) = diff_body_rows(
                 rows,
                 cols,
                 &hc_cache.hashes,
                 &ho,
-                |r| &now_term.grid()[Line(r as i32 - off)],
+                |r| {
+                    if offset > hot && r < win.first_hot_row {
+                        &win.kept_rows[r]
+                    } else {
+                        &now_term.grid()[Line(r as i32 - off)]
+                    }
+                },
                 |r| &prev.rows[r].line,
                 scratch,
             );
@@ -3437,6 +3952,10 @@ impl ScreenSnapshot {
         }
         let mut t = term.term.borrow_mut();
         term.sync_row_hashes(&mut t);
+        let offset = term.effective_view_offset(&t);
+        if offset != self.display_offset {
+            return false;
+        }
         let cache = term.hash_cache.borrow();
         let grid = t.grid();
         let cols = t.columns();
@@ -3444,15 +3963,22 @@ impl ScreenSnapshot {
         if self.rows.len() != rows || self.cols != cols {
             return false;
         }
+        let hot = grid.history_size();
         let off = offset as i32;
+        let win = term.view_window.borrow();
         for row in 0..rows {
             let prev = &self.rows[row];
             let origin = Some((term.id, row, cache.gens[row]));
             if prev.origin == origin {
                 continue;
             }
+            let now_row = if offset > hot && row < win.first_hot_row {
+                &win.kept_rows[row]
+            } else {
+                &grid[Line(row as i32 - off)]
+            };
             if prev.hash != cache.hashes[row]
-                || !same_row_cells(&grid[Line(row as i32 - off)], &prev.line, cols)
+                || !same_row_cells(now_row, &prev.line, cols)
             {
                 return false;
             }
@@ -3947,6 +4473,74 @@ fn sync_hyperlink(out: &mut String, active: &mut Option<alacritty_terminal::term
             None => out.push_str("\x1b]8;;\x1b\\"),
         }
         *active = cell_link;
+    }
+}
+
+#[inline]
+fn row_is_wrapped(row: &Row<GridCell>, cols: usize) -> bool {
+    cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE)
+}
+
+/// Renders a grid row into a compact, column-independent ANSI string for `kept`.
+/// Omits absolute `\x1b[nG` jumps so the line can be losslessly reflowed to any
+/// width on resize, and preserves trailing spaces on soft-wrapped rows.
+fn render_row_for_history(out: &mut String, row: &Row<GridCell>, cols: usize, wrapped: bool) {
+    use alacritty_terminal::vte::ansi::NamedColor;
+    let mut end = cols;
+    if wrapped {
+        if end > 0 && row[Column(end - 1)].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            end -= 1;
+        }
+    } else {
+        while end > 0 && is_default_blank(&row[Column(end - 1)]) {
+            end -= 1;
+        }
+    }
+    let mut attr = Attr::default();
+    let mut link: Option<alacritty_terminal::term::cell::Hyperlink> = None;
+    for col in 0..end {
+        let cell = &row[Column(col)];
+        // Fast path for unstyled non-wide cells with default colors and no extra metadata.
+        if cell.flags.is_empty()
+            && cell.extra.is_none()
+            && cell.fg == AnsiColor::Named(NamedColor::Foreground)
+            && cell.bg == AnsiColor::Named(NamedColor::Background)
+        {
+            if link.is_some() {
+                out.push_str("\x1b]8;;\x1b\\");
+                link = None;
+            }
+            if attr != Attr::default() {
+                out.push_str("\x1b[0m");
+                attr = Attr::default();
+            }
+            let ch = cell.c;
+            out.push(if ch == '\t' { ' ' } else { ch });
+            continue;
+        }
+        if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            continue;
+        }
+        if cell.extra.is_some() || link.is_some() {
+            sync_hyperlink(out, &mut link, cell);
+        }
+        let ours = Attr::of(cell);
+        if ours != attr {
+            let sgr = format_sgr_full(&ours);
+            if sgr.is_empty() {
+                out.push_str("\x1b[0m");
+            } else {
+                out.push_str(sgr.as_str());
+            }
+            attr = ours;
+        }
+        push_cell(out, cell);
+    }
+    if link.is_some() {
+        out.push_str("\x1b]8;;\x1b\\");
+    }
+    if attr != Attr::default() {
+        out.push_str("\x1b[0m");
     }
 }
 
@@ -5838,7 +6432,7 @@ mod tests {
         let text: String = (1..=3000).map(|n| format!("\x1b[3{}m{n}\r\n", n % 8)).collect();
         t.feed(text.as_bytes());
         assert!(t.trim());
-        assert_eq!(t.kept.len(), 1000 - RECENT_HISTORY);
+        assert_eq!(t.kept.borrow().lines.len(), 1000 - RECENT_HISTORY);
         assert_eq!(t.scrollback_len(), 1000);
         for (index, n) in (1992..2992).enumerate() {
             assert_eq!(t.scrollback_line(index), n.to_string());
@@ -6700,7 +7294,7 @@ mod tests {
             let mut inner = t.term.borrow_mut();
             t.sync_row_hashes(&mut inner);
             let cache = t.hash_cache.borrow();
-            let off = inner.grid().display_offset() as i32;
+            let off = t.effective_view_offset(&inner) as i32;
             let rows = inner.screen_lines();
             let cols = inner.columns();
             assert_eq!(cache.hashes.len(), rows, "{label}: len mismatch");
@@ -6813,6 +7407,247 @@ mod tests {
         tty2.feed(&diff_view_clear);
         snap2.update_display_view(&s2);
         assert!(s2.same_display_view(&tty2));
+    }
+
+    #[test]
+    fn deep_scrollback_50k_lines_bounded_hot_ring_and_o_rows_virtual_scroll() {
+        let mut t = Terminal::with_size(80, 10);
+        assert_eq!(t.history_limit(), DEFAULT_SCROLLBACK_LIMIT);
+        let mut burst = String::with_capacity(55_000 * 32);
+        for i in 1..=55_000 {
+            let _ = write!(burst, "\x1b[3{}mL{i:05}\x1b[0m payload-{i}\r\n", (i % 7) + 1);
+        }
+        t.feed(burst.as_bytes());
+        assert_eq!(t.scrollback_len(), DEFAULT_SCROLLBACK_LIMIT);
+        // Alacritty's hot grid stays strictly bounded below HOT_HISTORY_CAP during the entire burst.
+        assert!(
+            t.term.borrow().grid().history_size() <= HOT_HISTORY_CAP,
+            "hot grid must remain bounded: {}",
+            t.term.borrow().grid().history_size()
+        );
+        // Oldest retained line is 55_000 - 9 (live screen rows above bottom) - 50_000 + 1 = 4992.
+        let oldest = 55_000 - 9 - DEFAULT_SCROLLBACK_LIMIT + 1;
+        assert!(t.scrollback_line(0).starts_with(&format!("L{oldest:05} payload-{oldest}")));
+        let newest = 55_000 - 9;
+        assert!(t.scrollback_line(DEFAULT_SCROLLBACK_LIMIT - 1).starts_with(&format!("L{newest:05} payload-{newest}")));
+
+        // Trim compacts hot grid down to RECENT_HISTORY without losing any of the 50,000 lines.
+        assert!(t.trim());
+        assert_eq!(t.term.borrow().grid().history_size(), RECENT_HISTORY);
+        assert_eq!(t.scrollback_len(), DEFAULT_SCROLLBACK_LIMIT);
+
+        // Scroll to the very top (50,000 lines back), middle (25,000), and boundary straddling kept/hot.
+        let mut scratch = DiffScratch::default();
+        let mut client = Terminal::with_history(80, 10, 0);
+        client.feed(&t.render(0));
+        let mut snap = ScreenSnapshot::from_live(&t);
+
+        for target in [DEFAULT_SCROLLBACK_LIMIT, 25_000, RECENT_HISTORY + 4, RECENT_HISTORY, 0] {
+            let delta = target as i32 - t.display_offset() as i32;
+            t.scroll_display(delta);
+            assert_eq!(t.display_offset(), target);
+            // Hot ring MUST NOT unpack kept lines when scrolling deep!
+            assert_eq!(t.term.borrow().grid().history_size(), RECENT_HISTORY);
+            let diff = t.diff_view_from_snapshot(&snap, &mut scratch).expect("deep scroll diff");
+            assert!(snap.verify_diff_view(&t, &diff), "oracle mismatch at offset {target}");
+            client.feed(&diff);
+            snap.update_display_view(&t);
+            assert!(t.same_display_view(&client));
+            assert!(snap.same_display_view_of(&t));
+            if target > 0 {
+                let expected_top = newest - target + 1;
+                assert!(
+                    client.screen_line(0).starts_with(&format!("L{expected_top:05} payload-{expected_top}")),
+                    "offset {target}: got {:?}",
+                    client.screen_line(0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_full_history_reflow_preserves_wrapped_lines_wide_chars_and_links() {
+        let mut t = Terminal::with_history(40, 8, 5000);
+        // Emit a soft-wrapped 60-char logical line, a wide CJK line, a hyperlinked line, and filler to spill into `kept`.
+        t.feed(b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n");
+        t.feed("한글텍스트reflow테스트가나다라마바사아자차카타파하\r\n".as_bytes());
+        t.feed(b"\x1b]8;;https://example.com\x1b\\\x1b[32mlink-text-across-wrap-boundary-1234567890\x1b[0m\x1b]8;;\x1b\\\r\n");
+        for i in 0..2000 {
+            t.feed(format!("filler-{i:04}\r\n").as_bytes());
+        }
+        assert!(t.trim());
+        assert_eq!(t.kept.borrow().cols, 40);
+
+        // Resize to 80 cols: reflow MUST be lazy (kept_cols still 40 right after resize!).
+        t.resize(80, 8);
+        assert_eq!(t.kept.borrow().cols, 40, "resize must not eagerly reflow kept");
+
+        // Accessing scrollback triggers lazy reflow to 80 cols, unwrapping the 60-char logical line back into 1 row!
+        assert_eq!(t.scrollback_line(0), "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        assert_eq!(t.kept.borrow().cols, 80);
+        assert_eq!(t.scrollback_line(1), "한글텍스트reflow테스트가나다라마바사아자차카타파하");
+        assert_eq!(t.scrollback_line(2), "link-text-across-wrap-boundary-1234567890");
+
+        // Narrow to 20 cols and scroll to top: verify zero truncation and preserved hyperlink & color.
+        t.resize(20, 8);
+        t.scroll_display(i32::MAX / 2);
+        let top_rows: Vec<String> = t.display_rows().iter().map(|r| drawn_text(&String::from_utf8_lossy(r))).collect();
+        let joined = format!("{}{}{}{}", top_rows[0], top_rows[1], top_rows[2], top_rows[3]);
+        assert_eq!(
+            joined,
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "narrow reflow must not truncate wrapped logical line: {top_rows:?}"
+        );
+        // Widen back to 80 cols and verify full unwrap + OSC 8 hyperlink survived round-trip!
+        t.resize(80, 8);
+        t.scroll_display(i32::MAX / 2);
+        let wide_rows = t.display_rows();
+        assert_eq!(drawn_text(&String::from_utf8_lossy(&wide_rows[0])), "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        assert_eq!(drawn_text(&String::from_utf8_lossy(&wide_rows[1])), "한글텍스트reflow테스트가나다라마바사아자차카타파하");
+        let link_row_ansi = String::from_utf8_lossy(&wide_rows[2]);
+        assert!(link_row_ansi.contains("https://example.com"), "OSC 8 hyperlink must survive reflow: {link_row_ansi:?}");
+        assert_eq!(drawn_text(&link_row_ansi), "link-text-across-wrap-boundary-1234567890");
+    }
+
+    #[test]
+    fn anchored_scroll_stays_pinned_across_spills_into_kept() {
+        let mut t = Terminal::with_history(60, 8, 10_000);
+        for i in 1..=2000 {
+            t.feed(format!("anchor-{i:05}\r\n").as_bytes());
+        }
+        // Scroll 1500 lines back (deep inside `kept`).
+        t.scroll_display(1500);
+        let pinned_before = t.display_rows();
+        let pinned_top = drawn_text(&String::from_utf8_lossy(&pinned_before[0]));
+
+        // Stream 2500 more lines while scrolled (forces multiple spills from hot ring into `kept`).
+        for i in 2001..=4500 {
+            t.feed(format!("anchor-{i:05}\r\n").as_bytes());
+        }
+        assert_eq!(t.display_offset(), 1500 + 2500);
+        let pinned_after = t.display_rows();
+        let pinned_top_after = drawn_text(&String::from_utf8_lossy(&pinned_after[0]));
+        assert_eq!(pinned_top_after, pinned_top, "scrolled view must stay pinned across spills");
+    }
+
+    #[test]
+    fn rshup6_handoff_preserves_compacted_kept_history_and_wrapped_flags() {
+        let mut src = Terminal::with_history(40, 8, 12_345);
+        src.feed(b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n");
+        for i in 1..=4000 {
+            src.feed(format!("handoff-{i:04}\r\n").as_bytes());
+        }
+        assert!(src.trim());
+        let expected_len = src.scrollback_len();
+        assert!(expected_len > 3900);
+
+        let rendered_hot = src.render_for_handoff();
+        let mut w = Writer::new();
+        src.save_ext_state(&mut w);
+        let ext_blob = w.finish();
+
+        let mut dst = Terminal::with_size(40, 8);
+        dst.feed(&rendered_hot);
+        let mut r = Reader::new(&ext_blob);
+        dst.load_ext_state(&mut r).expect("load_ext_state");
+        assert!(r.rest().is_empty());
+
+        assert_eq!(dst.history_limit(), 12_345);
+        assert_eq!(
+            (dst.kept.borrow().lines.len(), dst.term.borrow().grid().history_size()),
+            (src.kept.borrow().lines.len(), src.term.borrow().grid().history_size()),
+            "kept/hot counts must match after handoff"
+        );
+        assert_eq!(dst.scrollback_len(), expected_len);
+        assert_eq!(dst.scrollback_line(expected_len - 1), src.scrollback_line(expected_len - 1));
+        // Widening dst proves `wrapped` flags survived handoff!
+        dst.resize(80, 8);
+        assert_eq!(dst.scrollback_line(0), "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    }
+
+    #[test]
+    fn reviewer_regressions_reflow_clamp_small_ring_anchor_and_alt_handoff() {
+        // 1. Widening a scrolled terminal before lazy reflow must never panic in diff/same_display_view.
+        let mut t = Terminal::with_history(20, 8, 5000);
+        for i in 0..800 {
+            t.feed(format!("wide-wrapped-line-{i:04}-0123456789abcdef\r\n").as_bytes());
+        }
+        assert!(t.trim());
+        t.scroll_display(1500);
+        let pre_off = t.display_offset();
+        assert!(pre_off > 1000);
+        t.resize(80, 8);
+        let mut client = Terminal::with_history(80, 8, 0);
+        client.feed(&t.render(0));
+        let snap = ScreenSnapshot::from_live(&client);
+        let mut scratch = DiffScratch::default();
+        let diff = t.diff_view_from_snapshot(&snap, &mut scratch).expect("diff after widen");
+        client.feed(&diff);
+        assert!(t.same_display_view(&client));
+        assert!(t.display_offset() <= t.scrollback_len());
+
+        // 2. Anchored scroll with history_limit <= HOT_HISTORY_CAP when hot ring is full.
+        let mut small = Terminal::with_history(40, 6, 100);
+        for i in 1..=200 {
+            small.feed(format!("small-{i:04}\r\n").as_bytes());
+        }
+        assert_eq!(small.scrollback_len(), 100);
+        small.scroll_display(40);
+        let pinned = drawn_text(&String::from_utf8_lossy(&small.display_rows()[0]));
+        small.feed(b"small-0201\r\nsmall-0202\r\nsmall-0203\r\n");
+        assert_eq!(small.display_offset(), 43);
+        assert_eq!(drawn_text(&String::from_utf8_lossy(&small.display_rows()[0])), pinned);
+
+        // 3. RSHUP6 handoff when src has 1024..=2048 unspilled hot lines AND when on ALT_SCREEN.
+        let mut mid = Terminal::with_history(40, 8, 1500);
+        for i in 1..=1400 {
+            mid.feed(format!("mid-{i:04}\r\n").as_bytes());
+        }
+        assert_eq!(mid.kept.borrow().lines.len(), 0);
+        let mid_expected = mid.scrollback_len();
+        let mid_hot = mid.render_for_handoff();
+        let mut w = Writer::new();
+        mid.save_ext_state(&mut w);
+        let mid_ext = w.finish();
+        let mut mid_dst = Terminal::with_history(40, 8, HOT_HISTORY_CAP);
+        mid_dst.feed(&mid_hot);
+        let mut r = Reader::new(&mid_ext);
+        mid_dst.load_ext_state(&mut r).expect("load mid");
+        assert_eq!(mid_dst.scrollback_len(), mid_expected);
+        assert_eq!(mid_dst.scrollback_line(0), mid.scrollback_line(0));
+
+        // ALT_SCREEN handoff must update primary grid's history limit, not alt grid's.
+        let mut alt = Terminal::with_history(40, 8, 5000);
+        for i in 1..=200 {
+            alt.feed(format!("prim-{i:04}\r\n").as_bytes());
+        }
+        alt.feed(b"\x1b[?1049hALT-SCREEN\r\n");
+        let alt_hot = alt.render_for_handoff();
+        let mut w2 = Writer::new();
+        alt.save_ext_state(&mut w2);
+        let alt_ext = w2.finish();
+        let mut alt_dst = Terminal::with_history(40, 8, HOT_HISTORY_CAP);
+        alt_dst.feed(&alt_hot);
+        let mut r2 = Reader::new(&alt_ext);
+        alt_dst.load_ext_state(&mut r2).expect("load alt");
+        assert!(alt_dst.alt_screen());
+        assert_eq!(alt_dst.term.borrow().grid().history_size(), 0);
+        alt_dst.feed(b"\x1b[?1049l");
+        assert_eq!(alt_dst.scrollback_len(), 193);
+
+        // 4. Single long soft-wrapped logical line (> HOT_HISTORY_CAP rows at narrow width) survives reflow.
+        let mut long = Terminal::with_history(80, 6, 5000);
+        let payload = "A".repeat(4000) + "Z\r\n";
+        long.feed(payload.as_bytes());
+        for i in 0..300 {
+            long.feed(format!("pad-{i}\r\n").as_bytes());
+        }
+        assert!(long.trim());
+        long.resize(2, 6);
+        // 4001 chars at width 2 = 2001 wrapped rows (plus 300 pad rows).
+        assert!(long.scrollback_len() >= 2200, "long wrapped line must not lose rows: {}", long.scrollback_len());
+        long.resize(80, 6);
+        assert!(long.scrollback_line(50).starts_with('Z'), "trailing marker Z must survive >2048-row reflow");
     }
 
     /// Formal finite-domain proof of the row-hash / cell-equality contract:

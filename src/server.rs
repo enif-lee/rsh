@@ -156,6 +156,7 @@ struct State {
     drop_incoming: bool,
     drop_udp: bool,
     disconnect_timeout: Option<Duration>,
+    history_limit: usize,
     /// Binary to exec and directory for the state file on SIGUSR2.
     upgrade: Option<(PathBuf, PathBuf)>,
     tmux: TmuxList,
@@ -404,6 +405,7 @@ impl Server {
                 drop_incoming: false,
                 drop_udp: false,
                 disconnect_timeout,
+                history_limit: crate::terminal::DEFAULT_SCROLLBACK_LIMIT,
                 upgrade: None,
                 tmux: TmuxList::default(),
                 tmux_renames: Vec::new(),
@@ -433,6 +435,7 @@ impl Server {
         store: &AuthStore,
         auth_path: PathBuf,
         disconnect_timeout: Option<Duration>,
+        history_limit: usize,
         exe: PathBuf,
     ) -> io::Result<(Self, usize)> {
         let dir = auth_path.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -475,6 +478,7 @@ impl Server {
             drop_incoming: false,
             drop_udp: false,
             disconnect_timeout,
+            history_limit: history_limit.min(crate::terminal::MAX_SCROLLBACK_LIMIT),
             upgrade: Some((exe, dir)),
             tmux: TmuxList::default(),
             tmux_renames: Vec::new(),
@@ -793,8 +797,8 @@ fn pick_level(current: Option<u8>, ratio: f64, limited: bool, held: Option<Durat
 
 /// Version of the state `export` writes; a binary that reads another one
 /// is refused before exec (`rsh --handoff-format`).
-pub const HANDOFF_FORMAT: u32 = 5;
-const HANDOFF_MAGIC: &[u8] = b"RSHUP5";
+pub const HANDOFF_FORMAT: u32 = 6;
+const HANDOFF_MAGIC: &[u8] = b"RSHUP6";
 
 fn age_ms(at: Instant, now: Instant) -> u64 {
     now.saturating_duration_since(at).as_millis() as u64
@@ -850,7 +854,7 @@ fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
         let exit_code = if r.u8()? != 0 { Some(r.i32()?) } else { None };
         let ended = r.u8()? != 0;
         let (cols, rows) = (r.u16()?, r.u16()?);
-        let mut term = Terminal::with_size(cols, rows);
+        let mut term = Terminal::with_history(cols, rows, crate::terminal::HOT_HISTORY_CAP);
         term.feed(r.bytes()?);
         let tail = r.bytes()?.to_vec();
         term.feed(&tail);
@@ -1079,7 +1083,7 @@ impl State {
             w.u8(u8::from(s.ended_at.is_some()))
                 .u16(cols)
                 .u16(rows)
-                .bytes(&s.term.render_for_handoff(usize::MAX))
+                .bytes(&s.term.render_for_handoff())
                 .bytes(&s.tail);
             s.term.save_ext_state(&mut w);
             w.bytes(&pty_in)
@@ -1591,7 +1595,7 @@ impl State {
                 hung_up_at: None,
                 exit_code: None,
                 ended_at: None,
-                term: Terminal::with_size(cols, rows),
+                term: Terminal::with_history(cols, rows, self.history_limit),
                 tail: Vec::new(),
                 pty_in: VecDeque::new(),
                 attach: None,
@@ -3865,7 +3869,7 @@ mod server_scroll_tests {
     use super::*;
 
     fn history(rows: u16) -> Terminal {
-        let mut term = Terminal::with_size(80, rows);
+        let mut term = Terminal::with_history(80, rows, 1000);
         for n in 0..1300 { term.feed(format!("line {n:04} 한글\r\n").as_bytes()); }
         term
     }

@@ -480,6 +480,7 @@ mod tests {
                 inspect: false,
                 escape_key: Some(b'~'),
                 auto_update: true,
+                history_limit: crate::terminal::DEFAULT_SCROLLBACK_LIMIT,
             }
         );
         let _ = std::fs::remove_dir_all(controls.config_path.parent().unwrap());

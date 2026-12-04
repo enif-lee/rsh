@@ -354,7 +354,23 @@ impl Viewport {
                 if scrolled {
                     self.scroll(-page);
                 }
-            } else if self.server_scroll && !window && scrolled && raw == b"\x1b" {
+            } else if self.server_scroll && !window && !alt && raw == b"\x1b[1;2A" {
+                self.scroll(1);
+            } else if self.server_scroll && !window && !alt && raw == b"\x1b[1;2B" {
+                if scrolled {
+                    self.scroll(-1);
+                }
+            } else if self.server_scroll
+                && !window
+                && !alt
+                && (raw == b"\x1b[1;2H" || scrolled && matches!(raw, b"\x1b[H" | b"\x1b[1~" | b"\x1bOH"))
+            {
+                self.scroll(i32::MAX / 2);
+            } else if self.server_scroll
+                && !window
+                && ((!alt && (raw == b"\x1b[1;2F" || scrolled && matches!(raw, b"\x1b[F" | b"\x1b[4~" | b"\x1bOF")))
+                    || (scrolled && raw == b"\x1b"))
+            {
                 self.live();
             } else {
                 if !matches!(unit, Unit::Report) {
@@ -2525,5 +2541,53 @@ mod tests {
             !String::from_utf8_lossy(&delta).contains("\x1b[?69h"),
             "must not emit DECLRMM when wide glyph touches margin boundary"
         );
+    }
+
+    #[test]
+    fn scroll_navigation_keys_support_line_step_home_and_end() {
+        let mut view = Viewport::new((80, 24));
+        let _ = view.draw();
+        let now = Instant::now();
+
+        // While live, Up/Down/Home/End pass through to the remote shell untouched.
+        assert_eq!(view.input(b"\x1b[A", false, now), b"\x1b[A");
+        assert_eq!(view.input(b"\x1b[B", false, now), b"\x1b[B");
+        assert_eq!(view.input(b"\x1b[H", false, now), b"\x1b[H");
+        assert_eq!(view.input(b"\x1b[F", false, now), b"\x1b[F");
+
+        // Shift+Home enters scroll mode and jumps to top of history.
+        assert!(view.input(b"\x1b[1;2H", false, now).is_empty());
+        assert!(view.scrolling);
+        let req_top = view.request;
+        assert_eq!(req_top.position, i64::from(i32::MAX / 2));
+
+        // While scrolled, Shift+Down steps -1 and Shift+Up steps +1.
+        assert!(view.input(b"\x1b[1;2B", false, now).is_empty());
+        assert_eq!(view.request.position, req_top.position - 1);
+        assert!(view.input(b"\x1b[1;2A", false, now).is_empty());
+        assert_eq!(view.request.position, req_top.position);
+
+        // End returns to live cleanly.
+        assert!(view.input(b"\x1b[F", false, now).is_empty());
+        assert!(!view.scrolling);
+        assert_eq!(view.request.position, 0);
+        assert_eq!(view.request.reset, view.request.serial);
+
+        // Shift+Up enters scroll mode by 1 line; plain Up returns to live and reaches the shell.
+        assert!(view.input(b"\x1b[1;2A", false, now).is_empty());
+        assert!(view.scrolling);
+        assert_eq!(view.request.position, 1);
+        assert_eq!(view.input(b"\x1b[A", false, now), b"\x1b[A");
+        assert!(!view.scrolling);
+
+        // Shift+PageUp -> Home -> Shift+End round-trip.
+        assert!(view.input(b"\x1b[5;2~", false, now).is_empty());
+        assert!(view.scrolling);
+        let pos_after_page = view.request.position;
+        assert_eq!(pos_after_page, 23);
+        assert!(view.input(b"\x1b[H", false, now).is_empty());
+        assert_eq!(view.request.position, pos_after_page + i64::from(i32::MAX / 2));
+        assert!(view.input(b"\x1b[1;2F", false, now).is_empty());
+        assert!(!view.scrolling);
     }
 }

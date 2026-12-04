@@ -20,6 +20,8 @@
 //! # An installed client moves to a newer release once a day at most.
 //! # RSH_NO_UPDATE turns it off whatever this says.
 //! auto_update: true
+//! # Server scrollback lines per session (0..=500000, default 50000).
+//! history_limit: 50000
 //! ```
 
 use std::path::Path;
@@ -41,6 +43,8 @@ pub struct Config {
     pub escape_key: Option<u8>,
     /// The installed client (`~/.rsh/bin/rsh`) moves to a newer release.
     pub auto_update: bool,
+    /// Server scrollback lines kept per session (0..=500_000, default 50_000).
+    pub history_limit: usize,
 }
 
 /// The keys that follow the escape key as commands: as the escape key
@@ -125,7 +129,16 @@ impl Compress {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { clipboard_read: true, notifications: true, compress: Compress::Always, show_stats: false, inspect: false, escape_key: Some(crate::client::DEFAULT_ESCAPE), auto_update: true }
+        Config {
+            clipboard_read: true,
+            notifications: true,
+            compress: Compress::Always,
+            show_stats: false,
+            inspect: false,
+            escape_key: Some(crate::client::DEFAULT_ESCAPE),
+            auto_update: true,
+            history_limit: crate::terminal::DEFAULT_SCROLLBACK_LIMIT,
+        }
     }
 }
 
@@ -209,6 +222,14 @@ impl Config {
                 "escape_key" => config.escape_key = parse_escape_key(value).map_err(at)?,
                 "compress" => {
                     config.compress = Compress::from_name(value).ok_or_else(|| at(format!("compress must be adaptive, always or none, not `{value}`")))?;
+                }
+                "history_limit" => {
+                    let max = crate::terminal::MAX_SCROLLBACK_LIMIT;
+                    let n: usize = value.parse().map_err(|_| at(format!("history_limit must be an integer 0..={max}, not `{value}`")))?;
+                    if n > max {
+                        return Err(at(format!("history_limit must be at most {max}, not `{value}`")));
+                    }
+                    config.history_limit = n;
                 }
                 other => return Err(at(format!("unknown setting `{other}`"))),
             }
@@ -301,6 +322,14 @@ mod tests {
         assert_eq!(Config::parse("compress: adaptive\nclipboard_read: false").unwrap().compress, Compress::Adaptive);
         assert_eq!(Config::parse("compress: none").unwrap().compress, Compress::Off);
         assert_eq!(Config::parse("compress: yes").unwrap_err(), "line 1: compress must be adaptive, always or none, not `yes`");
+        assert_eq!(Config::default().history_limit, crate::terminal::DEFAULT_SCROLLBACK_LIMIT);
+        assert_eq!(Config::parse("history_limit: 0").unwrap().history_limit, 0);
+        assert_eq!(Config::parse("history_limit: 200000").unwrap().history_limit, 200_000);
+        assert_eq!(Config::parse("history_limit: 500000").unwrap().history_limit, 500_000);
+        assert!(Config::parse("history_limit: 500001").is_err());
+        assert!(Config::parse("history_limit: -1").is_err());
+        assert!(Config::parse("history_limit: many").is_err());
+        assert!(Config::parse("history_limit: 1000\nhistory_limit: 2000").is_err());
         let missing = std::env::temp_dir().join("rsh-no-such-config.yaml");
         assert_eq!(Config::load(&missing).unwrap(), Config::default());
     }

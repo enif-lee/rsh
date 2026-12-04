@@ -209,6 +209,7 @@ struct Options {
     /// rsh on the remote host; default `~/.rsh/bin/rsh`.
     server: Option<String>,
     disconnect_timeout: Option<Duration>,
+    history_limit: Option<usize>,
     local_forwards: Vec<Spec>,
     remote_forwards: Vec<Spec>,
     bench: Bench,
@@ -328,6 +329,9 @@ enum CliCommand {
     },
     /// Run the UDP server in the foreground
     Serve {
+        /// Scrollback lines kept per session (0..=500000; over `history_limit` in ~/.rsh/config.yaml)
+        #[arg(long, value_name = "LINES")]
+        history_limit: Option<usize>,
         #[command(subcommand)]
         action: Option<ServeAction>,
     },
@@ -480,15 +484,30 @@ impl Options {
             }
             _ => Bench { size: (120, 40), mb: 0, file: None, seconds: 0.0, fps: 0, count_frames: false },
         };
+        let history_limit = match &cli.command {
+            Some(CliCommand::Serve { history_limit, .. }) => *history_limit,
+            _ => None,
+        };
+        if let Some(limit) = history_limit {
+            if limit > crate::terminal::MAX_SCROLLBACK_LIMIT {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::ValueValidation,
+                    format!(
+                        "--history-limit must be at most {}",
+                        crate::terminal::MAX_SCROLLBACK_LIMIT
+                    ),
+                ));
+            }
+        }
         let (command, host, target) = match cli.command {
             _ if cli.version => (Sub::Version, None, None),
             _ if cli.handoff_format => (Sub::HandoffFormat, None, None),
             None => (Sub::Connect, cli.host, None),
             Some(CliCommand::Ls { host }) => (Sub::List, host, None),
             Some(CliCommand::Kill { host, target }) => (Sub::Kill, Some(host), Some(target)),
-            Some(CliCommand::Serve { action: None }) => (Sub::Serve, None, None),
-            Some(CliCommand::Serve { action: Some(ServeAction::Install) }) => (Sub::Install, None, None),
-            Some(CliCommand::Serve { action: Some(ServeAction::Upgrade) }) => (Sub::Upgrade, None, None),
+            Some(CliCommand::Serve { action: None, .. }) => (Sub::Serve, None, None),
+            Some(CliCommand::Serve { action: Some(ServeAction::Install), .. }) => (Sub::Install, None, None),
+            Some(CliCommand::Serve { action: Some(ServeAction::Upgrade), .. }) => (Sub::Upgrade, None, None),
             Some(CliCommand::Bootstrap) => (Sub::Bootstrap, None, None),
             Some(CliCommand::Test { what: TestCommand::Render { ref host, .. } }) => (Sub::TestRender, host.clone(), None),
             Some(CliCommand::Test { what: TestCommand::Emulator { .. } }) => (Sub::TestEmulator, None, None),
@@ -509,6 +528,7 @@ impl Options {
             ssh: cli.ssh,
             server: cli.server,
             disconnect_timeout: cli.disconnect_timeout.map(Duration::from_secs),
+            history_limit,
             local_forwards: cli.local,
             remote_forwards: cli.remote,
             bench,
@@ -647,7 +667,19 @@ fn run_serve(opts: &Options, stdout: &mut dyn Write) -> Result<i32, String> {
     let exe = env::current_exe().map_err(|err| err.to_string())?;
     crate::upgrade::install_handler();
     crate::upgrade::unblock_request();
-    let (server, resumed) = Server::serve_process(bind, &store, opts.authorized.clone(), opts.disconnect_timeout, exe.clone())
+    let history_limit = opts.history_limit.unwrap_or_else(|| {
+        crate::config::Config::load(&home().join(".rsh/config.yaml"))
+            .unwrap_or_default()
+            .history_limit
+    });
+    let (server, resumed) = Server::serve_process(
+        bind,
+        &store,
+        opts.authorized.clone(),
+        opts.disconnect_timeout,
+        history_limit,
+        exe.clone(),
+    )
         .map_err(|err| format!("bind {bind}: {err}"))?;
     let pidfile = crate::upgrade::pidfile(&opts.authorized, server.addr().port());
     if let Err(err) = crate::upgrade::write_pidfile(&pidfile, &exe) {
