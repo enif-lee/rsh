@@ -235,6 +235,68 @@ never leaks into the local terminal:
 New ordinary interactive shells receive `TERM=xterm-256color` and
 `TERM_PROGRAM=rsh` to describe this terminal host.
 
+### Terminal extensions compatibility matrix
+
+#### Remote shell support (rsh vs. OpenSSH, Eternal Terminal, mosh)
+
+Raw byte-stream transports (OpenSSH, Eternal Terminal) pass escape sequences
+through while connected, but cannot restore stateful extensions on reattach or
+clean them up if a session detaches or drops. `mosh` synchronizes its own screen
+model and drops most modern OSC/APC/DCS extensions. `rsh` tracks stateful and
+position-anchored extensions in the server model, restores them on reattach and
+live upgrades (`RSHUP5`), and emits reset sequences on detach/exit.
+
+| Extension | Sequence | rsh | OpenSSH / ET | mosh |
+| --- | --- | --- | --- | --- |
+| Window / icon title & bell | `OSC 0/1/2`, `BEL` | ✅ deduped + restored | ⚠️ pass-through only | ✅ title/bell |
+| Hyperlinks | `OSC 8` | ✅ per-cell + diffs/scrolls | ⚠️ pass-through only | ❌ |
+| Clipboard | `OSC 52` | ✅ up to 4 MiB + `clipboard_read` guard | ⚠️ pass-through (no guard) | ⚠️ write only (capped) |
+| Progress bar | `OSC 9;4` | ✅ stateful + restore + detach clear (`9;4;0`) | ⚠️ pass-through (can stick) | ❌ |
+| Working directory (CWD) | `OSC 7`, `9;9`, `1337;CurrentDir` | ✅ stateful + restore | ⚠️ pass-through only | ❌ |
+| Dynamic palette & colors | `OSC 4/10/11/12`, `104/110/111/112` | ✅ stateful + `?` queries + restore + detach reset | ⚠️ pass-through (can leak) | ❌ |
+| Mouse pointer shape | `OSC 22` | ✅ stateful + restore + detach reset (`22;`) | ⚠️ pass-through (can stick) | ❌ |
+| Desktop notifications | `OSC 9`, `777;notify`, `99`, `1337;RequestAttention` | ✅ pass-through + `notifications` guard | ⚠️ pass-through (no guard) | ❌ |
+| iTerm2 badges & user vars | `OSC 1337;SetBadgeFormat` / `SetUserVar` | ✅ stateful + restore + detach reset | ⚠️ pass-through (can leak) | ❌ |
+| Shell integration / semantic prompts | `OSC 133`, `OSC 633` | ✅ `(row, col)` anchored + scrollback + alt-screen safe | ⚠️ pass-through only | ❌ |
+| Kitty text sizing | `OSC 66` | ✅ `(row, col)` anchored + cursor advance + restore | ⚠️ pass-through only | ❌ |
+| Kitty Graphics (`U=1` & direct) | `APC \x1b_G...` | ✅ 32 MiB LRU + chunked + `a=q/t/T/p/d` + restore + detach reset | ⚠️ pass-through (can leak) | ❌ |
+| Sixel Graphics | `DCS ... q` | ✅ 32 MiB LRU + `DA1 ;4` preserved + restore | ⚠️ pass-through only | ❌ |
+| iTerm2 inline images | `OSC 1337;File=inline=1` | ✅ 32 MiB LRU + restore | ⚠️ pass-through only | ❌ |
+| Capability queries & mux passthrough | `XTGETTCAP`, `DECRQSS`, `XTVERSION`, `DA2`/`DA3`, `CSI ?996n`, `DCS tmux;/screen` | ✅ forwarded + tmux/screen unwrapped | ✅ pass-through | ❌ |
+| Modern private modes & `DECRQM` | `?2026`, `?2027`, `?2031`, `?2048`, Kitty keyboard | ✅ tracked + accurate `DECRQM` + restore + detach reset | ⚠️ pass-through (can leak) | ❌ |
+| Split-pane hardware scroll | `DECLRMM` (`?69`) / `DECSLRM` | ✅ client-side probed via `DECRQM(?69)` | n/a | n/a |
+
+#### Host terminal emulator compatibility
+
+Whether a forwarded extension renders visibly depends on your local terminal
+emulator. Run `python3 scripts/ext_lab.py` (or `--phase queries` / `--reattach`)
+inside an `rsh` session to probe and visually verify every extension on your
+installed terminal.
+
+| Extension | Sequence | Ghostty | Kitty | WezTerm | iTerm2 | Alacritty |
+| --- | --- | --- | --- | --- | --- | --- |
+| Hyperlinks | `OSC 8` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Clipboard | `OSC 52` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Progress bar | `OSC 9;4` | ✅ | ✅ | ⚠️ Lua event | ✅ | ❌ |
+| Working directory | `OSC 7` / `9;9` | ✅ | ✅ | ✅ | ✅ | ❌ |
+| Dynamic colors & palette | `OSC 4/10/11/12` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Pointer shape | `OSC 22` | ✅ | ✅ | ❌ | ✅ | ❌ |
+| Desktop notifications | `OSC 9` / `777` / `99` | ✅ (`9`/`777`) | ✅ (`99`/`9`) | ✅ (`9`/`777`) | ✅ (`9`) | ❌ |
+| iTerm2 badges & user vars | `OSC 1337` | ❌ | ❌ | ✅ | ✅ | ❌ |
+| Shell integration | `OSC 133` / `633` | ✅ | ✅ | ✅ | ✅ | ❌ |
+| Kitty text sizing | `OSC 66` | ⚠️ parser / recent builds | ✅ (0.40+) | ❌ | ❌ | ❌ |
+| Kitty Graphics (`APC G`) | `\x1b_G...` | ✅ | ✅ | ✅ | ❌ | ❌ |
+| Sixel Graphics (`DCS q`) | `\x1bP...q` | ❌ | ❌ | ✅ | ✅ | ❌ |
+| iTerm2 inline images | `OSC 1337;File=` | ❌ | ❌ | ✅ | ✅ | ❌ |
+| Kitty keyboard protocol | `CSI > u` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Synchronized output | `CSI ? 2026` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Grapheme cluster mode | `CSI ? 2027` | ✅ | ✅ | ✅ | ❌ | ❌ |
+| Color scheme updates | `CSI ? 2031` / `996n` | ✅ | ✅ | ❌ | ❌ | ❌ |
+| In-band pixel resize | `CSI ? 2048` / `48t` | ✅ | ✅ | ❌ | ✅ | ❌ |
+| Left/right scroll margins | `DECLRMM` (`?69`) | ✅ | ❌ | ✅ | ✅ | ❌ |
+
+*(Host terminal support varies by release version and user configuration; `⚠️` indicates partial, version-gated, or opt-in support. Unsupported sequences are safely ignored by the host terminal.)*
+
 Terminal output uses cyan for hosts/session names, magenta for session types,
 green/yellow for attachment state, and red for failures. The in-session `~l`
 list uses the same colors, with dim size/idle metadata and a background
