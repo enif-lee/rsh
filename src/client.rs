@@ -770,7 +770,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
     // Duplicate acks sent for the gap at (generation, offset): three start
     // a fast retransmit; a few more cover lost ones.
     let mut dup_acked = (0u32, 0u64, 0u8);
-    let mut last_output = start;
+    let mut script_activity = start;
     let mut wake = Wakeful::new(start);
     let mut alert_drawn = start;
     let mut sync_since: Option<Instant> = None;
@@ -978,7 +978,11 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             if let Some(status) = stream.scroll.and_then(|status| link.scroll_status(packet.counter, status)) {
                 out.queue_view_status(stream.out_gen, stream.end_offset, status);
             }
-            tx.on_ack(0, stream.in_ack, now, !data.is_empty());
+            if tx.on_ack(0, stream.in_ack, now, !data.is_empty()) {
+                // Accepted input can still be queued for the remote PTY.
+                // Give the command time to respond after the last progress.
+                script_activity = now;
+            }
             let gen = rx.gen;
             if !data.is_empty() {
                 if let Some(count) = &opts.frames {
@@ -1071,7 +1075,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     }
                     wrote = true;
                     repaint = true;
-                    last_output = now;
+                    script_activity = now;
                     wake.active(now);
                 }
             } else if let Some(pn) = stream.pn {
@@ -1618,7 +1622,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         out.updates = updates;
         out.flush_paced(now)?;
         if let Some(eof) = stdin_eof {
-            let quiet = now.duration_since(last_output) >= SCRIPT_IDLE && now.duration_since(eof) >= SCRIPT_IDLE;
+            let quiet = now.duration_since(script_activity.max(eof)) >= SCRIPT_IDLE;
             if (tx.pending() == 0 && !behind && quiet) || now.duration_since(eof) >= SCRIPT_LIMIT {
                 detach(&mut link, &rx, size, now);
                 return Ok(Outcome::Detached);
