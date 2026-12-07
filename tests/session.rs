@@ -286,7 +286,19 @@ fn input_past_the_pty_backlog_arrives_whole_over_tcp() {
     // 600 KB sent while the program sleeps: more than the server queues for
     // the pty, so part is dropped there and must come again.
     let mut mux = HostMux::new();
-    let attached = attach(server.addr(), &mut mux, Action::Named("paste".into()), &["sh", "-c", "stty raw -echo; sleep 2; head -c 600000 | wc -c"]);
+    let attached = attach(server.addr(), &mut mux, Action::Named("paste".into()), &[
+        "stty raw -echo && printf 'PTY_READY\\r\\n' && sleep 2 && bytes=$(head -c 600000 | wc -c) && sleep 1 && printf 'BYTES:%s\\r\\n' \"$bytes\"",
+    ]);
+    // Wait for raw mode before sending any bytes. The command delays its
+    // result so the client must keep reading after the final input ACK.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !server
+        .session_screen(attached.session)
+        .is_some_and(|rows| rows.iter().any(|line| line == "PTY_READY"))
+    {
+        assert!(Instant::now() < deadline, "remote command did not set raw mode");
+        thread::sleep(Duration::from_millis(5));
+    }
     let mut out = Vec::new();
     let outcome = client::run(
         &mut mux,
@@ -296,8 +308,12 @@ fn input_past_the_pty_backlog_arrives_whole_over_tcp() {
         client::Options { size: (80, 24), escape: None, raw: None, forwarder: None, allowed_targets: Vec::new(), sessions: None, frames: None, tmux: None, clipboard_read: false, notifications: true, inspect: false, show_stats: false, controls: None },
     )
     .unwrap();
-    assert_eq!(outcome, Outcome::Exited(0));
-    assert!(screen(&out).contains("600000"), "{}", screen(&out));
+    let screen = screen(&out);
+    assert_eq!(outcome, Outcome::Exited(0), "{screen}");
+    assert!(
+        screen.lines().any(|line| line.strip_prefix("BYTES:").is_some_and(|count| count.trim() == "600000")),
+        "{screen}"
+    );
 }
 
 /// Relays TCP connections to `server`; `cut` breaks the ones open.
