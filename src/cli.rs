@@ -1326,13 +1326,18 @@ fn attach(
         .map_err(|err| err.to_string())?;
         first = false;
         let mut current_label = controls.label.lock().unwrap().clone();
-        if !matches!(outcome, Outcome::Exited(_) | Outcome::Kicked(_)) {
+        if !matches!(outcome, Outcome::Exited(_) | Outcome::Kicked(_) | Outcome::Reconnect) {
             current_label = current_session_label(peer, &key, attached.session, &current_label);
         }
         if tmux.is_some() { tmux = Some(current_label.clone()); }
         let label = &printable(&current_label);
         let resume = resume_command(&host, label, tmux.is_some());
         let (code, message) = match outcome {
+            Outcome::Reconnect => {
+                left = None;
+                action = Action::Named(current_label.clone());
+                continue;
+            }
             Outcome::Switch(target) => {
                 left = Some(format!("{host}:{label}; resume: {resume}"));
                 let to = match &target {

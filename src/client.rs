@@ -136,6 +136,43 @@ pub enum Input {
     Nothing,
 }
 
+/// Reason reported when the server answers `KIND_PING` with `0`.
+const SESSION_GONE_REASON: &str =
+    "the server no longer has this session (it ended, another client took it, or the server restarted)";
+
+fn session_gone_notice(label: &str, tmux: bool) -> Vec<String> {
+    let name = crate::cli::printable(label);
+    let action = if tmux {
+        format!("Enter: reconnect tmux '{name}'")
+    } else {
+        format!("Enter: reconnect '{name}'")
+    };
+    vec![
+        "[ Session ended on server ]".to_string(),
+        String::new(),
+        "Server no longer has this session".to_string(),
+        "(ended, taken by another client, or restarted).".to_string(),
+        String::new(),
+        action,
+        "Esc / q: quit".to_string(),
+    ]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GoneKey {
+    Reconnect,
+    Quit,
+    Ignore,
+}
+
+fn gone_action(key: &WindowKey) -> GoneKey {
+    match key {
+        WindowKey::Enter => GoneKey::Reconnect,
+        WindowKey::Close | WindowKey::Char('q' | 'Q' | '\x04') => GoneKey::Quit,
+        _ => GoneKey::Ignore,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Detached,
@@ -143,6 +180,8 @@ pub enum Outcome {
     Left,
     /// Detached to attach this instead, picked in `~l`.
     Switch(Target),
+    /// Session is gone on the server; user chose to start or reattach it.
+    Reconnect,
     Exited(i32),
     Kicked(String),
 }
@@ -787,6 +826,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
     // The generation under way when it is one deflate stream, and its inflater.
     let mut zgen: Option<(u32, proto::Inflater)> = None;
     let mut local_ground = true;
+    let mut session_gone = false;
     let mut buf = vec![0u8; 65536];
     if let Input::Script(script) = &input {
         tx.push(script);
@@ -798,67 +838,77 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
     };
     loop {
         let now = Instant::now();
-        let mut wait = wake.heartbeat(now).saturating_sub(now.duration_since(link.last_sent));
-        if let Some(viewport) = &mut out.viewport {
-            if viewport.server_scroll() {
-                link.scroll = Some(viewport.request);
-            }
-            if !viewport.replies.is_empty() {
-                let replies = std::mem::take(&mut viewport.replies);
-                if tx.pending() + replies.len() <= INPUT_BACKLOG { tx.push(&replies); }
-                wait = Duration::ZERO;
-            }
-            if let Some(deadline) = viewport.input_deadline() {
-                wait = wait.min(deadline.saturating_duration_since(now));
-            }
-        }
-        if tty && opts.show_stats {
-            wait = wait.min((stats.since + HEARTBEAT).saturating_duration_since(now));
-        }
-        if let Some(since) = sync_since.filter(|_| out.hold) {
-            wait = wait.min((since + SYNC_HOLD).saturating_duration_since(now));
-        }
+        let mut wait = if session_gone {
+            Duration::from_secs(1)
+        } else {
+            wake.heartbeat(now).saturating_sub(now.duration_since(link.last_sent))
+        };
         if let Some(due) = out.due() {
             wait = wait.min(due.saturating_duration_since(now));
-        }
-        if let Some(at) = link.scroll_at() {
-            wait = wait.min(at.saturating_duration_since(now));
-        }
-        if let Some(deadline) = tx.deadline() {
-            wait = wait.min(deadline.saturating_duration_since(now));
-        }
-        if let Some((since, _)) = link.owed {
-            wait = wait.min((since + ACK_DELAY).saturating_duration_since(now));
-        }
-        if let Some(deadline) = predictor.next_deadline(now) {
-            wait = wait.min(deadline.saturating_duration_since(now));
-        }
-        if decor.alert.is_some() || wake.silence(last_heard, now) >= wake.scaled(SHOW_SILENCE, now) / 2 {
-            wait = wait.min(Duration::from_millis(250));
-        }
-        if stdin_eof.is_some() {
-            wait = wait.min(Duration::from_millis(50));
-        }
-        if listing.is_some() || renaming.is_some() {
-            wait = wait.min(Duration::from_millis(100));
         }
         if escape.partial_since.is_some() {
             wait = wait.min(PARTIAL_WAIT);
         }
-        if let Some(deadline) = forwarder.deadline() {
-            wait = wait.min(deadline.saturating_duration_since(now));
-        }
-        if forwarder.needs_timer() {
-            wait = wait.min(Duration::from_millis(100));
-        }
-        if let Some(at) = link.wire.next_service(now) {
-            wait = wait.min(at.saturating_duration_since(now));
+        if !session_gone {
+            if let Some(viewport) = &mut out.viewport {
+                if viewport.server_scroll() {
+                    link.scroll = Some(viewport.request);
+                }
+                if !viewport.replies.is_empty() {
+                    let replies = std::mem::take(&mut viewport.replies);
+                    if tx.pending() + replies.len() <= INPUT_BACKLOG { tx.push(&replies); }
+                    wait = Duration::ZERO;
+                }
+                if let Some(deadline) = viewport.input_deadline() {
+                    wait = wait.min(deadline.saturating_duration_since(now));
+                }
+            }
+            if tty && opts.show_stats {
+                wait = wait.min((stats.since + HEARTBEAT).saturating_duration_since(now));
+            }
+            if let Some(since) = sync_since.filter(|_| out.hold) {
+                wait = wait.min((since + SYNC_HOLD).saturating_duration_since(now));
+            }
+            if let Some(at) = link.scroll_at() {
+                wait = wait.min(at.saturating_duration_since(now));
+            }
+            if let Some(deadline) = tx.deadline() {
+                wait = wait.min(deadline.saturating_duration_since(now));
+            }
+            if let Some((since, _)) = link.owed {
+                wait = wait.min((since + ACK_DELAY).saturating_duration_since(now));
+            }
+            if let Some(deadline) = predictor.next_deadline(now) {
+                wait = wait.min(deadline.saturating_duration_since(now));
+            }
+            if decor.alert.is_some() || wake.silence(last_heard, now) >= wake.scaled(SHOW_SILENCE, now) / 2 {
+                wait = wait.min(Duration::from_millis(250));
+            }
+            if stdin_eof.is_some() {
+                wait = wait.min(Duration::from_millis(50));
+            }
+            if listing.is_some() || renaming.is_some() {
+                wait = wait.min(Duration::from_millis(100));
+            }
+            if let Some(deadline) = forwarder.deadline() {
+                wait = wait.min(deadline.saturating_duration_since(now));
+            }
+            if forwarder.needs_timer() {
+                wait = wait.min(Duration::from_millis(100));
+            }
+            if let Some(at) = link.wire.next_service(now) {
+                wait = wait.min(at.saturating_duration_since(now));
+            }
         }
         let mut fds = vec![
-            link.wire.pollfd(),
+            if session_gone {
+                libc::pollfd { fd: -1, events: 0, revents: 0 }
+            } else {
+                link.wire.pollfd()
+            },
             libc::pollfd {
                 fd: stdin_fd
-                    .filter(|_| stdin_eof.is_none() && tx.pending() < INPUT_BACKLOG)
+                    .filter(|_| stdin_eof.is_none() && (session_gone || tx.pending() < INPUT_BACKLOG))
                     .unwrap_or(-1),
                 events: libc::POLLIN,
                 revents: 0,
@@ -866,13 +916,19 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         ];
         let signal_fd = SIGNAL_READ.load(Ordering::Relaxed);
         fds.push(libc::pollfd { fd: signal_fd, events: libc::POLLIN, revents: 0 });
-        forwarder.pollfds(&mut fds);
+        if !session_gone {
+            forwarder.pollfds(&mut fds);
+        }
         unsafe {
             libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait.as_millis().max(1) as i32);
         }
         if fds[2].revents != 0 { drain_signal_pipe(signal_fd); }
         let now = Instant::now();
         if QUIT.swap(false, Ordering::Relaxed) {
+            if session_gone {
+                finish(&mut out, &mirror, &mut predictor, &mut decor)?;
+                return Ok(Outcome::Kicked(SESSION_GONE_REASON.to_string()));
+            }
             detach(&mut link, &rx, size, now);
             finish(&mut out, &mirror, &mut predictor, &mut decor)?;
             return Ok(Outcome::Detached);
@@ -907,19 +963,25 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             if let Some(raw) = opts.raw {
                 let _ = raw.reenter();
             }
+            if session_gone {
+                decor.drawn.clear();
+            }
             redraw_wanted = Some(rx.gen);
             if let Some(viewport) = &mut out.viewport { viewport.invalidate(); }
         }
 
         let mut wrote = false;
-        if link.wire.service(now) {
+        if !session_gone && link.wire.service(now) {
             // The server takes the new connection at the first packet; what
             // went into the old one goes again.
             force_send = true;
             tx.rewind();
             forwarder.rewind();
         }
-        while let Some((n, arrived)) = link.wire.recv(&mut buf) {
+        while !session_gone {
+            let Some((n, arrived)) = link.wire.recv(&mut buf) else {
+                break;
+            };
             link.traffic += n as u64;
             if proto::peek(&buf[..n]).is_some_and(|(kind, _)| kind == KIND_PONG) {
                 // The server's answer to a PING, sealed with the token key.
@@ -931,10 +993,31 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                 if let Some((_, at)) = ping.filter(|(nonce, _)| echo == Some(&nonce[..])) {
                     match reader.u8() {
                         Some(0) => {
-                            finish(&mut out, &mirror, &mut predictor, &mut decor)?;
-                            return Ok(Outcome::Kicked(
-                                "the server no longer has this session (it ended, another client took it, or the server restarted)".to_string(),
-                            ));
+                            if !tty {
+                                finish(&mut out, &mirror, &mut predictor, &mut decor)?;
+                                return Ok(Outcome::Kicked(SESSION_GONE_REASON.to_string()));
+                            }
+                            session_gone = true;
+                            ping = None;
+                            local_ground = true;
+                            behind = false;
+                            out.hold = false;
+                            sync_since = None;
+                            decor.window = None;
+                            decor.selected = None;
+                            modal = None;
+                            listing = None;
+                            renaming = None;
+                            list_return = None;
+                            list_rows.clear();
+                            list_focus = None;
+                            escape.partial.clear();
+                            escape.partial_since = None;
+                            out.write_all(&predictor.undo(&mirror))?;
+                            out.write_all(&decor.undo(&mirror))?;
+                            decor.alert = Some(session_gone_notice(&label, opts.tmux.is_some()));
+                            wrote = true;
+                            break;
                         }
                         Some(1) => {
                             stats.latency = Some(now.saturating_duration_since(at));
@@ -1101,13 +1184,16 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         // screen arrives. Apply its visual position only with those bytes.
         out.prepare_viewport();
 
-        let local_input_due = out.viewport.as_ref().and_then(Viewport::input_deadline).is_some_and(|at| now >= at);
+        let local_input_due = !session_gone && out.viewport.as_ref().and_then(Viewport::input_deadline).is_some_and(|at| now >= at);
         if fds[1].revents != 0 || local_input_due {
             if let Some(fd) = stdin_fd {
-                let room = INPUT_BACKLOG.saturating_sub(tx.pending()).min(16384);
+                let room = if session_gone { 16384 } else { INPUT_BACKLOG.saturating_sub(tx.pending()).min(16384) };
                 let n = if room == 0 || fds[1].revents == 0 { -2 } else { unsafe { libc::read(fd, buf.as_mut_ptr().cast(), room) } };
                 let gone = n == 0 || (n == -1 && fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0);
-                if gone && !tty {
+                if gone && session_gone {
+                    finish(&mut out, &mirror, &mut predictor, &mut decor)?;
+                    return Ok(Outcome::Kicked(SESSION_GONE_REASON.to_string()));
+                } else if gone && !tty {
                     stdin_eof = Some(now);
                 } else if gone {
                     detach(&mut link, &rx, size, now);
@@ -1115,7 +1201,23 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     return Ok(Outcome::Detached);
                 }
                 let mut incoming = if n > 0 { buf[..n as usize].to_vec() } else { Vec::new() };
-                if out.viewport.is_some() {
+                if session_gone {
+                    let (keys, _) = escape.window_keys(&incoming);
+                    for key in keys {
+                        match gone_action(&key) {
+                            GoneKey::Reconnect => {
+                                finish(&mut out, &mirror, &mut predictor, &mut decor)?;
+                                return Ok(Outcome::Reconnect);
+                            }
+                            GoneKey::Quit => {
+                                finish(&mut out, &mirror, &mut predictor, &mut decor)?;
+                                return Ok(Outcome::Kicked(SESSION_GONE_REASON.to_string()));
+                            }
+                            GoneKey::Ignore => {}
+                        }
+                    }
+                    incoming.clear();
+                } else if out.viewport.is_some() {
                     out.prepare_viewport();
                     incoming = out.viewport.as_mut().unwrap().input(&incoming, decor.window.is_some(), now);
                     if out.viewport.as_ref().unwrap().partial_expired {
@@ -1449,7 +1551,11 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             wrote = true;
             late.clear();
         }
-        if decor.window.is_some() { late.clear(); }
+        if session_gone && late == b"\x1b" {
+            finish(&mut out, &mirror, &mut predictor, &mut decor)?;
+            return Ok(Outcome::Kicked(SESSION_GONE_REASON.to_string()));
+        }
+        if decor.window.is_some() || session_gone { late.clear(); }
         if !late.is_empty() && tx.pending() + late.len() <= INPUT_BACKLOG {
             let start = tx.end();
             tx.push(&late);
@@ -1458,6 +1564,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         }
 
         let now = Instant::now();
+        if !session_gone {
         if link.owed.is_some_and(|(since, bytes)| bytes >= ACK_BYTES || now.duration_since(since) >= ACK_DELAY) {
             force_send = true;
         }
@@ -1567,6 +1674,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             tx.rewind();
             forwarder.rewind();
         }
+        }
         if tty {
             if opts.show_stats { stats.sample(now, out.frames, link.traffic); }
             let badge = stats.badge(&label, host, opts.show_stats);
@@ -1610,7 +1718,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         // A frame the program left open is kept open for a while, as a
         // terminal would; past that rsh ends it (a program killed mid-frame
         // must not hold every later update back).
-        if mirror.synchronized() {
+        if !session_gone && mirror.synchronized() {
             let since = *sync_since.get_or_insert(now);
             out.hold = now.duration_since(since) < SYNC_HOLD;
         } else {
@@ -3479,5 +3587,38 @@ mod diff_cancel_interop_tests {
         let cmds = esc.filter_input(b"\r~\x1b_Gi=1;OK\x1b\\.", &mut out, true);
         assert_eq!(out, b"\r\x1b_Gi=1;OK\x1b\\");
         assert!(matches!(cmds.as_slice(), [Command::Detach]));
+    }
+
+    #[test]
+    fn gone_prompt_keys_handle_kitty_reports_and_ignore_other_keys() {
+        let classify = |bytes: &[u8]| {
+            let mut esc = Escape::new(Some(b'~'));
+            let (keys, _) = esc.window_keys(bytes);
+            keys.iter().map(gone_action).collect::<Vec<_>>()
+        };
+        assert_eq!(classify(b"\r"), vec![GoneKey::Reconnect]);
+        assert_eq!(classify(b"\n"), vec![GoneKey::Reconnect]);
+        assert_eq!(classify(b"\x1b[13u"), vec![GoneKey::Reconnect]);
+        assert_eq!(classify(b"\x1b[I\r"), vec![GoneKey::Reconnect]);
+        assert_eq!(classify(b"\x1b[27u"), vec![GoneKey::Quit]);
+        assert_eq!(classify(b"q"), vec![GoneKey::Quit]);
+        assert_eq!(classify(b"Q"), vec![GoneKey::Quit]);
+        assert_eq!(classify(b"\x03"), vec![GoneKey::Quit]);
+        assert_eq!(classify(b"\x1b[99;5u"), vec![GoneKey::Quit]);
+        assert_eq!(classify(b"\x04"), vec![GoneKey::Quit]);
+        assert_eq!(classify(b"\x1b[A"), vec![GoneKey::Ignore]);
+        assert_eq!(classify(b"\x1b[?997;1n"), Vec::<GoneKey>::new());
+        assert_eq!(classify(b"a\x1b[1;1q"), vec![GoneKey::Ignore, GoneKey::Ignore]);
+        assert_eq!(classify(b" "), vec![GoneKey::Ignore]);
+    }
+
+    #[test]
+    fn session_gone_notice_names_session_or_tmux_target() {
+        let shell = session_gone_notice("deadlock", false);
+        assert!(shell.iter().any(|l| l.contains("Enter: reconnect 'deadlock'")));
+        assert!(shell.iter().any(|l| l.contains("Esc / q: quit")));
+
+        let tmux = session_gone_notice("main", true);
+        assert!(tmux.iter().any(|l| l.contains("Enter: reconnect tmux 'main'")));
     }
 }

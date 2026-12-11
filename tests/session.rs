@@ -614,6 +614,101 @@ fn stale_attachment_is_told_after_server_restart() {
 }
 
 #[test]
+fn tty_prompts_to_reconnect_or_quit_after_server_restart() {
+    use std::io::{self, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::Mutex;
+
+    struct Screen(Arc<Mutex<Terminal>>);
+    impl Write for Screen {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().feed(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for (key, expected_reconnect) in [
+        (b"\r".as_slice(), true),
+        (b"q".as_slice(), false),
+        (b"\x1b".as_slice(), false),
+    ] {
+        let server = server();
+        let mut mux = HostMux::new();
+        let attached = attach(server.addr(), &mut mux, Action::Named("deadlock".into()), &[]);
+        let addr = server.addr();
+        drop(server);
+        let fresh = Server::bind(addr, &rsh::net::AuthStore::new()).unwrap();
+        fresh.allow(HOST, TOKEN);
+
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK); }
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let mut write = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let screen = Arc::new(Mutex::new(Terminal::with_size(80, 24)));
+        let mut out = Screen(screen.clone());
+
+        let worker = thread::spawn(move || {
+            client::run(
+                &mut mux,
+                &attached,
+                Input::Tty(read.as_raw_fd()),
+                &mut out,
+                client::Options {
+                    size: (80, 24),
+                    escape: Some(b'~'),
+                    raw: None,
+                    forwarder: None,
+                    allowed_targets: Vec::new(),
+                    sessions: None,
+                    frames: None,
+                    tmux: None,
+                    clipboard_read: false,
+                    notifications: false,
+                    inspect: false,
+                    show_stats: false,
+                    controls: None,
+                },
+            )
+            .unwrap()
+        });
+
+        // Typing while disconnected leaves unacked bytes in `tx` before PONG(0).
+        write.write_all(b"pending").unwrap();
+
+        // Wait until the session-gone prompt is drawn on screen.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let shown = {
+                let term = screen.lock().unwrap();
+                (0..24).any(|r| term.screen_line(r).contains("Enter: reconnect 'deadlock'"))
+            };
+            if shown {
+                break;
+            }
+            assert!(Instant::now() < deadline, "session-gone prompt did not appear");
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        // Unrelated keys must be ignored while the prompt is up.
+        write.write_all(b"x\x1b[A").unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(!worker.is_finished(), "unrelated key should not dismiss the prompt");
+
+        write.write_all(key).unwrap();
+        let outcome = worker.join().unwrap();
+        if expected_reconnect {
+            assert_eq!(outcome, Outcome::Reconnect);
+        } else {
+            assert!(matches!(outcome, Outcome::Kicked(ref reason) if reason.contains("no longer has")), "{outcome:?}");
+        }
+    }
+}
+
+#[test]
 fn disconnect_timeout_hangs_up_abandoned_sessions() {
     let mut store = rsh::net::AuthStore::new();
     store.insert(HOST, TOKEN);
