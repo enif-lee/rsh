@@ -726,16 +726,9 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
             (token, true)
         }
     };
-    // A client sets the host up without --bind: keep the address the server
-    // on the default port was started with, so it is found and not moved.
-    let bind = opts
-        .bind
-        .or_else(|| {
-            let server = crate::upgrade::running(&crate::upgrade::pidfile(&opts.authorized, DEFAULT_PORT))?;
-            crate::upgrade::serve_bind(&crate::upgrade::process_args(server.pid)?)
-                .filter(|addr| addr.port() == DEFAULT_PORT)
-        })
-        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)));
+    // A client sets the host up without `--bind`: keep the address the
+    // user's server already has instead of widening it to every network.
+    let bind = opts.bind.unwrap_or_else(|| kept_bind(&home(), &opts.authorized, DEFAULT_PORT));
     let local = loopback_for(bind);
     let key = Key::from_token(&token);
     let mut log = io::stderr();
@@ -749,15 +742,21 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
             // Another build answers. The upgrade that keeps sessions works
             // when it reads our handoff format and runs from this binary's
             // path; it is checked again afterwards.
-            let running = crate::upgrade::running(&crate::upgrade::pidfile(&opts.authorized, bind.port()));
-            let same_path = running.as_ref().is_some_and(|server| {
-                env::current_exe().ok().and_then(|me| fs::canonicalize(me).ok()) == fs::canonicalize(&server.exe).ok()
-            });
+            // Only the server just checked to be ours (port, auth file and
+            // this address) is signalled, not whatever the pidfile names later.
+            let every = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), bind.port());
+            let running = pidfile_server(&home(), &opts.authorized, bind.port())
+                .filter(|(_, args)| crate::upgrade::serve_bind(args).unwrap_or(every) == bind)
+                .map(|(server, _)| server)
+                .filter(|server| {
+                    env::current_exe().ok().and_then(|me| fs::canonicalize(me).ok()) == fs::canonicalize(&server.exe).ok()
+                });
             let handoff = found.as_ref().and_then(|r| r.handoff);
             let mut upgraded = false;
-            if same_path && handoff == Some(crate::server::HANDOFF_FORMAT) {
+            if let Some(server) = running.filter(|_| handoff == Some(crate::server::HANDOFF_FORMAT)) {
                 let mut quiet = Vec::new();
-                upgraded = upgrade_server(opts, &mut quiet).is_ok()
+                let pidfile = crate::upgrade::pidfile(&opts.authorized, bind.port());
+                upgraded = upgrade_running(server, &pidfile, &mut quiet).is_ok()
                     && net::list_with_server(local, &key, Duration::from_secs(2))
                         .ok()
                         .and_then(|(_, line)| crate::version::parse(&line))
@@ -766,6 +765,7 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
             if upgraded {
                 let _ = writeln!(log, "rsh: server upgraded in place; sessions kept");
             } else {
+                check_bindable(bind)?;
                 let _ = writeln!(log, "rsh: replacing the rsh server on port {} (its sessions end)", bind.port());
                 stop_servers(opts, bind.port(), true)?;
                 start_server(opts, bind, &key)?;
@@ -774,6 +774,7 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
         None => {
             // Nothing answers with our token: another build, or none, may hold
             // the port. A server of this protocol is left alone.
+            check_bindable(bind)?;
             stop_servers(opts, bind.port(), false)?;
             start_server(opts, bind, &key)?;
         }
@@ -786,6 +787,146 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
     }
     writeln!(stdout, "RSH CONNECT {} {token}", bind.port()).map_err(|err| err.to_string())?;
     Ok(())
+}
+
+/// Where `bootstrap` serves `port` when not given an address: where this
+/// user's server for that port and auth file listens now, else where
+/// `rsh serve install` set it to listen, else every address. A server bound
+/// to one network (a VPN, loopback) stays there across setups and updates.
+fn kept_bind(home: &Path, auth: &Path, port: u16) -> SocketAddr {
+    let running = serve_args(home, auth, port);
+    choose_bind(running.as_deref(), launch_agent_bind(home, auth), port)
+}
+
+/// The command line of this user's `rsh serve` for `port` and `auth`: the
+/// one its pidfile names, else one found among this user's processes (a
+/// server whose pidfile is gone, or from a build that wrote none).
+fn serve_args(home: &Path, auth: &Path, port: u16) -> Option<Vec<String>> {
+    if let Some((_, args)) = pidfile_server(home, auth, port) {
+        return Some(args);
+    }
+    let me = std::process::id() as i32;
+    crate::upgrade::own_pids()
+        .into_iter()
+        .filter(|&pid| pid != me)
+        .find_map(|pid| crate::upgrade::process_args(pid).filter(|args| serves(pid, args, home, auth, port)))
+}
+
+/// The server the pidfile for `port` and `auth` names, if that process is
+/// an `rsh serve` of that port and auth file: a stale pidfile may name a
+/// pid another server has since taken, which must not be read or signalled.
+fn pidfile_server(home: &Path, auth: &Path, port: u16) -> Option<(crate::upgrade::Running, Vec<String>)> {
+    let server = crate::upgrade::running(&crate::upgrade::pidfile(auth, port))?;
+    let args = crate::upgrade::process_args(server.pid)?;
+    serves(server.pid, &args, home, auth, port).then_some((server, args))
+}
+
+/// The working directory of a process: `/proc` on Linux, the kernel's
+/// process info on macOS (no tool on `PATH` needed).
+fn process_cwd(pid: i32) -> Option<PathBuf> {
+    if let Ok(path) = fs::read_link(format!("/proc/{pid}/cwd")) {
+        return Some(path);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
+        let got = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, std::ptr::addr_of_mut!(info).cast(), size)
+        };
+        if got != size {
+            return None;
+        }
+        // `vip_path` is a NUL-terminated path in a [[c_char; 32]; 32] buffer.
+        let raw: &[u8] = unsafe {
+            std::slice::from_raw_parts(info.pvi_cdir.vip_path.as_ptr().cast(), 32 * 32)
+        };
+        let path = &raw[..raw.iter().position(|&b| b == 0)?];
+        (!path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// Whether process `pid`, with command line `args`, is an `rsh serve` for
+/// `port` and `auth`. A relative auth argument is resolved against that
+/// process's working directory; if that cannot be read, it does not count.
+fn serves(pid: i32, args: &[String], home: &Path, auth: &Path, port: u16) -> bool {
+    use crate::upgrade::{is_rsh_serve, serve_authorized, serve_port};
+    if !is_rsh_serve(args) || serve_port(args, DEFAULT_PORT) != port {
+        return false;
+    }
+    let canonical = fs::canonicalize(auth).ok();
+    let same = |path: &Path| {
+        let path = if path.is_relative() {
+            match process_cwd(pid) {
+                Some(cwd) => cwd.join(path),
+                None => return false,
+            }
+        } else {
+            path.to_path_buf()
+        };
+        path == auth || canonical.is_some() && fs::canonicalize(&path).ok() == canonical
+    };
+    let default = home.join(".rsh").join("authorized");
+    if args.len() > 1 {
+        // Separate arguments (`/proc`): the auth argument, exactly.
+        return same(&serve_authorized(args).unwrap_or(default));
+    }
+    // One line (macOS `ps` joins the arguments): a path may hold spaces, so
+    // its value runs to the end of the line or the next option.
+    let line = args.join(" ");
+    let Some(at) = line.find(" --authorized") else {
+        return same(&default);
+    };
+    let rest = &line[at + " --authorized".len()..];
+    let Some(value) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(' ')) else {
+        return false;
+    };
+    same(Path::new(value.split(" --").next().unwrap_or(value).trim_end()))
+}
+
+/// Fails when `bind` names an address this host cannot serve on now (a VPN
+/// that is down, an interface that is gone), before anything is stopped:
+/// rsh neither widens to every address nor leaves the user with no server.
+/// The probe uses another port, so the running server does not get in the way.
+fn check_bindable(bind: SocketAddr) -> Result<(), String> {
+    let mut probe = bind; // keeps an IPv6 scope
+    probe.set_port(0);
+    match std::net::UdpSocket::bind(probe) {
+        // No free ephemeral port: says nothing about the address itself.
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AddrInUse => Ok(()),
+        Err(err) => Err(format!("cannot serve on {bind}: {err}; bring that address up, or run bootstrap with --bind")),
+    }
+}
+
+/// `running`: the command line of the server serving `port` now.
+fn choose_bind(running: Option<&[String]>, launch_agent: Option<SocketAddr>, port: u16) -> SocketAddr {
+    let every = SocketAddr::from(([0, 0, 0, 0], port));
+    match running {
+        Some(args) => crate::upgrade::serve_bind(args).unwrap_or(every),
+        None => launch_agent.filter(|bind| bind.port() == port).unwrap_or(every),
+    }
+}
+
+/// The `--bind` of the LaunchAgent `rsh serve install` writes, when it
+/// serves `auth`.
+fn launch_agent_bind(home: &Path, auth: &Path) -> Option<SocketAddr> {
+    let text = fs::read_to_string(home.join("Library/LaunchAgents/com.rsh.serve.plist")).ok()?;
+    let strings: Vec<String> = text
+        .split("<string>")
+        .skip(1)
+        .filter_map(|part| part.split_once("</string>"))
+        .map(|(value, _)| value.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+        .collect();
+    let after = |flag: &str| strings.iter().position(|s| s == flag).and_then(|i| strings.get(i + 1));
+    let same_auth = after("--authorized").is_some_and(|path| {
+        let path = Path::new(path);
+        path == auth || fs::canonicalize(path).ok().is_some_and(|p| fs::canonicalize(auth).ok() == Some(p))
+    });
+    same_auth.then(|| after("--bind")?.parse().ok()).flatten()
 }
 
 /// Makes `rsh` a command in the user's shells here: a link in
@@ -972,8 +1113,19 @@ fn stop_servers(opts: &Options, port: u16, same_protocol_too: bool) -> Result<()
 fn start_server(opts: &Options, bind: SocketAddr, key: &Key) -> Result<(), String> {
     let local = loopback_for(bind);
     let deadline = Instant::now() + Duration::from_secs(3);
-    while std::net::UdpSocket::bind(bind).is_err() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
+    loop {
+        match std::net::UdpSocket::bind(bind) {
+            Ok(_) => break,
+            // The address left this host (a VPN that is down): say so rather
+            // than serve elsewhere, or wait for a server that cannot start.
+            Err(err) if err.kind() == ErrorKind::AddrNotAvailable => {
+                return Err(format!(
+                    "cannot serve on {bind}: {err}; bring that address up, or run bootstrap with --bind"
+                ));
+            }
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Err(_) => break,
+        }
     }
     let exe = env::current_exe().map_err(|err| err.to_string())?;
     let log_path = home().join(".rsh").join("serve.log");
@@ -1933,6 +2085,12 @@ fn upgrade_server(opts: &Options, stdout: &mut dyn Write) -> Result<PathBuf, Str
     let pidfile = crate::upgrade::pidfile(&opts.authorized, port);
     let server = crate::upgrade::running(&pidfile)
         .ok_or_else(|| format!("no rsh serve running for port {port} ({})", pidfile.display()))?;
+    upgrade_running(server, &pidfile, stdout)
+}
+
+/// Upgrades `server`, the one `pidfile` named when it was checked.
+fn upgrade_running(server: crate::upgrade::Running, pidfile: &Path, stdout: &mut dyn Write) -> Result<PathBuf, String> {
+    let pidfile = pidfile.to_path_buf();
     unsafe {
         libc::kill(server.pid, libc::SIGUSR2);
     }
@@ -2444,6 +2602,130 @@ mod tests {
         let (_, again) = run_text(&["bootstrap", "--authorized", &auth_text, "--bind", &bind, "--client", "me@box"], "");
         assert!(again.contains(&token));
         drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bootstrap_keeps_the_address_a_server_was_given() {
+        let words = |line: &str| line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        let vpn: SocketAddr = "100.109.151.75:2222".parse().unwrap();
+        let every: SocketAddr = "0.0.0.0:2222".parse().unwrap();
+        let running = words("/home/me/.rsh/bin/rsh serve --bind 100.109.151.75:2222 --authorized /a");
+        assert_eq!(choose_bind(Some(&running), None, 2222), vpn, "a VPN-only server stays on the VPN");
+        let ps = vec!["/home/me/.rsh/bin/rsh serve --bind=[::1]:2222".to_string()];
+        assert_eq!(choose_bind(Some(&ps), None, 2222), "[::1]:2222".parse().unwrap(), "ps prints one line");
+        let plain = words("rsh serve --authorized /a");
+        assert_eq!(choose_bind(Some(&plain), Some(vpn), 2222), every, "the running server outranks the plist");
+        assert_eq!(choose_bind(None, Some(vpn), 2222), vpn, "no server: the LaunchAgent's address");
+        assert_eq!(choose_bind(None, Some("100.1.1.1:2300".parse().unwrap()), 2222), every, "another port's");
+        assert_eq!(choose_bind(None, None, 2222), every);
+
+        let home = std::env::temp_dir().join(format!("rsh-plist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let auth = home.join(".rsh").join("authorized");
+        assert_eq!(launch_agent_bind(&home, &auth), None);
+        write_launch_agent(&home, Path::new("/x/rsh"), "100.109.151.75:2222", &auth, None).unwrap();
+        assert_eq!(launch_agent_bind(&home, &auth), Some(vpn));
+        assert_eq!(launch_agent_bind(&home, &home.join("other")), None, "a plist for another auth file");
+        assert_eq!(kept_bind(&home, &auth, 2222), vpn);
+        let _ = fs::remove_dir_all(&home);
+
+        // macOS `ps` joins arguments, so an auth path with a space is found whole.
+        let spaced = home.join("my auth").join("authorized");
+        fs::create_dir_all(spaced.parent().unwrap()).unwrap();
+        fs::write(&spaced, "").unwrap();
+        let joined = vec![format!("/x/rsh serve --bind 100.109.151.75:2222 --authorized {}", spaced.display())];
+        let me = std::process::id() as i32;
+        assert!(serves(me, &joined, &home, &spaced, 2222));
+        assert!(!serves(me, &joined, &home, &spaced, 2223), "another port");
+        assert!(!serves(me, &joined, &home, &auth, 2222), "another auth file");
+        // A file whose path is a prefix of the server's is not its auth file,
+        // whether the arguments come apart (`/proc`) or joined (`ps`).
+        let short = home.join("my");
+        fs::write(&short, "").unwrap();
+        let backup = home.join("my backup");
+        fs::write(&backup, "").unwrap();
+        let split = vec![
+            "/x/rsh".to_string(),
+            "serve".to_string(),
+            "--bind".to_string(),
+            "0.0.0.0:2222".to_string(),
+            "--authorized".to_string(),
+            backup.display().to_string(),
+        ];
+        assert!(serves(me, &split, &home, &backup, 2222));
+        assert!(!serves(me, &split, &home, &short, 2222), "argv: a prefix");
+        let line = vec![split.join(" ")];
+        assert!(serves(me, &line, &home, &backup, 2222));
+        assert!(!serves(me, &line, &home, &short, 2222), "ps line: a prefix");
+        let more = vec![format!("{} --disconnect-timeout 60", split.join(" "))];
+        assert!(serves(me, &more, &home, &backup, 2222), "ps line: the path ends at the next option");
+        // A relative auth argument is read from the server's working
+        // directory (here this test's), and must name the same file there.
+        let relative = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        let cwd = env::current_dir().unwrap();
+        assert_eq!(
+            process_cwd(me).and_then(|dir| fs::canonicalize(dir).ok()),
+            fs::canonicalize(&cwd).ok(),
+            "a process's working directory, without any tool on PATH"
+        );
+        let plain = relative("rsh serve --authorized authorized");
+        assert!(serves(me, &plain, &home, &cwd.join("authorized"), 2222));
+        assert!(!serves(me, &plain, &home, &home.join(".rsh/authorized"), 2222), "same name, another directory");
+        assert!(!serves(me, &relative("rsh serve --authorized other"), &home, &cwd.join("authorized"), 2222), "another name");
+        assert!(!serves(i32::MAX, &plain, &home, &cwd.join("authorized"), 2222), "no such process: no directory");
+        let rel_line = vec!["rsh serve --bind 10.0.0.5:2222 --authorized my backup".to_string()];
+        assert!(!serves(me, &rel_line, &home, &backup, 2222), "ps line: relative, other directory");
+        assert_eq!(crate::upgrade::serve_bind(&joined), Some(vpn));
+        let _ = fs::remove_dir_all(&home);
+
+        // An address the host lacks stops bootstrap before it stops a server.
+        assert!(check_bindable("127.0.0.1:2222".parse().unwrap()).is_ok());
+        assert!(check_bindable("[::1]:2222".parse().unwrap()).is_ok());
+        let gone = check_bindable("192.0.2.1:2222".parse().unwrap()).unwrap_err();
+        assert!(gone.contains("192.0.2.1:2222"), "{gone}");
+        // Any failure stops it, not only a missing address: here a link-local
+        // address on an interface the host does not have.
+        assert!(check_bindable("[fe80::1%999]:2222".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn bootstrap_reads_the_address_of_the_running_server() {
+        let dir = std::env::temp_dir().join(format!("rsh-kept-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let auth = dir.join(".rsh").join("authorized");
+        fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        fs::write(&auth, "").unwrap();
+        let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // A process whose command line is an `rsh serve` on 127.0.0.1. No
+        // environment: macOS `ps` shows it after a rewritten `$0`.
+        let line = format!("rsh serve --bind 127.0.0.1:{port} --authorized {}", auth.display());
+        let script = format!("$0 = q{{{line}}}; sleep 30");
+        let Ok(mut server) = Command::new("/usr/bin/perl").args(["-e", &script]).env_clear().spawn() else {
+            return; // no perl to stand in for a server
+        };
+        let pid = server.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !crate::upgrade::process_args(pid).is_some_and(|args| crate::upgrade::is_rsh_serve(&args)) {
+            assert!(Instant::now() < deadline, "{:?}", crate::upgrade::process_args(pid));
+            thread::sleep(Duration::from_millis(20));
+        }
+        let kept: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        assert_eq!(kept_bind(&dir, &auth, port), kept, "found among the user's processes, no pidfile");
+        fs::write(crate::upgrade::pidfile(&auth, port), format!("{pid} 0 /x/rsh\n")).unwrap();
+        assert_eq!(kept_bind(&dir, &auth, port), kept, "named by its pidfile");
+        let other = port.wrapping_add(1);
+        fs::write(crate::upgrade::pidfile(&auth, other), format!("{pid} 0 /x/rsh\n")).unwrap();
+        assert_eq!(
+            kept_bind(&dir, &auth, other),
+            SocketAddr::from(([0, 0, 0, 0], other)),
+            "a stale pidfile naming the server of another port"
+        );
+        assert!(pidfile_server(&dir, &auth, other).is_none(), "nor is it signalled for an upgrade");
+        assert!(pidfile_server(&dir, &auth, port).is_some_and(|(s, _)| s.pid == pid));
+        assert_eq!(kept_bind(&dir, &dir.join("other"), port), SocketAddr::from(([0, 0, 0, 0], port)), "another auth file");
+        let _ = server.kill();
+        let _ = server.wait();
         let _ = fs::remove_dir_all(&dir);
     }
 
