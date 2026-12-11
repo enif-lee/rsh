@@ -6,6 +6,7 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -233,19 +234,21 @@ pub fn is_rsh_serve(args: &[String]) -> bool {
         && words.get(2).is_none_or(|w| w.starts_with('-'))
 }
 
+/// The address an `rsh serve` command line listens on, if it names one.
+pub fn serve_bind(args: &[String]) -> Option<SocketAddr> {
+    let words = split_cmdline(args);
+    words.iter().enumerate().find_map(|(i, w)| match w.strip_prefix("--bind=") {
+        Some(val) => Some(val),
+        None if w == "--bind" => words.get(i + 1).map(String::as_str),
+        None => None,
+    })?
+    .parse()
+    .ok()
+}
+
 /// The port an `rsh serve` command line listens on.
 pub fn serve_port(args: &[String], default: u16) -> u16 {
-    let words = split_cmdline(args);
-    let bind = words.iter().enumerate().find_map(|(i, w)| {
-        if let Some(val) = w.strip_prefix("--bind=") {
-            Some(val)
-        } else if w == "--bind" {
-            words.get(i + 1).map(String::as_str)
-        } else {
-            None
-        }
-    });
-    bind.and_then(|addr| addr.rsplit_once(':')?.1.parse().ok()).unwrap_or(default)
+    serve_bind(args).map_or(default, |bind| bind.port())
 }
 
 /// `--version` of the binary a process runs (on Linux the very file it was
@@ -400,6 +403,15 @@ pub fn take_handoff() -> Option<io::Result<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_bind_reads_the_listen_address() {
+        let addr = |line: &str| serve_bind(&[line.to_string()]);
+        assert_eq!(addr("/home/dev/.rsh/bin/rsh serve --bind 100.64.0.7:2222"), Some("100.64.0.7:2222".parse().unwrap()));
+        assert_eq!(addr("/home/dev/.rsh/bin/rsh serve --bind=[::1]:2300 --authorized /x"), Some("[::1]:2300".parse().unwrap()));
+        assert_eq!(addr("/home/dev/.rsh/bin/rsh serve --authorized /x"), None);
+        assert_eq!(serve_port(&["/home/dev/.rsh/bin/rsh serve --bind 100.64.0.7:2300".to_string()], 2222), 2300);
+    }
 
     fn words(text: &str) -> Vec<String> {
         vec![text.to_string()]
