@@ -726,7 +726,15 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
             (token, true)
         }
     };
-    let bind = opts.bind.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)));
+    // A client sets the host up without --bind: keep the address the server
+    // on the default port was started with, so it is found and not moved.
+    let bind = opts
+        .bind
+        .or_else(|| {
+            let server = crate::upgrade::running(&crate::upgrade::pidfile(&opts.authorized, DEFAULT_PORT))?;
+            crate::upgrade::serve_bind(&crate::upgrade::process_args(server.pid)?)
+        })
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)));
     let local = loopback_for(bind);
     let key = Key::from_token(&token);
     let mut log = io::stderr();
