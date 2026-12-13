@@ -733,6 +733,7 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
         .or_else(|| {
             let server = crate::upgrade::running(&crate::upgrade::pidfile(&opts.authorized, DEFAULT_PORT))?;
             crate::upgrade::serve_bind(&crate::upgrade::process_args(server.pid)?)
+                .filter(|addr| addr.port() == DEFAULT_PORT)
         })
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)));
     let local = loopback_for(bind);
