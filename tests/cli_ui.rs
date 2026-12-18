@@ -813,3 +813,67 @@ fn inspect_flag_settings_and_escape_enable_stats_and_faint_diff_without_typing_k
     assert_eq!(menu.attr("ORIGINAL", "ORIGINAL").bg, Color::Named(4));
     menu.send(b"hello\r"); menu.wait("KEY:hello");
 }
+
+#[test]
+fn dashboard_preview_and_notify_resume_the_original_session() {
+    let server = Server::spawn();
+    let host = "fixture.example";
+    server.allow(host, "token");
+    let dir = Temp::new("events");
+    let auth = dir.0.join(".rsh/known");
+    let mut store = AuthStore::new();
+    store.insert(host, "token");
+    store.save(&auth).unwrap();
+    std::fs::write(dir.0.join(".rsh/config.yaml"), "notifications: false\n").unwrap();
+    let address = server.addr().to_string();
+    let mut watch = Menu::start(&["notify", host, "--peer", &address], &dir.0, false, "xterm-256color");
+    watch.wait("Watching");
+    let socket = net::bind_for(server.addr()).unwrap();
+    let hello = net::new_hello(host, Action::Named("review".into()), (80, 24),
+        &["sleep 1; printf 'PREVIEW_MARK\\033]9;rsh:waiting\\007'; sleep 12".into()]);
+    let HelloReply::Ready(done) = net::hello(&socket, server.addr(), &Key::from_token("token"), &hello).unwrap() else {
+        panic!("denied")
+    };
+    watch.wait("review · waiting");
+    let mut menu = Menu::start(&["ls", "--peer", &address], &dir.0, false, "xterm-256color");
+    menu.wait("waiting");
+    assert!(!menu.text().contains("PREVIEW_MARK"));
+    menu.send(b" ");
+    menu.wait("PREVIEW_MARK");
+    menu.send(b"\t");
+    menu.wait_gone("PREVIEW_MARK");
+    menu.wait("review");
+    watch.send(b"\r");
+    watch.wait("PREVIEW_MARK");
+    assert_eq!(server.session_ids(), [done.attached.session]);
+}
+
+#[test]
+fn local_file_dialog_requires_a_separate_enter_and_shows_transfer_errors() {
+    let server = Server::spawn();
+    server.allow("fixture.example", "token");
+    let dir = Temp::new("upload");
+    let mut store = AuthStore::new();
+    store.insert("fixture.example", "token");
+    store.save(&dir.0.join(".rsh/known")).unwrap();
+    let address = server.addr().to_string();
+    let mut menu = Menu::start(
+        &["fixture.example", "upload", "--peer", &address, "--ssh", "false"],
+        &dir.0, false, "xterm-256color",
+    );
+    menu.wait("upload:fixture.example");
+    menu.send(b"~u");
+    menu.wait("Drag or type");
+    let file = dir.0.join("example.txt");
+    std::fs::write(&file, "local test file").unwrap();
+    menu.send(format!("\x1b[200~{}\n\x1b[201~", file.display()).as_bytes());
+    menu.wait("Enter uploads");
+    menu.send(b"\r");
+    menu.wait("Upload failed");
+    menu.send(b"\x1b");
+    menu.wait_gone("Upload failed");
+    menu.send(b"~u");
+    menu.wait("Drag or type");
+    menu.send(b"\x1b");
+    menu.wait_gone("Drag or type");
+}

@@ -43,7 +43,7 @@ pub fn control_dir() -> Option<PathBuf> {
 
 /// Splits `--ssh` into program and arguments without running a shell,
 /// handling single quotes, double quotes, and backslash escapes.
-fn split_ssh_command(cmd: &str) -> io::Result<(String, Vec<String>)> {
+pub(crate) fn split_ssh_command(cmd: &str) -> io::Result<(String, Vec<String>)> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut in_word = false;

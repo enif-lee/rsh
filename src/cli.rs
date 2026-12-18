@@ -66,7 +66,7 @@ fn help_text(error: &clap::Error, key: Option<u8>) -> String {
     // not prose that happens to start with the key (`~/.rsh/...`).
     let key_row = |line: &str| {
         line.strip_prefix("  ").and_then(|rest| rest.strip_prefix(name.as_str())).is_some_and(|rest| {
-            let rest = rest.strip_prefix(name.as_str()).or_else(|| rest.strip_prefix(['.', 'l', 'm', ',', 'i', 'r', 'h']));
+            let rest = rest.strip_prefix(name.as_str()).or_else(|| rest.strip_prefix(['.', 'l', 'm', ',', 'i', 'r', 'h', 'u', 'v']));
             rest.is_some_and(|rest| rest.starts_with(' '))
         })
     };
@@ -163,6 +163,8 @@ keys in a session {where}
                  leave tmux; the tmux session keeps running)
   {k}l             sessions of every known host; Up/Down and Enter switch
                  to one, q closes
+  {k}v             paste a local clipboard image as a remote path
+  {k}u             upload a local file and insert its remote path
   {k}m             rename the current rsh or tmux session
   {k},             settings; arrows move/change, Enter activates, Esc closes
                  also {k} then Cmd+, when the terminal forwards CSI 44;9u
@@ -178,7 +180,7 @@ keys in a session {where}
 
 menus
   Up/Down move and wrap at either end, typing filters, Enter selects,
-  m renames, Esc cancels.
+  Space previews a session, Tab refreshes rsh ls, m renames, Esc cancels.
   Sessions with the shortest idle time come first.
   rsh ls groups rows under each host, numbered from 1 per host; picking
   a host line goes on as rsh <host> does. Without a tty a line with the
@@ -242,6 +244,9 @@ enum Sub {
     Version,
     Connect,
     List,
+    Notify,
+    Event(String),
+    Transfer(Transfer),
     Kill,
     Serve,
     Install,
@@ -249,6 +254,30 @@ enum Sub {
     TestRender,
     TestEmulator,
     TestSession,
+}
+
+#[derive(Clone, PartialEq, Eq, Subcommand)]
+enum Transfer {
+    /// Upload a file via SSH. Omit HOST with one known host
+    #[command(override_usage = "rsh push [HOST] FILE [REMOTE]")]
+    Push {
+        #[arg(required = true, num_args = 1..=3, value_name = "[HOST] FILE [REMOTE]")]
+        paths: Vec<String>,
+    },
+    /// Download a file via SSH. Omit HOST with one known host
+    #[command(override_usage = "rsh pull [HOST] REMOTE [LOCAL]")]
+    Pull {
+        #[arg(required = true, num_args = 1..=3, value_name = "[HOST] REMOTE [LOCAL]")]
+        paths: Vec<String>,
+    },
+    /// Download a trusted remote image or HTML file and open it locally
+    #[command(override_usage = "rsh open [HOST] REMOTE")]
+    Open {
+        #[arg(required = true, num_args = 1..=2, value_name = "[HOST] REMOTE")]
+        paths: Vec<String>,
+    },
+    /// Upload the local clipboard image and print its remote path
+    Paste { host: Option<String> },
 }
 
 /// UDP remote shell: sessions stay on the server across disconnects.
@@ -294,7 +323,7 @@ struct Cli {
     /// Server address [default: <host>:2222]
     #[arg(long, global = true, env = "RSH_PEER", value_name = "HOST:PORT")]
     peer: Option<String>,
-    /// ssh used to set up a host
+    /// ssh used for host setup and file transfers
     #[arg(long, global = true, default_value = "ssh", value_name = "COMMAND")]
     ssh: String,
     /// rsh on the remote host [default: ~/.rsh/bin/rsh]
@@ -321,6 +350,15 @@ struct Cli {
 enum CliCommand {
     /// List sessions on known hosts, then pick one
     Ls { host: Option<String> },
+    #[command(flatten)]
+    Transfer(Transfer),
+    /// Watch task events across known hosts and press Enter to resume
+    Notify { host: Option<String> },
+    /// Report a task event from inside a remote session or agent hook
+    Event {
+        #[arg(value_parser = ["running", "waiting", "completed", "failed"])]
+        state: String,
+    },
     /// End a session
     Kill {
         host: String,
@@ -408,8 +446,9 @@ enum ServeAction {
     Upgrade,
 }
 
-const USAGE: &str = "rsh [OPTIONS] <HOST> [NAME] [-- <COMMAND>...]
-       rsh <ls|kill|serve|bootstrap|test> ...";
+const USAGE: &str = "rsh
+       rsh [OPTIONS] <HOST> [NAME] [-- <COMMAND>...]
+       rsh <ls|notify|event|push|pull|paste|open|kill|serve|bootstrap|test> ...";
 
 pub(crate) fn is_serve_command(args: &[String]) -> bool {
     Options::parse(args).is_ok_and(|opts| opts.command == Sub::Serve)
@@ -428,7 +467,7 @@ impl Options {
         // word to `--name=<word>` once before parsing when the first positional
         // word is not itself a subcommand.
         if allow_rewrite {
-            const SUBCOMMANDS: &[&str] = &["ls", "kill", "serve", "bootstrap", "test"];
+            const SUBCOMMANDS: &[&str] = &["ls", "kill", "serve", "bootstrap", "test", "notify", "event", "push", "pull", "open", "paste"];
             let mut pos = 0usize;
             let mut first_is_subcmd = false;
             let mut i = 0;
@@ -506,7 +545,11 @@ impl Options {
         let (command, host, target) = match cli.command {
             _ if cli.version => (Sub::Version, None, None),
             _ if cli.handoff_format => (Sub::HandoffFormat, None, None),
+            None if args.is_empty() => (Sub::List, None, None),
             None => (Sub::Connect, cli.host, None),
+            Some(CliCommand::Transfer(action)) => (Sub::Transfer(action), None, None),
+            Some(CliCommand::Notify { host }) => (Sub::Notify, host, None),
+            Some(CliCommand::Event { state }) => (Sub::Event(state), None, None),
             Some(CliCommand::Ls { host }) => (Sub::List, host, None),
             Some(CliCommand::Kill { host, target }) => (Sub::Kill, Some(host), Some(target)),
             Some(CliCommand::Serve { action: None, .. }) => (Sub::Serve, None, None),
@@ -573,6 +616,37 @@ fn session(args: &[String], keys: &mut Keys, stdout: &mut dyn Write, tty: bool) 
         Sub::List => {
             crate::release::upgrade_and_rerun(&home(), args);
             list_and_attach(&opts, keys, stdout, tty)
+        }
+        Sub::Transfer(ref action) => {
+            let one_host = || -> Result<String, String> {
+                let hosts = load_store(&opts.auth)?.hosts();
+                if let [host] = hosts.as_slice() { Ok(host.clone()) } else { Err("specify an SSH host before the file name".into()) }
+            };
+            let result = match action {
+                Transfer::Paste { host } => {
+                    let host = host.clone().map_or_else(one_host, Ok)?;
+                    crate::transfer::paste(&opts.ssh, &host, None, false)
+                }
+                Transfer::Push { paths } | Transfer::Pull { paths } | Transfer::Open { paths } => {
+                    let (host, src, dst) = match paths.as_slice() {
+                        [src] => (one_host()?, src, None),
+                        [host, src, rest @ ..] => (host.clone(), src, rest.first().map(String::as_str)),
+                        _ => return Err("file name required".into()),
+                    };
+                    if matches!(action, Transfer::Push { .. }) {
+                        crate::transfer::push(&opts.ssh, &host, src, dst)
+                    } else {
+                        crate::transfer::pull(&opts.ssh, &host, src, dst, matches!(action, Transfer::Open { .. }))
+                    }
+                }
+            }.map_err(|e| e.to_string())?;
+            writeln!(stdout, "{}", printable(&result)).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+        Sub::Notify => notify(&opts, keys, stdout, tty),
+        Sub::Event(ref state) => {
+            write!(stdout, "\x1b]9;rsh:{state}\x07").map_err(|e| e.to_string())?;
+            Ok(0)
         }
         Sub::Kill => kill(&opts, stdout),
         Sub::TestRender => match opts.host.clone() {
@@ -827,7 +901,7 @@ fn pidfile_server(home: &Path, auth: &Path, port: u16) -> Option<(crate::upgrade
 
 /// The working directory of a process: `/proc` on Linux, the kernel's
 /// process info on macOS (no tool on `PATH` needed).
-fn process_cwd(pid: i32) -> Option<PathBuf> {
+pub(crate) fn process_cwd(pid: i32) -> Option<PathBuf> {
     if let Ok(path) = fs::read_link(format!("/proc/{pid}/cwd")) {
         return Some(path);
     }
@@ -1276,6 +1350,7 @@ fn connect_host(host: &str, opts: &Options, keys: &mut Keys, stdout: &mut dyn Wr
         }
         there
     });
+    if opts.command == Sub::Notify && picked.is_none() { return Ok(0); }
     let action = if let Some(id) = picked {
         Action::Attach(id)
     } else if opts.tmux {
@@ -1293,7 +1368,7 @@ fn connect_host(host: &str, opts: &Options, keys: &mut Keys, stdout: &mut dyn Wr
             let mut rows: Vec<Row> = live.iter().map(|s| Row::Session(s.clone())).collect();
             rows.push(Row::New);
             write!(stdout, "{host}{}", eol(tty)).map_err(|err| err.to_string())?;
-            match choose_row(&mut rows, keys, stdout, tty, Some(&renamer(opts)))?.map(|index| &rows[index]) {
+            match choose_row(&mut rows, keys, stdout, tty, Some(&renamer(opts)), opts)?.map(|index| &rows[index]) {
                 Some(Row::Session(s)) => Action::Attach(s.id),
                 Some(Row::New) => Action::Named(new_name(&live, tty)?),
                 Some(_) => return Err("cancelled".to_string()),
@@ -1318,7 +1393,7 @@ fn current_session_label(peer: SocketAddr, key: &Key, id: u64, fallback: &str) -
 fn resume_command(host: &str, label: &str, tmux: bool) -> String {
     let quoted = crate::remote::shell_quote(label);
     let tmux = if tmux { " --tmux" } else { "" };
-    if label.starts_with('-') || ["ls", "kill", "serve", "bootstrap", "test", "help"].contains(&label) {
+    if label.starts_with('-') || ["ls", "kill", "serve", "bootstrap", "test", "notify", "event", "push", "pull", "open", "paste", "help"].contains(&label) {
         format!("rsh {host} --name={quoted}{tmux}")
     } else {
         format!("rsh {host} {quoted}{tmux}")
@@ -1449,6 +1524,7 @@ fn attach(
             })
         };
         let controls = crate::session_ui::Controls {
+            ssh: opts.ssh.clone(),
             rename: rename_current,
             config_path: home().join(".rsh/config.yaml"),
             label: current_label,
@@ -1490,6 +1566,7 @@ fn attach(
         )
         .map_err(|err| err.to_string())?;
         first = false;
+        let _ = crate::history::History::record(&crate::history::History::path(&opts.auth), &here);
         let mut current_label = controls.label.lock().unwrap().clone();
         if !matches!(outcome, Outcome::Exited(_) | Outcome::Kicked(_) | Outcome::Reconnect) {
             current_label = current_session_label(peer, &key, attached.session, &current_label);
@@ -1619,6 +1696,12 @@ fn row_rank(row: &Row, history: &crate::history::History) -> (u8, u64, std::cmp:
     (tier, idle, std::cmp::Reverse(recent))
 }
 
+fn work_text(s: &SessionInfo) -> String {
+    let Some(w) = &s.work else { return String::new() };
+    let new = if w.updated != 0 && !s.attached { " •" } else { "" };
+    printable(&format!("  {}{}  {}  {}", w.state, new, w.program, w.cwd))
+}
+
 /// A row as menus show it. A host row heads the rows after it (`rsh ls`
 /// groups by host), which are numbered from 1 under it; `empty` says no
 /// session rows follow.
@@ -1628,6 +1711,7 @@ fn row_text(number: usize, row: &Row, empty: bool) -> String {
             let state = if s.attached { "attached" } else { "detached" };
             let (label, title) = (printable(&s.label), printable(&s.title));
             let mut text = format!("[{number}] rsh {label}  {state} idle {}", short_age(s.idle_secs));
+            text.push_str(&work_text(s));
             if !title.is_empty() {
                 text.push_str(&format!("  {title}"));
             }
@@ -1649,6 +1733,13 @@ fn colored_row(number: usize, row: &Row, empty: bool) -> String {
         Row::Session(s) => {
             let state = if s.attached { paint("attached", console::Style::new().green()) } else { paint("detached", console::Style::new().yellow()) };
             let mut text = format!("{number} {} {}  {state} {}", paint("rsh", console::Style::new().magenta()), name(&s.label), dim(&format!("idle {}", short_age(s.idle_secs))));
+            let style = match s.work.as_ref().map(|w| w.state.as_str()) {
+                Some("failed") => console::Style::new().red(),
+                Some("waiting" | "attention") => console::Style::new().yellow().bold(),
+                Some("completed") => console::Style::new().green(),
+                _ => console::Style::new().cyan(),
+            };
+            text.push_str(&paint(work_text(s), style));
             let title = printable(&s.title);
             if !title.is_empty() { text.push_str(&format!("  {}", dim(&title))); }
             text
@@ -1767,7 +1858,7 @@ impl Drop for CbreakGuard {
 
 /// Inline menu: draws below the cursor and redraws in place, so the
 /// terminal's earlier contents stay. Returns None when there is no input.
-fn choose_row(rows: &mut [Row], keys: &mut Keys, stdout: &mut dyn Write, tty: bool, rename: Option<&crate::session_ui::Renamer>) -> Result<Option<usize>, String> {
+fn choose_row(rows: &mut Vec<Row>, keys: &mut Keys, stdout: &mut dyn Write, tty: bool, rename: Option<&crate::session_ui::Renamer>, opts: &Options) -> Result<Option<usize>, String> {
     // The first session, else the first host that answers.
     let selected = rows
         .iter()
@@ -1807,7 +1898,9 @@ fn choose_row(rows: &mut [Row], keys: &mut Keys, stdout: &mut dyn Write, tty: bo
     }
     let term = console::Term::stdout();
     let _cbreak = CbreakGuard::enter(0);
-    let down: Vec<_> = rows.iter().filter(|row| matches!(row, Row::Down { .. })).map(|row| colored_row(0, row, false)).collect();
+    let down_rows = |rows: &[Row]| rows.iter().filter(|row| matches!(row, Row::Down { .. }))
+        .map(|row| colored_row(0, row, false)).collect::<Vec<_>>();
+    let mut down = down_rows(rows);
     if rows.iter().all(|row| matches!(row, Row::Down { .. })) {
         for line in down { term.write_line(&line).map_err(io_err)?; }
         return Err("no host answers".into());
@@ -1816,6 +1909,7 @@ fn choose_row(rows: &mut [Row], keys: &mut Keys, stdout: &mut dyn Write, tty: bo
     let mut cursor = selected;
     let mut status = String::new();
     let mut status_error = false;
+    let mut preview = Vec::<String>::new();
     loop {
         let shown = numbered(rows);
         let choices: Vec<usize> = rows.iter().enumerate().filter(|(index, row)| {
@@ -1824,12 +1918,13 @@ fn choose_row(rows: &mut [Row], keys: &mut Keys, stdout: &mut dyn Write, tty: bo
         if !choices.contains(&cursor) { cursor = choices.first().copied().unwrap_or(0); }
         let position = choices.iter().position(|index| *index == cursor).unwrap_or(0);
         let (height, width) = term.size();
-        let count = usize::from(height.saturating_sub(4)).clamp(1, 15);
+        let preview_lines = preview.len().min(usize::from(height.saturating_sub(6)));
+        let count = usize::from(height.saturating_sub(4 + preview_lines as u16)).clamp(1, 15);
         let first = position.saturating_sub(count - 1);
         let visible: Vec<_> = choices.iter().skip(first).take(count).collect();
-        let down_lines = down.len().min(usize::from(height.saturating_sub(visible.len() as u16 + 3)));
+        let down_lines = down.len().min(usize::from(height.saturating_sub(visible.len() as u16 + preview_lines as u16 + 3)));
         let shortcut = |key: &str| paint(key, console::Style::new().yellow().bold());
-        let hint = format!("{}  {} select  {} attach  {} rename  {} cancel  filter: {query}",
+        let hint = format!("{}  {} select  {} attach  Space preview  {} rename  {} cancel  filter: {query}",
             paint("rsh", console::Style::new().cyan().bold()), shortcut("↑/↓"), shortcut("Enter"), shortcut("m"), shortcut("Esc"));
         term.write_line(&console::truncate_str(&hint, usize::from(width).saturating_sub(1), "…")).map_err(io_err)?;
         for &&index in &visible {
@@ -1842,12 +1937,45 @@ fn choose_row(rows: &mut [Row], keys: &mut Keys, stdout: &mut dyn Write, tty: bo
         for line in down.iter().take(down_lines) {
             term.write_line(&console::truncate_str(line, usize::from(width).saturating_sub(1), "…")).map_err(io_err)?;
         }
-        let displayed_status = if down_lines < down.len() { format!("{status}  ({} more unreachable hosts)", down.len() - down_lines) } else { status.clone() };
+        for line in preview.iter().skip(preview.len() - preview_lines) {
+            let text = format!("│ {}", printable(line));
+            term.write_line(&console::truncate_str(&text, usize::from(width).saturating_sub(1), "…")).map_err(io_err)?;
+        }
+        let footer = if opts.command == Sub::List && status.is_empty() {
+            let count = rows.iter().filter(|r| row_target(r).is_some()).count();
+            format!("{count} sessions    • new output since last visit    Tab refresh")
+        } else { status.clone() };
+        let displayed_status = if down_lines < down.len() { format!("{footer}  ({} more unreachable hosts)", down.len() - down_lines) } else { footer };
         let status_style = if status_error { console::Style::new().red().bold() } else { console::Style::new().green() };
         term.write_line(&console::truncate_str(&paint(&displayed_status, status_style), usize::from(width).saturating_sub(1), "…")).map_err(io_err)?;
         let key = term.read_key().map_err(io_err)?;
-        term.clear_last_lines(visible.len() + down_lines + 2).map_err(io_err)?;
+        term.clear_last_lines(visible.len() + down_lines + preview_lines + 2).map_err(io_err)?;
+        let was_open = !preview.is_empty();
+        preview.clear();
         match key {
+            console::Key::Tab if opts.command == Sub::List => {
+                let target = rows.get(cursor).and_then(row_target);
+                *rows = reachable_rows(&load_store(&opts.auth)?, opts).into_iter().map(|(row, _, _)| row).collect();
+                if rows.is_empty() { return Err("no known hosts".into()); }
+                down = down_rows(rows);
+                cursor = target.and_then(|t| rows.iter().position(|row| row_target(row).as_ref() == Some(&t))).unwrap_or(0);
+                status.clear();
+                status_error = false;
+            }
+            console::Key::Char(' ') if !choices.is_empty() && matches!(rows[cursor], Row::Session(_)) => {
+                if !was_open {
+                    if let Row::Session(s) = &rows[cursor] {
+                        let store = load_store(&opts.auth)?;
+                        let peer = peer_for(&s.host, &store, opts)?;
+                        let key = Key::from_token(store.token(&s.host).ok_or("missing host token")?);
+                        preview = match net::preview(peer, &key, s.id) {
+                            Ok(lines) if lines.is_empty() => vec!["Empty screen".into()],
+                            Ok(lines) => lines,
+                            Err(e) => vec![format!("Preview unavailable: {e}")],
+                        };
+                    }
+                }
+            }
             console::Key::ArrowUp if !choices.is_empty() => cursor = choices[(position + choices.len() - 1) % choices.len()],
             console::Key::ArrowDown if !choices.is_empty() => cursor = choices[(position + 1) % choices.len()],
             console::Key::Enter if !choices.is_empty() => return Ok(Some(cursor)),
@@ -1899,10 +2027,10 @@ fn reachable_rows(store: &AuthStore, opts: &Options) -> Vec<(Row, SocketAddr, Op
         Some(host) => vec![host.clone()],
         None => store.hosts(),
     };
-    host_rows(store, hosts, &opts.ssh, opts.peer.as_deref(), &crate::history::History::path(&opts.auth))
+    host_rows(store, hosts, &opts.ssh, opts.peer.as_deref(), &crate::history::History::path(&opts.auth), opts.command == Sub::Notify)
 }
 
-fn host_rows(store: &AuthStore, hosts: Vec<String>, ssh: &str, peer: Option<&str>, history_path: &Path) -> Vec<(Row, SocketAddr, Option<Key>)> {
+fn host_rows(store: &AuthStore, hosts: Vec<String>, ssh: &str, peer: Option<&str>, history_path: &Path, events: bool) -> Vec<(Row, SocketAddr, Option<Key>)> {
     let unknown = SocketAddr::from(([0, 0, 0, 0], 0));
     // Resolve peers (`ssh -G`) and query hosts concurrently so N hosts cost
     // one lookup and one timeout in total.
@@ -1916,9 +2044,13 @@ fn host_rows(store: &AuthStore, hosts: Vec<String>, ssh: &str, peer: Option<&str
                     let listed = peer
                         .as_ref()
                         .map_err(Clone::clone)
-                        .and_then(|peer| net::list(*peer, &key, Duration::from_millis(1500), true).map_err(|err| {
-                            if err.kind() == ErrorKind::TimedOut { "no reply".to_string() } else { err.to_string() }
-                        }));
+                        .and_then(|peer| {
+                            let wait = Duration::from_millis(1500);
+                            if events { net::events(*peer, &key, wait) } else { net::list(*peer, &key, wait, true) }
+                            .map_err(|err| {
+                                if err.kind() == ErrorKind::TimedOut { "no reply".to_string() } else { err.to_string() }
+                            })
+                        });
                     (host, peer, key, listed)
                 })
             })
@@ -1934,10 +2066,14 @@ fn host_rows(store: &AuthStore, hosts: Vec<String>, ssh: &str, peer: Option<&str
             Ok(listing) => {
                 // An rsh session joined to a tmux session shows on its tmux row.
                 let live: Vec<SessionInfo> =
-                    listing.sessions.iter().filter(|s| s.alive && s.host == host && !crate::tmux::is_wrapper(&s.command)).cloned().collect();
+                    listing.sessions.iter().filter(|s| s.host == host && (events || s.alive && !crate::tmux::is_wrapper(&s.command))).cloned().collect();
                 // The host row heads them and opens a session there.
                 rows.push((Row::Open { host: host.clone() }, peer, Some(key.clone())));
-                for session in live {
+                for mut session in live {
+                    let seen = history.get(&Target::Rsh(host.clone(), session.id));
+                    if let Some(work) = &mut session.work {
+                        if work.updated <= seen { work.updated = 0; }
+                    }
                     rows.push((Row::Session(session), peer, Some(key.clone())));
                 }
                 for tmux in listing.tmux {
@@ -1947,7 +2083,7 @@ fn host_rows(store: &AuthStore, hosts: Vec<String>, ssh: &str, peer: Option<&str
             }
             Err(error) => rows.push((Row::Down { host, error }, peer, None)),
         }
-        if rows.len() > 1 { rows[1..].sort_by_key(|(row, _, _)| row_rank(row, &history)); }
+        if !events && rows.len() > 1 { rows[1..].sort_by_key(|(row, _, _)| row_rank(row, &history)); }
         groups.push(rows);
     }
     groups.sort_by_key(|rows| rows.iter().map(|(row, _, _)| row_rank(row, &history)).min());
@@ -1972,7 +2108,7 @@ fn session_overview(store: &AuthStore, ssh: &str, peer: Option<&str>, host: &str
     let mut lines = Vec::new();
     let mut last = None;
     let text = |text: Line<'static>| client::ListRow { text, target: None };
-    let rows: Vec<Row> = host_rows(store, hosts, ssh, peer, history).into_iter().map(|(row, _, _)| row).collect();
+    let rows: Vec<Row> = host_rows(store, hosts, ssh, peer, history, false).into_iter().map(|(row, _, _)| row).collect();
     for (index, row) in rows.iter().cloned().enumerate() {
         let (name, line) = match row {
             Row::Session(s) => {
@@ -1989,6 +2125,7 @@ fn session_overview(store: &AuthStore, ssh: &str, peer: Option<&str>, host: &str
                     Span::raw(" "),
                     Span::styled(format!("{}x{} idle {}", s.cols, s.rows, short_age(s.idle_secs)), detail_style),
                 ];
+                spans.push(Span::raw(work_text(&s)));
                 let title = printable(&s.title);
                 if !title.is_empty() { spans.push(Span::styled(format!("  {title}"), detail_style)); }
                 let line = Line::from(spans);
@@ -2034,6 +2171,88 @@ fn session_overview(store: &AuthStore, ssh: &str, peer: Option<&str>, host: &str
     lines
 }
 
+fn desktop_alert(message: &str) {
+    #[cfg(target_os = "macos")]
+    let result = Command::new("osascript")
+        .args(["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"rsh\"", "-e", "end run", "--", message])
+        .output();
+    #[cfg(not(target_os = "macos"))]
+    let result = Command::new("notify-send").args(["--", "rsh", message]).output();
+    if !result.is_ok_and(|out| out.status.success()) {
+        eprintln!("rsh: desktop notification unavailable");
+    }
+}
+
+fn notify(opts: &Options, keys: &mut Keys, stdout: &mut dyn Write, tty: bool) -> Result<i32, String> {
+    use std::collections::{HashMap, HashSet};
+    let store = load_store(&opts.auth)?;
+    let desktop = crate::config::Config::load(&home().join(".rsh/config.yaml"))?.notifications;
+    let mut seen = HashMap::new();
+    let mut offline = HashSet::new();
+    let mut latest = None;
+    let err = |e: io::Error| e.to_string();
+    let scope = printable(opts.host.as_deref().unwrap_or("all hosts"));
+    let controls = if tty { " · Enter resumes the latest alert" } else { "" };
+    writeln!(stdout, "Watching {scope}{controls} · Ctrl+C stops").map_err(err)?;
+    loop {
+        let rows = reachable_rows(&store, opts);
+        let mut initial = HashSet::new();
+        if rows.is_empty() { return Err("no known hosts; connect first with rsh <host>".into()); }
+        for (row, _, _) in rows {
+            let s = match row {
+                Row::Down { host, error } => {
+                    if offline.insert(host.clone()) { writeln!(stdout, "{} unreachable: {}", printable(&host), printable(&error)).map_err(err)?; }
+                    continue;
+                }
+                Row::Open { host } => {
+                    offline.remove(&host);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = seen.entry(host) {
+                        initial.insert(entry.key().clone());
+                        entry.insert(0);
+                    }
+                    continue;
+                }
+                Row::Session(s) => s,
+                _ => continue,
+            };
+            let Some(w) = s.work else { continue };
+            if !s.alive && latest.as_ref().is_some_and(|(host, id)| host == &s.host && *id == s.id) {
+                latest = None;
+            }
+            let previous = seen.entry(s.host.clone()).or_default();
+            if *previous >= w.event { continue; }
+            *previous = w.event;
+            if initial.contains(&s.host) || !matches!(w.state.as_str(), "attention" | "waiting" | "completed" | "failed") { continue; }
+            let message = printable(&format!("{} / {} · {}", s.host, s.label, w.state));
+            let resume = if s.alive { resume_command(&crate::remote::shell_quote(&printable(&s.host)), &printable(&s.label), false) } else { "session ended".into() };
+            writeln!(stdout, "{message}    {resume}").map_err(err)?;
+            if desktop { desktop_alert(&message); }
+            if s.alive { latest = Some((s.host, s.id)); }
+        }
+        stdout.flush().map_err(err)?;
+        if tty {
+            let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut fd, 1, 2000) } > 0 {
+                match keys.byte()? {
+                    None => return Ok(0),
+                    Some(b'\n') if latest.is_some() => {
+                        let (host, id) = latest.take().unwrap();
+                        let mut picked = opts.clone();
+                        picked.attach_id = Some(id);
+                        if let Err(error) = connect_host(&host, &picked, keys, stdout, tty) {
+                            writeln!(stdout, "{}", printable(&error)).map_err(err)?;
+                        }
+                        writeln!(stdout, "Watching for task events…").map_err(err)?;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_secs(2));
+        }
+    }
+}
+
 fn list_and_attach(opts: &Options, keys: &mut Keys, stdout: &mut dyn Write, tty: bool) -> Result<i32, String> {
     let store = load_store(&opts.auth)?;
     let found = reachable_rows(&store, opts);
@@ -2042,7 +2261,7 @@ fn list_and_attach(opts: &Options, keys: &mut Keys, stdout: &mut dyn Write, tty:
     }
     let mut rows: Vec<Row> = found.iter().map(|(row, _, _)| row.clone()).collect();
     let rename = renamer(opts);
-    let Some(index) = choose_row(&mut rows, keys, stdout, tty, Some(&rename))? else {
+    let Some(index) = choose_row(&mut rows, keys, stdout, tty, Some(&rename), opts)? else {
         return Ok(0);
     };
     // Through the same way as `rsh <host>`, so the host is brought to
@@ -2366,6 +2585,7 @@ mod tests {
             tmux: TmuxInfo { name: name.into(), clients: 3, cols: 80, rows: 24, idle_secs, session: 0 },
         };
         let session = Row::Session(SessionInfo {
+            work: None,
             id: 123456, host: "visited".into(), label: "active-rsh".into(), alive: true, attached: true,
             cols: 80, rows: 24, created_unix: 0, idle_secs: 1, command: String::new(), title: String::new(),
         });
@@ -2397,6 +2617,7 @@ mod tests {
     fn tmux_state_uses_only_the_matching_live_rsh_connection() {
         let mut tmux = TmuxInfo { name: "work".into(), clients: 4, cols: 80, rows: 24, idle_secs: 2, session: 123456 };
         let mut session = SessionInfo {
+            work: None,
             id: 123456, host: "host".into(), label: "work".into(), alive: true, attached: false,
             cols: 80, rows: 24, created_unix: 0, idle_secs: 2, command: crate::tmux::command("work"), title: String::new(),
         };
@@ -2425,6 +2646,7 @@ mod tests {
     fn ls_rows_are_grouped_and_numbered_by_host() {
         let session = |id: u64, host: &str| {
             Row::Session(SessionInfo {
+                work: None,
                 id,
                 host: host.into(),
                 label: format!("s{id}"),

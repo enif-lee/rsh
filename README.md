@@ -106,7 +106,7 @@ auto-update themselves.
 | Program's bytes reach your terminal (scrollback, OSC) | ✅ | ✅ | ❌ screen state only | ✅ byte stream while the link keeps up; screen differences when it falls behind |
 | Compression | ⚠️ `-C`, off by default | not checked | ✅ zlib | ✅ deflate stream, on by default |
 | Port forwarding | ✅ `-L` `-R` `-D`, X11, agent | ✅ `-t` `-r`, agent | ❌ | ⚠️ `-L` `-R` |
-| File transfer | ✅ scp, sftp | ❌ | ❌ | ❌ |
+| File transfer | ✅ scp, sftp | ❌ | ❌ | ✅ single files and clipboard images via SSH |
 | List and switch sessions across hosts | ❌ | ❌ | ❌ | ✅ `rsh ls`, `~l` |
 | tmux | run it yourself | run it yourself | run it yourself | ✅ `--tmux` joins or creates a tmux session |
 | Server side | `sshd` | `sshd` + `etserver` daemon | `sshd` + a `mosh-server` per session (UDP 60000–61000) | one `rsh serve` for every session, port 2222, installed and upgraded over SSH by the client |
@@ -119,6 +119,7 @@ Times are medians of two runs on an RTT 100 ms link, and memory is client plus s
 ## Usage
 
 ```sh
+rsh                                   # dashboard of all known hosts
 rsh user@host                         # open a shell or choose a live session
 rsh user@host work                    # open or resume the session named work
 rsh user@host -- make test            # run a command and return its exit status
@@ -126,6 +127,9 @@ rsh user@host work --tmux             # join or create a remote tmux session
 rsh user@host -L 8080:localhost:80     # forward a local port
 rsh user@host -R 8080:localhost:80     # forward a remote port
 rsh ls                               # list and switch sessions across hosts
+rsh notify                           # watch for task events in this terminal
+rsh push user@host screenshot.png     # upload to the remote home directory
+rsh pull user@host logs/result.csv    # save result.csv in the local directory
 ```
 
 Detach with `~.` and reconnect by session name. Sessions remain on the
@@ -140,12 +144,81 @@ Type these keys at the start of a line:
 | --- | --- |
 | `~.` | Detach and leave the session running |
 | `~l` | Open the session list; `m` renames the selected session |
+| `~v` | Upload the local clipboard image and insert its remote path |
+| `~u` | Drag or type a local file path, then press Enter to upload it |
 | `~m` | Rename the current rsh or tmux session |
 | `~,` | Open settings; arrows navigate and change values, Enter activates |
 | `~i` | Toggle frame diff inspect (interactive sessions, including `--tmux`) |
 | `~r` | Request a repaint |
 | `~h` | Show escape-key help |
 | `~~` | Send a literal tilde |
+
+### Dashboard
+
+Run `rsh` or `rsh ls` to see all known hosts. Use `rsh ls dev` to narrow the
+list to one host. Type to filter by name, program, state or directory.
+Press **Space** on an rsh session for up to ten lines of plain text from its
+screen. Previewing leaves the attached client in control. Press **Tab** to
+refresh the dashboard or **Enter** to attach.
+
+The dot (•) marks detached sessions with output since your last visit.
+The foreground program and directory are shown when the server can read
+them. A shell prompt normally shows as idle. Programs can report progress,
+request attention or mark a task as waiting, completed or failed.
+Native tmux rows retain their connection and idle information.
+
+### Task notifications
+
+Start `rsh notify` in a separate terminal, or `rsh notify dev` for one host.
+The watcher skips existing events on its first successful poll of each host.
+It checks again every two seconds, including while sessions are detached.
+Press **Enter** in the watcher to resume the latest live session that sent an
+alert. Detach with `~.` to return to the watcher. Ctrl+C stops the watcher.
+
+The server records exits of commands run with `rsh dev -- command`, shell
+integration markers (OSC 133/633 C and D) and terminal notifications.
+A completed one-off command has no session to reattach to. For a persistent
+shell, try the following **inside an rsh session**.
+
+```sh
+rsh event running
+if make test; then rsh event completed; else rsh event failed; fi
+```
+
+For an agent permission hook, run `rsh event waiting > /dev/tty` from a
+process with the session's controlling terminal. The watcher uses explicit
+events and does not infer approval requests from screen text. Desktop alerts
+use macOS Notification Center via `osascript` or Linux `notify-send`.
+Set `notifications: false` for terminal-only notices. The server keeps the
+latest 32 alerts in memory across all sessions. A restart or upgrade clears
+this queue. Use matching client and server builds for work status, alerts
+and previews.
+
+### Files and clipboard images
+
+```sh
+rsh push dev ./screenshot.png images/input.png
+rsh pull dev reports/result.csv ./local.csv
+rsh open dev reports/index.html
+rsh paste dev
+```
+
+These commands use the SSH host alias and `--ssh` settings. Relative paths
+on the remote host start in the SSH login directory. When there is one
+known host, `rsh push FILE`, `rsh pull FILE`, `rsh open FILE` and `rsh paste`
+can omit the host. Specify a host when giving a destination. Copies support
+one regular file at a time, require an existing parent directory and leave
+existing files untouched. `rsh open` downloads a temporary copy of a trusted
+HTML file or image and launches the local default viewer.
+
+Use `~v` at the start of a line to upload a clipboard PNG or `~u` to
+choose a local file. These shortcuts require noninteractive SSH access
+to the session host. The resulting path is inserted without pressing Enter.
+`rsh paste dev` prints the path instead. Uploaded files remain private in
+remote `/tmp` until removed. Clipboard images use `osascript` on macOS
+or `wl-paste` / `xclip` on Linux.
+
+### Session controls
 
 Session rows show their type (`rsh` or `tmux`) followed by the session name.
 Both types use `attached`/`detached` for the active **rsh connection**.

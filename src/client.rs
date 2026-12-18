@@ -306,7 +306,25 @@ struct Escape {
 /// How long a cut-off sequence waits for the rest.
 const PARTIAL_WAIT: Duration = Duration::from_millis(50);
 
+enum Upload {
+    Path(String),
+    Sending(std::sync::mpsc::Receiver<Result<String, String>>),
+}
+
+impl Upload {
+    fn start(ssh: String, host: String, source: Option<String>) -> Self {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::transfer::paste(&ssh, &host, source.as_deref(), true);
+            let _ = send.send(result.map_err(|e| e.to_string()));
+        });
+        Self::Sending(receive)
+    }
+}
+
 enum Command {
+    Paste,
+    Upload,
     Detach,
     Help,
     Redraw,
@@ -408,6 +426,8 @@ impl Escape {
                     Some('h' | '?') => Some(Command::Help),
                     Some('r') => Some(Command::Redraw),
                     Some('i') => Some(Command::Inspect),
+                    Some('u') => Some(Command::Upload),
+                    Some('v') => Some(Command::Paste),
                     Some('l') => Some(Command::List),
                     Some('m') => Some(Command::Rename),
                     Some(',') => Some(Command::Settings),
@@ -415,7 +435,7 @@ impl Escape {
                     _ => None,
                 };
                 if let Some(command) = command {
-                    let opens_window = matches!(command, Command::Help | Command::List | Command::Rename | Command::Settings);
+                    let opens_window = matches!(command, Command::Paste | Command::Upload | Command::Help | Command::List | Command::Rename | Command::Settings);
                     commands.push(command);
                     if stop_at_window && opens_window { self.deferred.extend_from_slice(rest); break; }
                     continue;
@@ -487,7 +507,15 @@ impl Escape {
                 self.partial_since = Some(since.unwrap_or_else(Instant::now));
                 break;
             }
-            if unit == Unit::Report {
+            if &rest[..len] == b"\x1b[200~" {
+                self.pasting = true;
+            } else if &rest[..len] == b"\x1b[201~" {
+                self.pasting = false;
+            } else if self.pasting {
+                if let Unit::Key(Some(ch)) = unit {
+                    if !ch.is_control() { keys.push(WindowKey::Char(ch)); }
+                }
+            } else if unit == Unit::Report {
                 reports.extend_from_slice(&rest[..len]);
             } else {
                 keys.push(window_key(&rest[..len], &unit));
@@ -788,6 +816,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         alert: None,
         drawn: Vec::new(),
     };
+    let mut upload = None;
     let mut listing: Option<std::sync::mpsc::Receiver<Vec<ListRow>>> = None;
     // What this client is on, as `~l` rows name it.
     let mut here = match &opts.tmux {
@@ -887,7 +916,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             if stdin_eof.is_some() {
                 wait = wait.min(Duration::from_millis(50));
             }
-            if listing.is_some() || renaming.is_some() {
+            if listing.is_some() || renaming.is_some() || upload.is_some() {
                 wait = wait.min(Duration::from_millis(100));
             }
             if let Some(deadline) = forwarder.deadline() {
@@ -1234,13 +1263,35 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     if !reports.is_empty() && tx.pending() + reports.len() <= INPUT_BACKLOG {
                         tx.push(&reports);
                     }
-                    if modal.is_none() && decor.selected.is_none() && !keys.is_empty() {
+                    if upload.is_none() && modal.is_none() && decor.selected.is_none() && !keys.is_empty() {
                         // A window one only reads: any key closes it.
                         keys = vec![WindowKey::Close];
                     }
                     for key in keys {
                     if decor.window.is_none() {
                         break;
+                    }
+                    if let Some(job) = &mut upload {
+                        out.write_all(&decor.undo(&mirror))?;
+                        wrote = true;
+                        if key == WindowKey::Close {
+                            upload = None;
+                            decor.window = None;
+                        } else if let Upload::Path(path) = job {
+                            match key {
+                                WindowKey::Char(c) if !c.is_control() && path.len() < 4096 => path.push(c),
+                                WindowKey::Backspace => { path.pop(); }
+                                WindowKey::Enter if !path.is_empty() => {
+                                    let source = std::mem::take(path);
+                                    upload = Some(Upload::start(opts.controls.as_ref().unwrap().ssh.clone(), attached.host.clone(), Some(source)));
+                                    decor.window = Some(vec![Line::from("File transfer"), Line::from("Uploading… Esc dismisses")]);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            decor.window = Some(vec![Line::from("File transfer"), Line::from("Enter uploads · Esc cancels"), Line::from(path.clone())]);
+                        }
+                        continue;
                     }
                     if let (Some(window), Some(controls)) = (modal.as_mut(), opts.controls.as_ref()) {
                         use crate::session_ui::Effect;
@@ -1373,6 +1424,21 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     }
                     for command in commands {
                     match command {
+                        Command::Paste | Command::Upload => {
+                            if let Some(controls) = &opts.controls {
+                                out.write_all(&decor.undo(&mirror))?;
+                                let message = if matches!(command, Command::Paste) {
+                                    upload = Some(Upload::start(controls.ssh.clone(), attached.host.clone(), None));
+                                    "Uploading clipboard image… Esc dismisses"
+                                } else {
+                                    upload = Some(Upload::Path(String::new()));
+                                    "Drag or type a local file · Enter uploads · Esc cancels"
+                                };
+                                decor.window = Some(vec![Line::from("File transfer"), Line::from(message)]);
+                                decor.selected = None;
+                                wrote = true;
+                            }
+                        }
                         Command::Rename | Command::Settings => {
                             if let Some(controls) = &opts.controls {
                                 list_return = None;
@@ -1446,6 +1512,24 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                 }
                 incoming = std::mem::take(&mut escape.deferred);
                 }
+            }
+        }
+        if decor.window.is_none() { upload = None; }
+        if let Some(Upload::Sending(receive)) = &upload {
+            if let Ok(result) = receive.try_recv() {
+                upload = None;
+                out.write_all(&decor.undo(&mirror))?;
+                decor.window = match result {
+                    Ok(path) if tx.pending() + path.len() <= INPUT_BACKLOG => {
+                        tx.push(path.as_bytes());
+                        wake.active(now);
+                        escape.typed += path.len();
+                        None
+                    }
+                    Ok(path) => Some(vec![Line::from("Upload complete"), Line::from(format!("Input queue full · {path}"))]),
+                    Err(message) => Some(vec![Line::from("Upload failed"), Line::from(crate::cli::printable(&message))]),
+                };
+                wrote = true;
             }
         }
         if let Some(answer) = renaming.as_ref().and_then(|receive| receive.try_recv().ok()) {
@@ -1540,6 +1624,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             wrote = true;
             late.clear();
         } else if decor.window.is_some() && late == b"\x1b" {
+            upload = None;
             out.write_all(&decor.undo(&mirror))?;
             modal = None;
             if let Some(line) = list_return.take() {
@@ -2607,7 +2692,7 @@ impl Decor {
                 shown.pop();
                 shown.push(Line::from(format!("... {} more", text.len() - room + 1)));
             }
-            let hint = if self.selected.is_some() { "  arrows / Enter; Esc closes" } else { "  any key closes" };
+            let hint = if self.selected.is_some() { "  arrows / Enter; Esc closes" } else { "  Esc closes" };
             let height = shown.len() as u16 + 2;
             if width >= 12 && height <= rows && !shown.is_empty() {
                 let area = Rect::new((cols - width) / 2, (rows - height) / 2, width, height);
@@ -2731,6 +2816,8 @@ fn help_lines(key: u8, host: &str, label: &str, tmux: bool) -> Vec<Line<'static>
         String::new(),
         if tmux { format!("{k}.  leave tmux; its session keeps running") } else { format!("{k}.  detach; the session keeps running") },
         format!("{k}l  sessions of every known host; Enter switches"),
+        format!("{k}v  paste a clipboard image as a remote path"),
+        format!("{k}u  upload a local file as a remote path"),
         format!("{k}m  rename the current session"),
         format!("{k},  settings (or {k} then Cmd+, if forwarded)"),
         format!("{k}r  repaint the screen from the server"),
@@ -2857,6 +2944,8 @@ mod tests {
             .map(|c| match c {
                 Command::Detach => '.',
                 Command::Help => 'h',
+                Command::Upload => 'u',
+                Command::Paste => 'v',
                 Command::Redraw => 'r',
                 Command::List => 'l',
                 Command::Rename => 'm',
@@ -2864,6 +2953,15 @@ mod tests {
                 Command::Inspect => 'i',
             })
             .collect()
+    }
+
+    #[test]
+    fn pasted_file_names_cannot_confirm_an_upload() {
+        let mut esc = Escape::new(Some(b'~'));
+        assert_eq!(names(esc.filter(b"~u", &mut vec![])), "u");
+        assert_eq!(esc.window_keys(b"\x1b[200~a\r").0, vec![WindowKey::Char('a')]);
+        assert!(esc.window_keys(b"\n\x1b[201~").0.is_empty());
+        assert_eq!(esc.window_keys(b"\r").0, vec![WindowKey::Enter]);
     }
 
     #[test]
