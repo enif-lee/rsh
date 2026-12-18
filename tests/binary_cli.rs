@@ -123,14 +123,14 @@ fn live_upgrade_keeps_sessions_and_attached_clients() {
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("rsh");
     std::fs::copy(env!("CARGO_BIN_EXE_rsh"), &exe).unwrap();
-    let auth = dir.join("auth");
+    let auth = dir.join("auth --backup");
     let mut store = AuthStore::new();
     store.insert("up.example", "tok");
     store.save(&auth).unwrap();
     let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let log = std::fs::File::create(dir.join("serve.log")).unwrap();
     let mut server = Command::new(&exe)
-        .args(["serve", "--bind", &format!("127.0.0.1:{port}"), "--authorized"])
+        .args(["--bind", &format!("127.0.0.1:{port}"), "serve", "--authorized"])
         .arg(&auth)
         .stdout(log.try_clone().unwrap())
         .stderr(log)
@@ -143,6 +143,9 @@ fn live_upgrade_keeps_sessions_and_attached_clients() {
         assert!(Instant::now() < deadline, "server did not start");
     }
     let pidfile = dir.join(format!("serve-{port}.pid"));
+    let args = rsh::upgrade::process_args(server.id() as i32).unwrap();
+    assert!(rsh::upgrade::is_rsh_serve(&args));
+    assert_eq!(rsh::upgrade::serve_authorized(&args).as_ref(), Some(&auth));
     let before = std::fs::read_to_string(&pidfile).unwrap();
 
     let attach = |action: Action| {
