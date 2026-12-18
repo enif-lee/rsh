@@ -411,6 +411,10 @@ enum ServeAction {
 const USAGE: &str = "rsh [OPTIONS] <HOST> [NAME] [-- <COMMAND>...]
        rsh <ls|kill|serve|bootstrap|test> ...";
 
+pub(crate) fn is_serve_command(args: &[String]) -> bool {
+    Options::parse(args).is_ok_and(|opts| opts.command == Sub::Serve)
+}
+
 impl Options {
     fn parse(args: &[String]) -> Result<Self, clap::Error> {
         Self::parse_inner(args, true)
@@ -767,7 +771,7 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
             } else {
                 check_bindable(bind)?;
                 let _ = writeln!(log, "rsh: replacing the rsh server on port {} (its sessions end)", bind.port());
-                stop_servers(opts, bind.port(), true)?;
+                stop_servers(opts, bind, true)?;
                 start_server(opts, bind, &key)?;
             }
         }
@@ -775,7 +779,7 @@ fn bootstrap(opts: &Options, stdout: &mut dyn Write) -> Result<(), String> {
             // Nothing answers with our token: another build, or none, may hold
             // the port. A server of this protocol is left alone.
             check_bindable(bind)?;
-            stop_servers(opts, bind.port(), false)?;
+            stop_servers(opts, bind, false)?;
             start_server(opts, bind, &key)?;
         }
     }
@@ -874,8 +878,8 @@ fn serves(pid: i32, args: &[String], home: &Path, auth: &Path, port: u16) -> boo
         // Separate arguments (`/proc`): the auth argument, exactly.
         return same(&serve_authorized(args).unwrap_or(default));
     }
-    // One line (macOS `ps` joins the arguments): a path may hold spaces, so
-    // its value runs to the end of the line or the next option.
+    // Legacy single-line process titles have no argument boundaries.
+    // Only strip the timeout appended by start_server.
     let line = args.join(" ");
     let Some(at) = line.find(" --authorized") else {
         return same(&default);
@@ -884,7 +888,10 @@ fn serves(pid: i32, args: &[String], home: &Path, auth: &Path, port: u16) -> boo
     let Some(value) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(' ')) else {
         return false;
     };
-    same(Path::new(value.split(" --").next().unwrap_or(value).trim_end()))
+    let path = value.rsplit_once(" --disconnect-timeout ")
+        .filter(|(_, seconds)| seconds.parse::<u64>().is_ok())
+        .map_or(value, |(path, _)| path);
+    same(Path::new(path))
 }
 
 /// Fails when `bind` names an address this host cannot serve on now (a VPN
@@ -1050,33 +1057,30 @@ impl Drop for BootstrapLock {
     }
 }
 
-/// Ends this user's `rsh serve` processes on `port`. A server whose binary
-/// speaks this protocol is kept unless `same_protocol_too` (it may use
-/// another auth file, and is not ours to replace); then this is an error.
-/// SIGTERM, then SIGKILL after two seconds for those still there.
-fn stop_servers(opts: &Options, port: u16, same_protocol_too: bool) -> Result<(), String> {
+fn serves_at(pid: i32, args: &[String], home: &Path, auth: &Path, bind: SocketAddr) -> bool {
+    serves(pid, args, home, auth, bind.port()) && choose_bind(Some(args), None, bind.port()) == bind
+}
+
+/// Only stop the selected listener. Other addresses on the same port can
+/// belong to independent servers, even when they share an auth file.
+fn stop_servers(opts: &Options, bind: SocketAddr, same_protocol_too: bool) -> Result<(), String> {
     let me = std::process::id() as i32;
+    let home = home();
+    let port = bind.port();
     let mut pids = Vec::new();
     for pid in crate::upgrade::own_pids() {
         let Some(args) = crate::upgrade::process_args(pid) else {
             continue;
         };
-        if pid == me || !crate::upgrade::is_rsh_serve(&args) || crate::upgrade::serve_port(&args, DEFAULT_PORT) != port {
+        if pid == me || !serves_at(pid, &args, &home, &opts.authorized, bind) {
             continue;
         }
-        let proc_auth = crate::upgrade::serve_authorized(&args)
-            .unwrap_or_else(|| home().join(".rsh").join("authorized"));
-        let same_auth = fs::canonicalize(&proc_auth)
-            .ok()
-            .zip(fs::canonicalize(&opts.authorized).ok())
-            .is_some_and(|(a, b)| a == b);
         let same_exe = crate::upgrade::process_exe(&args)
             .and_then(|p| fs::canonicalize(p).ok())
             .zip(env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok()))
             .is_some_and(|(a, b)| a == b);
         let disk_replaced = !Path::new(&format!("/proc/{pid}/exe")).exists()
-            && same_exe
-            && same_auth;
+            && same_exe;
         let compatible = !disk_replaced
             && crate::upgrade::process_version(pid, &args)
                 .and_then(|line| crate::version::parse(&line))
@@ -2687,6 +2691,31 @@ mod tests {
         // Any failure stops it, not only a missing address: here a link-local
         // address on an interface the host does not have.
         assert!(check_bindable("[fe80::1%999]:2222".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn bootstrap_only_stops_the_selected_listener() {
+        let home = Path::new("/home/test");
+        let auth = Path::new("/tmp/auth --backup");
+        let bind = "127.0.0.1:2222".parse().unwrap();
+        let args = ["rsh", "--bind", "127.0.0.1:2222", "--authorized", "/tmp/auth --backup", "serve"]
+            .map(String::from);
+        assert!(serves_at(1, &args, home, auth, bind));
+        assert!(!serves_at(1, &args, home, auth, "[::1]:2222".parse().unwrap()));
+        assert!(!serves_at(1, &args, home, Path::new("/tmp/auth"), bind));
+        let line = ["rsh serve --bind 127.0.0.1:2222 --authorized /tmp/auth --backup".to_string()];
+        assert!(serves_at(1, &line, home, auth, bind));
+        assert!(!serves_at(1, &line, home, Path::new("/tmp/auth"), bind));
+        for cmd in [
+            "rsh --bind 127.0.0.1:2222 serve upgrade",
+            "rsh serve --bind 127.0.0.1:2222 upgrade",
+            "rsh serve --bind 127.0.0.1:2222 install",
+            "rsh --auth a host serve",
+        ] {
+            let args = cmd.split_whitespace().map(String::from).collect::<Vec<_>>();
+            assert!(Options::parse(&args[1..]).unwrap().command != Sub::Serve);
+            assert!(!crate::upgrade::is_rsh_serve(&args), "{cmd}");
+        }
     }
 
     #[test]

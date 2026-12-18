@@ -87,6 +87,7 @@ pub fn running(path: &Path) -> Option<Running> {
 
 /// The command line of a process: `/proc` where there is one (no procps
 /// needed), `ps` elsewhere.
+#[cfg(not(target_os = "macos"))]
 pub fn process_args(pid: i32) -> Option<Vec<String>> {
     if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
         let args: Vec<String> = raw
@@ -99,6 +100,32 @@ pub fn process_args(pid: i32) -> Option<Vec<String>> {
     let out = Command::new("ps").args(["-o", "args=", "-p", &pid.to_string()]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!text.is_empty()).then(|| vec![text])
+}
+
+/// Keep argument boundaries even when an auth path contains option-like text.
+/// KERN_PROCARGS2 returns argc, the executable path, padding, argv, then env.
+#[cfg(target_os = "macos")]
+pub fn process_args(pid: i32) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut len = 0;
+    let mut read = |buf, size: &mut usize| unsafe {
+        libc::sysctl(mib.as_mut_ptr(), 3, buf, size, std::ptr::null_mut(), 0) == 0
+    };
+    read(std::ptr::null_mut(), &mut len).then_some(())?;
+    let mut raw = vec![0u8; len];
+    read(raw.as_mut_ptr().cast(), &mut len).then_some(())?;
+    raw.truncate(len);
+    let argc = i32::from_ne_bytes(raw.get(..4)?.try_into().ok()?);
+    let data = &raw[4..];
+    let rest = &data[data.iter().position(|&b| b == 0)?..];
+    let argv = &rest[rest.iter().position(|&b| b != 0)?..];
+    let args: Vec<_> = argv
+        .split(|&b| b == 0)
+        .take(usize::try_from(argc).ok()?)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    (!args.is_empty()).then_some(args)
 }
 
 /// Pids of this user's processes.
@@ -229,9 +256,17 @@ pub fn is_rsh_serve(args: &[String]) -> bool {
         .first()
         .and_then(|w| Path::new(w).file_name())
         .map(|name| name.to_string_lossy().into_owned());
-    program.is_some_and(|name| name.starts_with("rsh"))
-        && words.get(1).map(String::as_str) == Some("serve")
-        && words.get(2).is_none_or(|w| w.starts_with('-'))
+    if !program.is_some_and(|name| name.starts_with("rsh")) {
+        return false;
+    }
+    if words.get(1).is_some_and(|w| w == "serve")
+        && !words[2..].iter().any(|w| matches!(w.as_str(), "install" | "upgrade"))
+    {
+        return words.get(2).is_none_or(|w| w.starts_with('-'));
+    }
+    // Global options may precede serve, install or upgrade. A session named
+    // "serve" must not turn an ordinary client into a signal target.
+    words.iter().any(|w| w == "serve") && crate::cli::is_serve_command(&words[1..])
 }
 
 /// The address an `rsh serve` command line listens on, if it names one.
