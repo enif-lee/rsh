@@ -72,7 +72,7 @@ fn binary_host_and_ls_repeat_same_session() {
     let listed = spawn_with(&["ls"], &auth, &peer_addr, pick);
     let only = marker(&first);
     assert!(listed.lines().any(|line| line.starts_with("[1] rsh ")), "{listed}");
-    assert_eq!(listed.lines().filter(|line| line.starts_with('[') && !line.contains("] tmux ")).count(), 1, "{listed}");
+    assert_eq!(listed.lines().filter(|line| line.starts_with('[') && line.contains("] rsh ")).count(), 1, "{listed}");
     assert_eq!(marker(&listed), only, "{listed}");
     let again = spawn_with(&["ls"], &auth, &peer_addr, pick);
     assert_eq!(marker(&again), only, "{again}");

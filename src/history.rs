@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub struct History(BTreeMap<String, u64>);
 
-fn key(target: &Target) -> String {
-    match target {
+fn key(target: &Target) -> Option<String> {
+    Some(match target {
+        Target::New(_) => return None,
         Target::Rsh(host, id) => format!("{host}\nrsh\n{id}"),
         Target::Tmux(host, name) => format!("{host}\ntmux\n{name}"),
-    }
+    })
 }
 
 impl History {
@@ -34,16 +35,17 @@ impl History {
     }
 
     pub fn get(&self, target: &Target) -> u64 {
-        self.0.get(&key(target)).copied().unwrap_or(0)
+        key(target).and_then(|k| self.0.get(&k).copied()).unwrap_or(0)
     }
 
     pub fn record(path: &Path, target: &Target) -> io::Result<()> {
+        let Some(key) = key(target) else { return Ok(()) };
         if let Some(parent) = path.parent() {
             crate::net::private_dir(parent)?;
         }
         let _lock = crate::net::lock_file(&path.with_extension("recent.lock"))?;
         let mut history = Self::load(path);
-        history.0.insert(key(target), crate::server::now_ms());
+        history.0.insert(key, crate::server::now_ms());
         const MAX_ENTRIES: usize = 512;
         if history.0.len() > MAX_ENTRIES {
             let mut by_time: Vec<(String, u64)> = history.0.into_iter().collect();

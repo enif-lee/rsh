@@ -471,12 +471,65 @@ fn in_session_rename_returns_to_list_and_can_switch_afterwards() {
         menu.text().contains("rsh sessions"),
         "success keeps the list open"
     );
-    // The list has a nonselectable host heading. Up from its first
-    // session wraps to the last, Down wraps back, and Up+Enter switches.
-    menu.send(b"\x1b[A\x1b[B\x1b[A\r");
+    // The host heading is skipped. Up wraps to new session, then
+    // another Up selects the other shell.
+    menu.send(b"\x1b[A\x1b[B\x1b[A\x1b[A\r");
     menu.wait("other:fixture.example");
     menu.send(b"printf 'CHOICE:%s\\n' \"$RSH_SESSION\"\r");
     menu.wait(&format!("CHOICE:{other}"));
+}
+
+#[test]
+fn both_lists_create_fresh_shells_and_keep_the_previous_sessions() {
+    let server = Server::spawn();
+    let host = "fixture.example";
+    server.allow(host, "token");
+    let dir = Temp::new("new-session");
+    let auth = dir.0.join("known");
+    let mut store = AuthStore::new();
+    store.insert(host, "token");
+    store.save(&auth).unwrap();
+    let peer = server.addr();
+    let address = peer.to_string();
+    let key = Key::from_token("token");
+    let mut menu = Menu::start(
+        &["ls", "--auth", auth.to_str().unwrap(), "--peer", &address],
+        &dir.0,
+        false,
+        "xterm-256color",
+    );
+    menu.wait("new session on fixture.example");
+    menu.send(b"new session\r");
+    menu.wait("remote-1:fixture.example");
+    let first = net::list_sessions(peer, &key).unwrap()[0].id;
+
+    menu.send(b"~l");
+    menu.wait("+ new session on fixture.example");
+    menu.send(b"/newz");
+    menu.wait("No matches");
+    menu.send(b"\x7f");
+    menu.wait("filter: new");
+    menu.send(b"\r");
+    menu.wait("remote-2:fixture.example");
+    let sessions = net::list_sessions(peer, &key).unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().any(|s| s.id == first && !s.attached && s.alive));
+    assert!(sessions.iter().any(|s| s.label == "remote-2" && s.attached));
+
+    // A new shell from ls must not take over either existing session.
+    let mut second = Menu::start(
+        &["ls", "--auth", auth.to_str().unwrap(), "--peer", &address],
+        &dir.0,
+        false,
+        "xterm-256color",
+    );
+    second.wait("new session on fixture.example");
+    second.send(b"new session\r");
+    second.wait("remote-3:fixture.example");
+    let sessions = net::list_sessions(peer, &key).unwrap();
+    assert_eq!(sessions.len(), 3);
+    assert!(sessions.iter().any(|s| s.label == "remote-2" && s.attached));
+    assert!(sessions.iter().any(|s| s.label == "remote-3" && s.attached));
 }
 
 #[test]
@@ -509,8 +562,10 @@ fn list_arrows_wrap_with_filtered_single_and_empty_results() {
     menu.send(b"\x1b[A");
     menu.wait("> fixture.example");
     menu.send(b"\x1b[A");
+    menu.wait("> [3] new session on fixture.example");
+    menu.send(b"\x1b[A");
     menu.wait("> [2] rsh wrap-b");
-    menu.send(b"\x1b[B");
+    menu.send(b"\x1b[B\x1b[B");
     menu.wait("> fixture.example");
     menu.send(b"wrap-");
     menu.wait("filter: wrap-");
@@ -812,4 +867,46 @@ fn inspect_flag_settings_and_escape_enable_stats_and_faint_diff_without_typing_k
     menu.send(b"~i"); menu.wait_gone("[inspect]");
     assert_eq!(menu.attr("ORIGINAL", "ORIGINAL").bg, Color::Named(4));
     menu.send(b"hello\r"); menu.wait("KEY:hello");
+}
+
+#[test]
+fn in_session_new_shell_uses_the_selected_host() {
+    let first = Server::spawn();
+    let second = Server::spawn();
+    let dir = Temp::new("new-host");
+    let auth = dir.0.join("known");
+    let mut store = AuthStore::new();
+    for (host, server) in [("one@127.0.0.1", &first), ("two@127.0.0.1", &second)] {
+        server.allow(host, host);
+        store.insert_with_port(host, host, Some(server.addr().port()));
+    }
+    store.save(&auth).unwrap();
+    let mut menu = Menu::start(
+        &["--auth", auth.to_str().unwrap(), "--ssh", "false", "one@127.0.0.1", "before"],
+        &dir.0,
+        false,
+        "xterm-256color",
+    );
+    menu.wait("before:127.0.0.1");
+    menu.send(b"~l");
+    menu.wait("new session on two@127.0.0.1");
+    menu.send(b"/new session on two");
+    menu.wait("filter: new session on two");
+    assert!(!menu.text().contains("no rsh sessions"));
+    menu.send(b"\r");
+    menu.wait("remote-1:127.0.0.1");
+    assert_eq!(first.session_ids().len(), 1);
+    assert_eq!(second.session_ids().len(), 1);
+
+    let mut list = Menu::start(
+        &["ls", "--auth", auth.to_str().unwrap(), "--ssh", "false"],
+        &dir.0,
+        false,
+        "xterm-256color",
+    );
+    list.wait("new session on two@127.0.0.1");
+    list.send(b"/two@");
+    list.wait("filter: two@");
+    assert!(list.text().contains("rsh remote-1"));
+    assert!(!list.text().contains("rsh before"));
 }
