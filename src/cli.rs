@@ -157,12 +157,13 @@ rsh <host>
   missing, first free remote-<n> without a name); detaching in tmux or {k}.
   leaves it running in tmux and ends the rsh session.
   rsh ls and {k}l list rsh sessions and tmux sessions together.
+  Pick new session on a host to start a fresh remote-<n> shell.
 
 keys in a session {where}
   {k}.             detach; the session keeps running (in a tmux session:
                  leave tmux; the tmux session keeps running)
   {k}l             sessions of every known host; Up/Down and Enter switch
-                 to one, q closes
+                 to one, / filters, q closes
   {k}m             rename the current rsh or tmux session
   {k},             settings; arrows move/change, Enter activates, Esc closes
                  also {k} then Cmd+, when the terminal forwards CSI 44;9u
@@ -177,7 +178,7 @@ keys in a session {where}
   not only at the start of a line.
 
 menus
-  Up/Down move and wrap at either end, typing filters, Enter selects,
+  Up/Down move and wrap at either end, / filters, Enter selects,
   m renames, Esc cancels.
   Sessions with the shortest idle time come first.
   rsh ls groups rows under each host, numbered from 1 per host; picking
@@ -1291,11 +1292,11 @@ fn connect_host(host: &str, opts: &Options, keys: &mut Keys, stdout: &mut dyn Wr
             Action::Default
         } else if tty || live.len() > 1 {
             let mut rows: Vec<Row> = live.iter().map(|s| Row::Session(s.clone())).collect();
-            rows.push(Row::New);
+            rows.push(Row::New(host.to_string()));
             write!(stdout, "{host}{}", eol(tty)).map_err(|err| err.to_string())?;
             match choose_row(&mut rows, keys, stdout, tty, Some(&renamer(opts)))?.map(|index| &rows[index]) {
                 Some(Row::Session(s)) => Action::Attach(s.id),
-                Some(Row::New) => Action::Named(new_name(&live, tty)?),
+                Some(Row::New(_)) => Action::Named(new_name(&live, tty)?),
                 Some(_) => return Err("cancelled".to_string()),
                 None => return Ok(0),
             }
@@ -1436,6 +1437,7 @@ fn attach(
                 // Another client may have renamed this session since attach.
                 // Its wrapper/session id stays stable across that rename.
                 let is_current = match target {
+                    Target::New(_) => false,
                     Target::Rsh(h, session) => h == &host && *session == id,
                     Target::Tmux(h, old) => is_tmux && h == &host && old == &*label.lock().unwrap(),
                 };
@@ -1505,9 +1507,7 @@ fn attach(
             }
             Outcome::Switch(target) => {
                 left = Some(format!("{host}:{label}; resume: {resume}"));
-                let to = match &target {
-                    Target::Rsh(to, _) | Target::Tmux(to, _) => to.clone(),
-                };
+                let to = target.host().to_owned();
                 let store = load_store(&opts.auth).map_err(|err| failed(&left, err))?;
                 let token = store.token(&to).ok_or_else(|| failed(&left, format!("{to}: no token")))?;
                 key = Key::from_token(token);
@@ -1515,6 +1515,7 @@ fn attach(
                 host = to;
                 (action, tmux) = match target {
                     Target::Rsh(_, id) => (Action::Attach(id), None),
+                    Target::New(_) => (Action::Named(String::new()), None),
                     Target::Tmux(_, name) => (Action::Named(name.clone()), Some(name)),
                 };
                 continue;
@@ -1567,7 +1568,7 @@ enum Row {
     Tmux { host: String, tmux: TmuxInfo, attached: bool },
     Open { host: String },
     Down { host: String, error: String },
-    New,
+    New(String),
 }
 
 fn row_target(row: &Row) -> Option<Target> {
@@ -1591,6 +1592,7 @@ fn renamer(opts: &Options) -> crate::session_ui::Renamer {
     std::sync::Arc::new(move |target, name| {
         let store = load_store(&opts.auth)?;
         let (host, arg, tmux) = match target {
+            Target::New(_) => return Err("select an existing session to rename".into()),
             Target::Rsh(host, id) => (host, id.to_string(), false),
             Target::Tmux(host, name) => (host, name.clone(), true),
         };
@@ -1637,7 +1639,7 @@ fn row_text(number: usize, row: &Row, empty: bool) -> String {
         Row::Open { host } if empty => format!("{}  no rsh sessions; open a new one", printable(host)),
         Row::Open { host } => printable(host),
         Row::Down { host, error } => format!("{}  unreachable: {}", printable(host), printable(error)),
-        Row::New => format!("[{number}] new session"),
+        Row::New(host) => format!("[{number}] new session on {}", printable(host)),
     }
 }
 
@@ -1661,7 +1663,7 @@ fn colored_row(number: usize, row: &Row, empty: bool) -> String {
         Row::Open { host } if empty => format!("{}  {}", name(host), dim("no rsh sessions; open a new one")),
         Row::Open { host } => name(host),
         Row::Down { host, error } => format!("{}  {}", name(host), paint(format!("unreachable: {}", printable(error)), console::Style::new().red())),
-        Row::New => format!("{number} {}", paint("new session", console::Style::new().green())),
+        Row::New(host) => format!("{number} {} on {}", paint("new session", console::Style::new().green()), name(host)),
     }
 }
 
@@ -1768,10 +1770,10 @@ impl Drop for CbreakGuard {
 /// Inline menu: draws below the cursor and redraws in place, so the
 /// terminal's earlier contents stay. Returns None when there is no input.
 fn choose_row(rows: &mut [Row], keys: &mut Keys, stdout: &mut dyn Write, tty: bool, rename: Option<&crate::session_ui::Renamer>) -> Result<Option<usize>, String> {
-    // The first session, else the first host that answers.
+    // Prefer existing sessions. Empty hosts offer a new shell.
     let selected = rows
         .iter()
-        .position(|row| matches!(row, Row::Session(_) | Row::Tmux { .. } | Row::New))
+        .position(|row| matches!(row, Row::Session(_) | Row::Tmux { .. } | Row::New(_)))
         .or_else(|| rows.iter().position(|row| !matches!(row, Row::Down { .. })))
         .unwrap_or(0);
     let shown = numbered(rows);
@@ -1813,13 +1815,20 @@ fn choose_row(rows: &mut [Row], keys: &mut Keys, stdout: &mut dyn Write, tty: bo
         return Err("no host answers".into());
     }
     let mut query = String::new();
+    let mut filtering = false;
     let mut cursor = selected;
     let mut status = String::new();
     let mut status_error = false;
     loop {
         let shown = numbered(rows);
+        let needle = query.to_lowercase();
         let choices: Vec<usize> = rows.iter().enumerate().filter(|(index, row)| {
-            !matches!(row, Row::Down { .. }) && (query.is_empty() || shown[*index].1.to_lowercase().contains(&query.to_lowercase()))
+            let host = match row {
+                Row::Session(s) => &s.host,
+                Row::Tmux { host, .. } | Row::Open { host } | Row::New(host) => host,
+                Row::Down { .. } => return false,
+            };
+            needle.is_empty() || host.to_lowercase().contains(&needle) || shown[*index].1.to_lowercase().contains(&needle)
         }).map(|(index, _)| index).collect();
         if !choices.contains(&cursor) { cursor = choices.first().copied().unwrap_or(0); }
         let position = choices.iter().position(|index| *index == cursor).unwrap_or(0);
@@ -1847,13 +1856,15 @@ fn choose_row(rows: &mut [Row], keys: &mut Keys, stdout: &mut dyn Write, tty: bo
         term.write_line(&console::truncate_str(&paint(&displayed_status, status_style), usize::from(width).saturating_sub(1), "…")).map_err(io_err)?;
         let key = term.read_key().map_err(io_err)?;
         term.clear_last_lines(visible.len() + down_lines + 2).map_err(io_err)?;
+        if matches!(key, console::Key::ArrowUp | console::Key::ArrowDown) { filtering = false; }
         match key {
+            console::Key::Char('/') if !filtering => { query.clear(); filtering = true; }
             console::Key::ArrowUp if !choices.is_empty() => cursor = choices[(position + choices.len() - 1) % choices.len()],
             console::Key::ArrowDown if !choices.is_empty() => cursor = choices[(position + 1) % choices.len()],
             console::Key::Enter if !choices.is_empty() => return Ok(Some(cursor)),
             console::Key::Escape | console::Key::CtrlC => return Err("cancelled".into()),
             console::Key::Backspace => { query.pop(); }
-            console::Key::Char('m') if rename.is_some() && !choices.is_empty() && row_target(&rows[cursor]).is_some() => {
+            console::Key::Char('m') if !filtering && rename.is_some() && !choices.is_empty() && row_target(&rows[cursor]).is_some() => {
                 let old = row_name(&rows[cursor]).unwrap_or("").to_string();
                 let name = rename_prompt(&term, &old);
                 match name {
@@ -1944,6 +1955,8 @@ fn host_rows(store: &AuthStore, hosts: Vec<String>, ssh: &str, peer: Option<&str
                     let attached = tmux_rsh_attached(&tmux, &listing.sessions, &host);
                     rows.push((Row::Tmux { host: host.clone(), tmux, attached }, peer, Some(key.clone())));
                 }
+                // The action ranks after existing sessions and does not change their numbers.
+                rows.push((Row::New(host), peer, Some(key)));
             }
             Err(error) => rows.push((Row::Down { host, error }, peer, None)),
         }
@@ -1970,13 +1983,11 @@ fn session_overview(store: &AuthStore, ssh: &str, peer: Option<&str>, host: &str
         None => store.hosts(),
     };
     let mut lines = Vec::new();
-    let mut last = None;
     let text = |text: Line<'static>| client::ListRow { text, target: None };
-    let rows: Vec<Row> = host_rows(store, hosts, ssh, peer, history).into_iter().map(|(row, _, _)| row).collect();
-    for (index, row) in rows.iter().cloned().enumerate() {
-        let (name, line) = match row {
+    for (row, _, _) in host_rows(store, hosts, ssh, peer, history) {
+        let line = match row {
             Row::Session(s) => {
-                let target = Target::Rsh(s.host.clone(), s.id);
+                let target = Target::Rsh(s.host, s.id);
                 let mark = if target == *here { "*" } else { " " };
                 let state = if s.attached { "attached" } else { "detached" };
                 let mut spans = vec![
@@ -1992,11 +2003,11 @@ fn session_overview(store: &AuthStore, ssh: &str, peer: Option<&str>, host: &str
                 let title = printable(&s.title);
                 if !title.is_empty() { spans.push(Span::styled(format!("  {title}"), detail_style)); }
                 let line = Line::from(spans);
-                (s.host, client::ListRow { text: line, target: Some(target) })
+                client::ListRow { text: line, target: Some(target) }
             }
             Row::Tmux { host: name, tmux, attached } => {
                 let target = Target::Tmux(name.clone(), tmux.name.clone());
-                let joined = Target::Rsh(name.clone(), tmux.session);
+                let joined = Target::Rsh(name, tmux.session);
                 let mark = if target == *here || joined == *here { "*" } else { " " };
                 let line = Line::from(vec![
                     Span::raw(format!(" {mark} ")),
@@ -2008,24 +2019,18 @@ fn session_overview(store: &AuthStore, ssh: &str, peer: Option<&str>, host: &str
                     Span::raw(" "),
                     Span::styled(format!("{}x{} idle {}", tmux.cols, tmux.rows, short_age(tmux.idle_secs)), detail_style),
                 ]);
-                (name, client::ListRow { text: line, target: Some(target) })
+                client::ListRow { text: line, target: Some(target) }
             }
-            // The host line comes from the rows under it.
-            Row::Open { host } if matches!(rows.get(index + 1), Some(Row::Session(_) | Row::Tmux { .. })) => {
-                if last.as_ref() != Some(&host) {
-                    lines.push(text(heading(&host)));
-                    last = Some(host);
-                }
-                continue;
+            Row::Open { host } => text(heading(&host)),
+            Row::Down { host, error } => {
+                lines.push(text(heading(&host)));
+                text(Line::from(format!("   unreachable: {}", printable(&error))).red())
             }
-            Row::Open { host } => (host, text(Line::from("   no rsh sessions").dim())),
-            Row::Down { host, error } => (host, text(Line::from(format!("   unreachable: {}", printable(&error))).red())),
-            Row::New => continue,
+            Row::New(host) => {
+                let line = Line::from(format!("   + new session on {}", printable(&host))).green();
+                client::ListRow { text: line, target: Some(Target::New(host)) }
+            }
         };
-        if last.as_ref() != Some(&name) {
-            lines.push(text(heading(&name)));
-            last = Some(name);
-        }
         lines.push(line);
     }
     if lines.is_empty() {
@@ -2061,7 +2066,12 @@ fn list_and_attach(opts: &Options, keys: &mut Keys, stdout: &mut dyn Write, tty:
         }
         Row::Open { host } => connect_host(&host, opts, keys, stdout, tty),
         Row::Down { host, .. } => Err(format!("{host} unreachable")),
-        Row::New => Err("cancelled".to_string()),
+        Row::New(host) => {
+            let mut picked = opts.clone();
+            picked.tmux = false;
+            picked.name = Some(String::new());
+            connect_host(&host, &picked, keys, stdout, tty)
+        }
     }
 }
 
@@ -2331,7 +2341,7 @@ mod tests {
         assert!(painted(Some(b'~'), "~.") && painted(Some(b'~'), "~~") && painted(Some(0x1e), "Ctrl-^l"));
         assert!(!painted(Some(b'~'), "~/.rsh/config.yaml") && !painted(Some(b'T'), "The"));
         assert!(with_escape_key(&plain, None).contains("keys in a session (off: escape_key is none or RSH_ESCAPE_KEY empty; shown with ~)\n  ~."));
-        let rows = [Row::Open { host: "host".into() }, Row::Tmux { host: "host".into(), attached: false, tmux: TmuxInfo { name: "work".into(), clients: 0, cols: 80, rows: 24, idle_secs: 1, session: 0 } }, Row::Down { host: "down".into(), error: "no reply".into() }, Row::New];
+        let rows = [Row::Open { host: "host".into() }, Row::Tmux { host: "host".into(), attached: false, tmux: TmuxInfo { name: "work".into(), clients: 0, cols: 80, rows: 24, idle_secs: 1, session: 0 } }, Row::Down { host: "down".into(), error: "no reply".into() }, Row::New("host".into())];
         for row in rows {
             let plain = row_text(1, &row, false);
             let colored = colored_row(1, &row, false);
@@ -2482,7 +2492,7 @@ mod tests {
         let (_, listing) = run_text(&ls, "");
         // Grouped under the host; tmux rows (the user's own tmux, if any) come after.
         assert!(listing.lines().any(|line| line == "fixture.example"), "{listing}");
-        let rows: Vec<&str> = listing.lines().filter(|line| line.starts_with('[') && !line.contains("] tmux ")).collect();
+        let rows: Vec<&str> = listing.lines().filter(|line| line.starts_with('[') && line.contains("] rsh ")).collect();
         assert_eq!(rows.len(), 2, "{listing}");
         assert!(rows[0].starts_with("[1] ") && rows[1].starts_with("[2] "), "{listing}");
         let live = net::list_sessions_wait(server.addr(), &Key::from_token("secret-token"), Duration::from_secs(1)).unwrap();
@@ -2496,6 +2506,11 @@ mod tests {
         assert_eq!(first_now.split_whitespace().nth(2).unwrap(), second_name);
         let (_, again) = run_text(&ls, "1\necho MARK:$RSH_SESSION\n");
         assert_eq!(marker(&again), second);
+        let new = listing.lines().find(|line| line.contains("] new session on fixture.example")).unwrap();
+        let number = new.split_once(']').unwrap().0.trim_start_matches('[');
+        let (_, fresh) = run_text(&ls, &format!("{number}\necho MARK:$RSH_SESSION\n"));
+        let id = marker(&fresh);
+        assert!(live.iter().all(|s| s.id != id));
         let (code, killed) = run_text(&["kill", "fixture.example", "two", "--auth", &auth, "--peer", &addr], "");
         assert_eq!(code, 0);
         let two = live.iter().find(|s| s.label == "two").unwrap().id;

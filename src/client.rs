@@ -69,11 +69,33 @@ fn request_listing(lister: Lister) -> std::sync::mpsc::Receiver<Vec<ListRow>> {
     receive
 }
 
-fn session_list_lines(rows: &[ListRow]) -> Vec<Line<'static>> {
+fn session_list_lines(rows: &[ListRow], query: Option<&str>) -> Vec<Line<'static>> {
     use ratatui::style::Stylize;
-    let mut lines = vec![Line::from("rsh sessions (m rename)").cyan().bold(), Line::default()];
+    let filter = query.map_or_else(Line::default, |text| Line::from(format!("filter: {text}")));
+    let mut lines = vec![Line::from("rsh sessions (/ filter, m rename)").cyan().bold(), filter];
+    if query.is_some() && rows.is_empty() { lines.push(Line::from("No matches").dim()); }
     lines.extend(rows.iter().map(|row| row.text.clone()));
     lines
+}
+
+/// Keep the matching targets with their host headings. Headings are
+/// display-only, never candidates for selection.
+fn filter_sessions(rows: &[ListRow], query: &str) -> Vec<ListRow> {
+    if query.is_empty() { return rows.to_vec(); }
+    let query = query.to_lowercase();
+    let mut found = Vec::new();
+    let mut heading = None;
+    for row in rows {
+        let Some(target) = &row.target else {
+            heading = Some(row);
+            continue;
+        };
+        if target.host().to_lowercase().contains(&query) || row.text.to_string().to_lowercase().contains(&query) {
+            if let Some(line) = heading.take() { found.push(line.clone()); }
+            found.push(row.clone());
+        }
+    }
+    found
 }
 
 /// A row of the `~l` window; a row with a target can be picked to switch
@@ -88,10 +110,20 @@ pub struct ListRow {
 /// rsh session joined to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
+    /// Start a new shell on this host.
+    New(String),
     /// Host and session id.
     Rsh(String, u64),
     /// Host and tmux session name.
     Tmux(String, String),
+}
+
+impl Target {
+    pub(crate) fn host(&self) -> &str {
+        match self {
+            Self::New(host) | Self::Rsh(host, _) | Self::Tmux(host, _) => host,
+        }
+    }
 }
 
 pub struct Attached {
@@ -795,6 +827,9 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         None => Target::Rsh(attached.host.clone(), attached.session),
     };
     let mut list_rows: Vec<ListRow> = Vec::new();
+    let mut unfiltered = Vec::new();
+    let mut query: Option<String> = None;
+    let mut filtering = false;
     let mut label = attached.label.clone();
     let mut modal: Option<crate::session_ui::Modal> = None;
     let mut list_return: Option<usize> = None;
@@ -1234,7 +1269,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     if !reports.is_empty() && tx.pending() + reports.len() <= INPUT_BACKLOG {
                         tx.push(&reports);
                     }
-                    if modal.is_none() && decor.selected.is_none() && !keys.is_empty() {
+                    if modal.is_none() && decor.selected.is_none() && listing.is_none() && !keys.is_empty() {
                         // A window one only reads: any key closes it.
                         keys = vec![WindowKey::Close];
                     }
@@ -1249,7 +1284,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                             Effect::Close => {
                                 modal = None;
                                 if let Some(line) = list_return.take() {
-                                    decor.window = Some(session_list_lines(&list_rows));
+                                    decor.window = Some(session_list_lines(&list_rows, query.as_deref()));
                                     decor.selected = Some(line);
                                 } else { decor.window = None; decor.selected = None; }
                             }
@@ -1302,12 +1337,41 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                         wrote = true;
                         continue;
                     }
+                    if listing.is_some() && list_rows.is_empty() && key == WindowKey::Enter { continue; }
                     let picked = decor.selected.and_then(|line| list_rows.get(line.wrapping_sub(2))).and_then(|row| row.target.clone());
+                    // During a search, navigation letters are literal. Arrows
+                    // leave text entry so m can rename the chosen result.
+                    if key == WindowKey::Char('/') && !filtering {
+                        if query.is_none() { unfiltered = std::mem::take(&mut list_rows); }
+                        query = Some(String::new());
+                        filtering = true;
+                    } else if let Some(text) = query.as_mut().filter(|_| filtering) {
+                        match key {
+                            WindowKey::Char(c) if !c.is_control() => {
+                                if text.len() < 256 { text.push(c); }
+                            }
+                            WindowKey::Backspace => { text.pop(); }
+                            WindowKey::Up | WindowKey::Down if picked.is_some() => filtering = false,
+                            WindowKey::Enter if picked.is_none() => continue,
+                            _ => {}
+                        }
+                    }
+                    if let Some(text) = query.as_deref().filter(|_| filtering && matches!(key, WindowKey::Char(_) | WindowKey::Backspace)) {
+                        list_rows = filter_sessions(&unfiltered, text);
+                        let start = picked.as_ref().and_then(|t| list_rows.iter().position(|row| row.target.as_ref() == Some(t)))
+                            .or_else(|| list_rows.iter().position(|row| row.target.is_some()));
+                        out.write_all(&decor.undo(&mirror))?;
+                        decor.window = Some(session_list_lines(&list_rows, Some(text)));
+                        decor.selected = Some(start.map_or(1, |index| index + 2));
+                        wrote = true;
+                        continue;
+                    }
                     let key = match key { WindowKey::Char('k') => WindowKey::Up, WindowKey::Char('j') => WindowKey::Down, WindowKey::Char('q') => WindowKey::Close, other => other };
                     match key {
                         WindowKey::Char('m') if picked.is_some() && opts.controls.is_some() => {
                             let target = picked.expect("picked");
                             let name = match &target {
+                                Target::New(_) => continue,
                                 Target::Tmux(_, name) => name.clone(),
                                 Target::Rsh(_, id) if *id == attached.session => label.clone(),
                                 Target::Rsh(_, _) => String::new(),
@@ -1346,6 +1410,7 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                             out.write_all(&decor.undo(&mirror))?;
                             decor.window = None;
                             decor.selected = None;
+                            query = None; unfiltered.clear();
                             list_rows.clear();
                             listing = None;
                             list_focus = None;
@@ -1431,7 +1496,10 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                         Command::List => {
                             modal = None; list_return = None; list_focus = None; list_rows.clear();
                             out.write_all(&decor.undo(&mirror))?;
-                            let mut lines = session_list_lines(&[]);
+                            query = None;
+                            filtering = false;
+                            unfiltered.clear();
+                            let mut lines = session_list_lines(&[], None);
                             if let Some(lister) = opts.sessions.clone() {
                                 listing = Some(request_listing(lister));
                                 lines.push("asking every host...".into());
@@ -1469,9 +1537,11 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
                     if let Some(window) = &mut modal { window.retarget(&target, &updated_target); }
                     let origin_open = modal.is_some() && modal_serial == rename_serial;
                     if origin_open && list_return.is_some() {
+                        query = None;
+                        unfiltered.clear();
                         decor.selected = list_return.take();
                         modal = None;
-                        decor.window = Some(session_list_lines(&list_rows));
+                        decor.window = Some(session_list_lines(&list_rows, query.as_deref()));
                     } else if origin_open {
                         modal = None; decor.window = None; decor.selected = None; list_rows.clear();
                     }
@@ -1506,14 +1576,18 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             if let Some(found) = answer {
                 listing = None;
                 out.write_all(&decor.undo(&mirror))?;
-                let lines = session_list_lines(&found);
+                let found = if let Some(text) = &query {
+                    unfiltered = found;
+                    filter_sessions(&unfiltered, text)
+                } else { found };
+                let lines = session_list_lines(&found, query.as_deref());
                 // A rename keeps focus on that row, even when sorting moved it.
                 let focus = list_focus.take().unwrap_or_else(|| here.clone());
                 let start = found
                     .iter()
                     .position(|row| row.target.as_ref() == Some(&focus))
                     .or_else(|| found.iter().position(|row| row.target.is_some()));
-                let selected = start.map(|index| index + 2);
+                let selected = start.map(|index| index + 2).or_else(|| query.as_ref().map(|_| 1));
                 list_rows = found;
                 if modal.is_none() {
                     decor.selected = selected;
@@ -1543,9 +1617,10 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             out.write_all(&decor.undo(&mirror))?;
             modal = None;
             if let Some(line) = list_return.take() {
-                decor.window = Some(session_list_lines(&list_rows));
+                decor.window = Some(session_list_lines(&list_rows, query.as_deref()));
                 decor.selected = Some(line);
             } else {
+                query = None; unfiltered.clear();
                 decor.window = None; decor.selected = None; listing = None; list_rows.clear(); list_focus = None;
             }
             wrote = true;
@@ -2730,7 +2805,7 @@ fn help_lines(key: u8, host: &str, label: &str, tmux: bool) -> Vec<Line<'static>
         format!("rsh {host}:{label}{}", if tmux { " (tmux)" } else { "" }),
         String::new(),
         if tmux { format!("{k}.  leave tmux; its session keeps running") } else { format!("{k}.  detach; the session keeps running") },
-        format!("{k}l  sessions of every known host; Enter switches"),
+        format!("{k}l  sessions of every known host; / filters, Enter switches or creates"),
         format!("{k}m  rename the current session"),
         format!("{k},  settings (or {k} then Cmd+, if forwarded)"),
         format!("{k}r  repaint the screen from the server"),

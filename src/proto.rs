@@ -600,7 +600,9 @@ pub enum Action {
     /// Attach the oldest live session of the host, or start one with the
     /// first free `remote-<n>` name.
     Default,
-    /// Attach the live session with this name, or start it.
+    /// Attach the live session with this name, or start it. An empty name
+    /// cannot match a session, so the server allocates a fresh remote-<n>
+    /// at creation time even if the client's listing is stale.
     Named(String),
     /// Attach this session id.
     Attach(u64),

@@ -153,8 +153,16 @@ For tmux, native tmux clients are excluded: a session attached only through
 native tmux still shows `detached` here. It does not change tmux's own
 attachment count.
 Both kinds of session can keep running while detached.
-In `rsh ls`, use Up/Down and Enter to select, type to filter, and press
-`m` to rename the selected rsh or tmux session. Up/Down wrap between the first
+
+Both `rsh ls` and `~l` put **new session on HOST** after each reachable
+host's sessions. Select it and press Enter to start a fresh rsh shell.
+The server assigns the first free `remote-<n>` name. Your previous shell
+keeps running. Use `~m` to give the new shell a name.
+
+In either list, press `/` to filter, Up/Down to navigate and Enter to select.
+While entering a filter, letters such as `m`, `j`, `k` and `q` are search text.
+Up/Down restores the shortcuts, including `m` to rename an existing session.
+In `rsh ls`, typing also filters directly. Up/Down wrap between the first
 and last selectable rows, including when filtering. The `~l` session list
 also wraps, skipping host headings and unreachable rows. Esc cancels the menu or
 name editor; Ctrl+U clears the name field. Names are limited to 64 characters; tmux names also exclude
