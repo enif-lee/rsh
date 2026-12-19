@@ -10,6 +10,7 @@ pub type Renamer = Arc<dyn Fn(&Target, &str) -> Result<String, String> + Send + 
 
 #[derive(Clone)]
 pub struct Controls {
+    pub ssh: String,
     pub rename: Renamer,
     pub config_path: PathBuf,
     /// Updated on successful rename, also used by detach/resume messages.
@@ -434,6 +435,7 @@ mod tests {
     fn controls() -> Controls {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Controls {
+            ssh: "ssh".into(),
             rename: Arc::new(|_, name| Ok(name.into())),
             config_path: std::env::temp_dir()
                 .join(format!(

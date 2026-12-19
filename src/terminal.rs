@@ -1255,6 +1255,9 @@ pub struct Terminal {
     ext_buf: Vec<u8>,
     /// Recursion guard for unwrapping nested `DCS tmux;` / `screen` passthrough.
     ext_depth: u8,
+    // Last explicit shell or application event, independent of screen scrolling.
+    pub(crate) activity: &'static str,
+    pub(crate) alerts: VecDeque<&'static str>,
 }
 
 impl Default for Terminal {
@@ -1314,6 +1317,8 @@ impl Terminal {
             pass: Vec::new(),
             ext_buf: Vec::new(),
             ext_depth: 0,
+            activity: "",
+            alerts: VecDeque::new(),
             ground: true,
             in_sequence: false,
             after_esc: false,
@@ -1833,6 +1838,14 @@ impl Terminal {
         cut
     }
 
+    fn activity(&mut self, state: &'static str) {
+        self.activity = state;
+        if state != "running" {
+            if self.alerts.len() == 32 { self.alerts.pop_front(); }
+            self.alerts.push_back(state);
+        }
+    }
+
     fn dispatch_ext_osc(
         &mut self,
         body: &[u8],
@@ -1840,6 +1853,16 @@ impl Terminal {
         pass: &mut Vec<u8>,
         observe: &mut dyn FnMut(&[u8], bool),
     ) {
+        if crate::terminal_ext::is_notification_osc(body) {
+            let state = match body {
+                b"9;rsh:waiting" => "waiting",
+                b"9;rsh:completed" => "completed",
+                b"9;rsh:failed" => "failed",
+                b"9;rsh:running" => "running",
+                _ => "attention",
+            };
+            self.activity(state);
+        }
         // Large iTerm2 inline image (`OSC 1337;File=...`)
         if let Some(file_rest) = body.strip_prefix(b"1337;").filter(|r| r.starts_with(b"File=")) {
             observe(pass, false);
@@ -1860,6 +1883,18 @@ impl Terminal {
             observe(pass, false);
             self.flush(pass);
             let cursor = self.cursor();
+            let mut fields = rest.split(|&b| b == b';');
+            let state = match fields.next() {
+                Some(b"C") => Some("running"),
+                Some(b"D") => Some(match fields.next() {
+                    Some(b"0" | b"") | None => "completed",
+                    Some(_) => "failed",
+                }),
+                _ => None,
+            };
+            if let Some(state) = state {
+                self.activity(state);
+            }
             self.extra.prompt_marks.record(cursor.0, cursor.1, osc_num, rest);
             return;
         }

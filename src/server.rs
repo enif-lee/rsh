@@ -146,6 +146,8 @@ struct State {
     auth_stamp: Option<(SystemTime, SystemTime, u64, u32, u64)>,
     auth_checked: Instant,
     sessions: BTreeMap<u64, Session>,
+    // A command can finish and disappear between two notify polls.
+    events: VecDeque<SessionInfo>,
     /// Attachment id → session, for packets sealed with attachment keys.
     attach_index: BTreeMap<u64, u64>,
     pending: BTreeMap<u64, Pending>,
@@ -398,6 +400,7 @@ impl Server {
                 auth_stamp,
                 auth_checked: Instant::now(),
                 sessions: BTreeMap::new(),
+                events: VecDeque::new(),
                 attach_index: BTreeMap::new(),
                 pending: BTreeMap::new(),
                 replies: VecDeque::new(),
@@ -464,6 +467,7 @@ impl Server {
             .collect();
         let auth_stamp = modified(&auth_path);
         let mut initial_state = State {
+            events: VecDeque::new(),
             socket,
             tcp,
             keys: keys_of(store),
@@ -1245,7 +1249,24 @@ impl State {
             match kind {
                 KIND_HELLO => self.handle_hello(&key, &packet, addr, now),
                 KIND_LIST => {
-                    let tmux = reader.u8().is_some_and(|flags| flags & proto::LIST_TMUX != 0);
+                    let flags = reader.u8().unwrap_or_default();
+                    if flags & proto::LIST_EVENTS != 0 {
+                        let mut events: Vec<_> = self.events.iter().cloned().collect();
+                        for event in &mut events {
+                            event.alive = self.sessions.get(&event.id).is_some_and(|s| s.ended_at.is_none());
+                        }
+                        let data = encode_list(&packet.nonce, &events, &crate::version::describe(), &[]);
+                        let reply = self.send(&key, KIND_LIST_REPLY, key.id(), &data, addr);
+                        self.remember_reply(packet.nonce, addr, now, reply);
+                        return;
+                    }
+                    if flags & proto::LIST_PREVIEW != 0 {
+                        let Some(id) = reader.u64() else { return };
+                        let reply = self.list_data(&key, &packet.nonce, addr, false, Some(id));
+                        self.remember_reply(packet.nonce, addr, now, reply);
+                        return;
+                    }
+                    let tmux = flags & proto::LIST_TMUX != 0;
                     match self.handle_list(&key, &packet, addr, tmux, now) {
                         Some(reply) => reply,
                         // Answered once tmux has; a retry meanwhile joins the wait.
@@ -1699,6 +1720,10 @@ impl State {
     }
 
     fn list_reply(&self, key: &Key, nonce: &[u8; 24], addr: SocketAddr, tmux: bool) -> Vec<u8> {
+        self.list_data(key, nonce, addr, tmux, None)
+    }
+
+    fn list_data(&self, key: &Key, nonce: &[u8; 24], addr: SocketAddr, tmux: bool, preview: Option<u64>) -> Vec<u8> {
         let now = Instant::now();
         let found = self.tmux.known.as_ref().filter(|_| tmux).map(|(_, found)| found.as_slice()).unwrap_or_default();
         let joined: Vec<u64> = found.iter().take(60).map(|t| {
@@ -1706,7 +1731,7 @@ impl State {
                 .find(|s| s.ended_at.is_none() && s.pty.is_some() && crate::tmux::is_wrapper(&s.command) && s.label == t.name)
                 .map_or(0, |s| s.id)
         }).collect();
-        let mut sessions: Vec<&Session> = self.sessions.values().collect();
+        let mut sessions: Vec<&Session> = self.sessions.values().filter(|s| preview.is_none_or(|id| id == s.id)).collect();
         // Each displayed tmux row needs its wrapper's live rsh state, even
         // when older plain sessions fill the response's 60-session limit.
         sessions.sort_by_key(|s| (!joined.contains(&s.id), s.created, s.id));
@@ -1714,6 +1739,7 @@ impl State {
             .into_iter()
             .take(60)
             .map(|s| SessionInfo {
+                work: (tmux || preview.is_some()).then(|| s.work(now, preview.is_some())),
                 id: s.id,
                 host: s.host.clone(),
                 label: s.label.clone(),
@@ -1888,6 +1914,9 @@ impl State {
         let asked_gen = |gen: u32| gen == attach.output.gen || attach.switched == Some(attach.output.gen) && gen == attach.output.gen.wrapping_sub(1);
         let redraw = stream.flags & FLAG_REDRAW != 0 && asked_gen(stream.out_gen);
         if !data.is_empty() && live {
+            if matches!(session.term.activity, "waiting" | "attention") {
+                session.term.activity = "";
+            }
             session.pty_in.extend(data);
             session.last_active = now;
         }
@@ -2004,6 +2033,9 @@ impl State {
                 Ok(n) => {
                     total += n;
                     session.output(&buf[..n]);
+                    while let Some(state) = session.term.alerts.pop_front() {
+                        session.report(&mut self.events, state);
+                    }
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
@@ -2214,6 +2246,9 @@ impl State {
                         session.pty = None;
                         session.closed_at.get_or_insert(now);
                         session.ended_at = Some(now);
+                        if !session.command.is_empty() && !crate::tmux::is_wrapper(&session.command) {
+                            session.report(&mut self.events, if session.exit_code == Some(0) { "completed" } else { "failed" });
+                        }
                         if let Some(attach) = session.attach.as_mut() {
                             attach.reply_due = true;
                         }
@@ -2819,6 +2854,59 @@ impl Attachment {
 }
 
 impl Session {
+    fn report(&self, events: &mut VecDeque<SessionInfo>, state: &str) {
+        let last = events.back().and_then(|s| s.work.as_ref()).map_or(0, |w| w.event);
+        let event = now_ms().max(last + 1);
+        if events.len() == 32 { events.pop_front(); }
+        events.push_back(SessionInfo {
+            host: self.host.clone(), label: self.label.clone(), id: self.id,
+            work: Some(proto::Work { event, state: state.into(), ..Default::default() }),
+            ..Default::default()
+        });
+    }
+
+    fn work(&self, now: Instant, preview: bool) -> proto::Work {
+        let fg = self.pty.as_ref().map_or(-1, |p| unsafe { libc::tcgetpgrp(p.fd()) });
+        let pid = if fg > 0 { fg } else { self.pid };
+        #[cfg(target_os = "macos")]
+        let program = {
+            let mut name = [0u8; 128];
+            let n = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+            String::from_utf8_lossy(&name[..n.max(0) as usize]).into_owned()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let program = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string();
+        let side = self.term.side_state();
+        let cwd = crate::cli::process_cwd(pid).map(|p| p.display().to_string())
+            .or_else(|| side.cwd.clone()).unwrap_or_default();
+        let event_state = self.term.activity;
+        let state = match (event_state, side.progress) {
+            ("attention" | "waiting" | "failed" | "completed", _) => event_state.into(),
+            (_, Some((2, _))) => "failed".into(),
+            (_, Some((1, pct))) => format!("running {pct}%"),
+            (_, Some(_)) => "running".into(),
+            ("", _) if fg > 0 && fg != self.pid || !self.command.is_empty() => "running".into(),
+            ("", _) => "idle".into(),
+            (state, _) => state.into(),
+        };
+        let mut lines = Vec::new();
+        if preview {
+            let height = usize::from(self.term.size().1);
+            for row in (0..height).rev() {
+                let line = self.term.screen_line(row);
+                if lines.is_empty() && line.trim().is_empty() { continue; }
+                lines.push(line.trim_end().chars().take(160).collect());
+                if lines.len() == 10 { break; }
+            }
+            lines.reverse();
+        }
+        proto::Work {
+            program: program.chars().take(40).collect(), cwd: cwd.chars().take(100).collect(),
+            state, event: 0, preview: lines,
+            updated: now_ms().saturating_sub(now.saturating_duration_since(self.output_seen).as_millis() as u64),
+        }
+    }
+
     fn refresh_scroll(&mut self, now: Instant) {
         let offset = self.term.display_offset();
         let attach = self.attach.as_mut().expect("attachment");

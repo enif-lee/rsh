@@ -1028,6 +1028,7 @@ fn tty_rename_and_settings_keep_coalesced_keys_off_the_remote_shell() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let called = calls.clone();
     let controls = rsh::session_ui::Controls {
+        ssh: "ssh".into(),
         rename: Arc::new(move |target, name| {
             called.fetch_add(1, Ordering::SeqCst);
             thread::sleep(Duration::from_millis(400));
@@ -1127,6 +1128,7 @@ fn a_tmux_rename_refreshes_the_list_behind_a_new_editor() {
         let targets = Arc::new(Mutex::new(Vec::new()));
         let rename_targets = targets.clone();
         let controls = rsh::session_ui::Controls {
+            ssh: "ssh".into(),
             rename: Arc::new(move |target, name| {
                 let first = { let mut targets = rename_targets.lock().unwrap(); targets.push(target.clone()); targets.len() == 1 };
                 if first { started_send.send(()).unwrap(); release_receive.lock().unwrap().recv().unwrap(); }
@@ -1167,5 +1169,57 @@ fn a_tmux_rename_refreshes_the_list_behind_a_new_editor() {
         write.write_all(b"\r").unwrap(); until(&|| !text().contains("rsh sessions"));
         write.write_all(b"~.").unwrap(); drop(write);
         assert_eq!(worker.join().unwrap(), Outcome::Left, "Enter on the current row cannot switch to the old tmux name");
+    }
+}
+
+#[test]
+fn dashboard_preview_and_task_events_do_not_attach() {
+    let server = server();
+    let mut mux = HostMux::new();
+    let peer = server.addr();
+    let attached = attach(peer, &mut mux, Action::Named("build".into()),
+        &["printf 'marker-31337\\033]133;D;17\\007\\033]133;C\\007\\033]9;rsh:waiting\\007'; sleep 5"]);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let listed = net::list(peer, &key(), Duration::from_secs(2), true).unwrap();
+        let s = listed.sessions.iter().find(|s| s.id == attached.session).unwrap();
+        let w = s.work.as_ref().unwrap();
+        if w.state == "waiting" {
+            assert!(!w.program.is_empty(), "{w:?}");
+            assert!(!w.cwd.is_empty(), "{w:?}");
+            assert!(w.preview.is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline, "{w:?}");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let lines = net::preview(peer, &key(), attached.session).unwrap();
+    assert!(lines.join("").contains("marker-31337"), "{lines:?}");
+    assert!(net::preview(peer, &key(), attached.session + 1).is_err());
+    let events = net::events(peer, &key(), Duration::from_secs(1)).unwrap();
+    assert_eq!(events.sessions.len(), 2);
+    assert_eq!(events.sessions[0].work.as_ref().unwrap().state, "failed");
+    assert_eq!(events.sessions[1].work.as_ref().unwrap().state, "waiting");
+    let plain = net::list_sessions(peer, &key()).unwrap();
+    assert!(plain[0].attached);
+    assert!(plain[0].work.is_none());
+}
+
+#[test]
+fn notification_survives_command_exit() {
+    let server = server();
+    let mut mux = HostMux::new();
+    let peer = server.addr();
+    let attached = attach(peer, &mut mux, Action::Default, &["exit 17"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = net::events(peer, &key(), Duration::from_secs(1)).unwrap();
+        if let Some(event) = events.sessions.iter().find(|s| s.id == attached.session) {
+            assert_eq!(event.work.as_ref().unwrap().state, "failed");
+            assert!(!event.alive);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(30));
     }
 }

@@ -701,12 +701,25 @@ pub fn list_with_server(peer: SocketAddr, key: &Key, wait: Duration) -> io::Resu
 
 /// The server's answer to LIST; with `tmux`, the host's tmux sessions too.
 pub fn list(peer: SocketAddr, key: &Key, wait: Duration, tmux: bool) -> io::Result<proto::Listing> {
+    list_request(peer, key, wait, if tmux { proto::LIST_TMUX } else { 0 }, None)
+}
+
+pub fn events(peer: SocketAddr, key: &Key, wait: Duration) -> io::Result<proto::Listing> {
+    list_request(peer, key, wait, proto::LIST_EVENTS, None)
+}
+
+pub fn preview(peer: SocketAddr, key: &Key, id: u64) -> io::Result<Vec<String>> {
+    list_request(peer, key, Duration::from_secs(2), proto::LIST_PREVIEW, Some(id))?
+        .sessions.into_iter().find(|s| s.id == id).and_then(|s| s.work)
+        .map(|w| w.preview).ok_or_else(|| bad("session gone or preview unavailable"))
+}
+
+fn list_request(peer: SocketAddr, key: &Key, wait: Duration, flags: u8, preview: Option<u64>) -> io::Result<proto::Listing> {
     let mut wire = wire_for(Arc::new(bind_for(peer)?), peer)?;
     let mut payload = proto::Writer::new();
     payload.u64(now_ms());
-    if tmux {
-        payload.u8(proto::LIST_TMUX);
-    }
+    if flags != 0 { payload.u8(flags); }
+    if let Some(id) = preview { payload.u64(id); }
     let payload = payload.finish();
     let (packet, nonce) = request_or_tcp(&mut wire, key, KIND_LIST, key.id(), &payload, &[KIND_LIST_REPLY, KIND_DENIED], wait)?;
     if packet.kind == KIND_DENIED {

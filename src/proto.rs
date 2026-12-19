@@ -771,8 +771,9 @@ impl Attached {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionInfo {
+    pub work: Option<Work>,
     pub id: u64,
     pub host: String,
     pub label: String,
@@ -784,6 +785,17 @@ pub struct SessionInfo {
     pub idle_secs: u64,
     pub command: String,
     pub title: String,
+}
+
+/// Optional LIST extension. Preview is only requested for one selected session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    pub program: String,
+    pub cwd: String,
+    pub state: String,
+    pub event: u64,
+    pub updated: u64,
+    pub preview: Vec<String>,
 }
 
 /// A tmux session on the server's host (`tmux::Found` as listed).
@@ -810,6 +822,8 @@ pub struct Listing {
 
 /// LIST flag: include the host's tmux sessions in the reply.
 pub const LIST_TMUX: u8 = 1;
+pub const LIST_PREVIEW: u8 = 2;
+pub const LIST_EVENTS: u8 = 4;
 
 /// The LIST's nonce, the session list, the server's `rsh --version` line,
 /// then the tmux sessions.
@@ -834,6 +848,14 @@ pub fn encode_list(echo: &[u8; 24], sessions: &[SessionInfo], server: &str, tmux
     for t in tmux {
         w.str(&t.name).u32(t.clients).u16(t.cols).u16(t.rows).u64(t.idle_secs).u64(t.session);
     }
+    if sessions.iter().any(|s| s.work.is_some()) {
+        w.u8(1);
+        for s in sessions {
+            let Some(work) = &s.work else { w.u8(0); continue };
+            w.u8(1).str(&work.program).str(&work.cwd).str(&work.state)
+                .u64(work.event).u64(work.updated).strs(&work.preview);
+        }
+    }
     w.finish()
 }
 
@@ -841,13 +863,14 @@ pub fn decode_list(buf: &[u8]) -> Option<([u8; 24], Listing)> {
     let mut r = Reader::new(buf);
     let echo: [u8; 24] = r.take(24)?.try_into().ok()?;
     let count = r.u16()?;
-    let sessions = (0..count)
+    let mut sessions = (0..count)
         .map(|_| {
             let id = r.u64()?;
             let host = r.str()?;
             let label = r.str()?;
             let flags = r.u8()?;
             Some(SessionInfo {
+                work: None,
                 id,
                 host,
                 label,
@@ -875,6 +898,16 @@ pub fn decode_list(buf: &[u8]) -> Option<([u8; 24], Listing)> {
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    if r.u8() == Some(1) {
+        for s in &mut sessions {
+            if r.u8()? != 0 {
+                s.work = Some(Work {
+                    program: r.str()?, cwd: r.str()?, state: r.str()?,
+                    event: r.u64()?, updated: r.u64()?, preview: r.strs()?,
+                });
+            }
+        }
+    }
     Some((echo, Listing { sessions, server, tmux }))
 }
 
@@ -2504,6 +2537,7 @@ mod tests {
         };
         assert_eq!(Attached::decode(&attached.encode()), Some(attached));
         let info = SessionInfo {
+            work: Some(Work { program: "cargo".into(), preview: vec!["hello".into()], ..Work::default() }),
             id: 1,
             host: "h".into(),
             label: "l".into(),
