@@ -2848,7 +2848,8 @@ impl Session {
                     &mut previous.emitted_sized,
                     offset_changed,
                     false,
-                    false,
+                    offset_changed && self.term.graphics().kitty_used(),
+                    Some(previous.display_offset),
                     &mut ext,
                 );
                 previous.update_display_view(&self.term);
@@ -2993,6 +2994,7 @@ impl Session {
                         false,
                         false,
                         false,
+                        None,
                         &mut ext,
                     );
                     s.update_live(&self.term);
@@ -3934,6 +3936,33 @@ mod server_scroll_tests {
         term.feed(b"new output\r\n");
         assert_eq!(term.display_offset(), 4);
         assert!(!term.trim(), "an anchored server view must not be trimmed away");
+    }
+
+    #[test]
+    fn kitty_image_follows_server_scrollback_and_returns_to_live() {
+        let (server, id) = fixture();
+        let mut state = server.state();
+        let session = state.sessions.get_mut(&id).unwrap();
+        let now = Instant::now();
+        let mut client = Terminal::with_history(80, 12, 0);
+        client.feed(&drain(session, now));
+        session.output(b"\x1b[3;1Hlabel\r\n\x1b_Ga=T,f=100,c=8,r=2,q=2,m=0;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\x1b\\\r\n");
+        for (serial, pos) in [(1, 0), (2, 1), (3, 4), (4, 20), (5, 1), (6, 0)] {
+            session.attach.as_mut().unwrap().scroll.as_mut().unwrap().apply(&mut session.term, request(serial, 0, pos));
+            let at = now + Duration::from_millis(serial * 80);
+            session.refresh_scroll(at);
+            let bytes = drain(session, at);
+            if serial == 2 {
+                assert!(!String::from_utf8_lossy(&bytes).contains("iVBOR"), "retransmitted cached PNG");
+            }
+            client.feed(&bytes);
+            let expected = if pos == 20 { vec![] } else { vec![3 + pos as i32] };
+            let actual = client.graphics().placements.iter().map(|p| p.row).collect::<Vec<_>>();
+            assert_eq!(actual, expected, "scroll position {pos}");
+            if pos != 20 {
+                assert!(client.screen_line(2 + pos as usize).contains("label"));
+            }
+        }
     }
 
     #[test]

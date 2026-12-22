@@ -775,13 +775,55 @@ pub struct ImagePlacement {
     pub protocol: GraphicProtocol,
     pub image_id: u32,
     pub placement_id: u32,
-    pub row: usize,
+    /// Negative rows are anchors in primary screen history.
+    pub row: i32,
     pub col: usize,
     pub cols: u16,
     pub rows: u16,
     pub z: i32,
     /// Sequence emitted at `(row, col)` to draw/place this image.
     pub raw_place: Vec<u8>,
+}
+
+impl ImagePlacement {
+    // Replaying a placement must never scroll the already rendered cell grid.
+    // Crop PNGs at the viewport edges in source pixels, keeping the cell scale.
+    fn emit_kitty(&self, img: &StoredImage, row: i32, height: i32, out: &mut Vec<u8>) {
+        let Some(body) = self.raw_place.strip_prefix(b"\x1b_G").and_then(|b| b.strip_suffix(b"\x1b\\")) else { return };
+        let body = body.split(|&b| b == b';').next().unwrap_or_default();
+        let Ok(ctrl) = std::str::from_utf8(body) else { return };
+        let rows = i32::from(self.rows.max(1));
+        let mut crop = None;
+        if row < 0 || row + rows > height {
+            let payload = img.raw_transmit.splitn(2, |&b| b == b';').nth(1).unwrap_or_default();
+            if let Some((_, pixels)) = sniff_base64_image_size(payload) {
+                let start = (-row).max(0);
+                let end = rows.min(height - row);
+                let param = |key| ctrl.split(',').find_map(|kv| kv.strip_prefix(key)?.parse::<u32>().ok());
+                let origin = param("y=").unwrap_or(0).min(pixels - 1);
+                let available = pixels - origin;
+                let span = param("h=").filter(|&h| h > 0).unwrap_or(available).min(available);
+                let y = origin + start as u32 * span / rows as u32;
+                let h = (origin + end as u32 * span / rows as u32 - y).max(1);
+                crop = Some(format!(",y={y},h={h},r={}", end - start));
+            } else if row < 0 {
+                return;
+            }
+        }
+        out.extend_from_slice(b"\x1b_G");
+        for part in ctrl.split(',') {
+            if part.starts_with("C=") || (crop.is_some() && ["y=", "h=", "r="].iter().any(|k| part.starts_with(k))) {
+                continue;
+            }
+            out.extend_from_slice(part.as_bytes());
+            out.push(b',');
+        }
+        out.extend_from_slice(b"C=1");
+        if let Some(crop) = crop {
+            out.extend_from_slice(crop.as_bytes());
+        }
+        out.extend_from_slice(b"\x1b\\");
+    }
 }
 
 /// Effect returned to `Terminal` after ingesting a graphic sequence.
@@ -824,6 +866,7 @@ struct KittyChunk {
 /// Bounded LRU store for Kitty Graphics, Sixel, and iTerm2 inline images (Phase 4).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GraphicsStore {
+    pub(crate) moved: bool,
     next_id: u32,
     next_seq: u64,
     clock: u64,
@@ -858,7 +901,7 @@ impl GraphicsStore {
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.pending_images.is_empty() || !self.pending_effects.is_empty()
+        self.moved || !self.pending_images.is_empty() || !self.pending_effects.is_empty()
     }
 
     pub fn has_pending_effects(&self) -> bool {
@@ -908,6 +951,7 @@ impl GraphicsStore {
     /// while preserving one-shot effects (`a=q` queries, `a=d` deletes, non-inline
     /// downloads).
     pub fn drain_pending_effects_only(&mut self, out: &mut Vec<u8>) {
+        self.moved = false;
         self.pending_images.clear();
         self.pending_image_bytes = 0;
         for chunk in self.pending_effects.drain(..) {
@@ -919,6 +963,7 @@ impl GraphicsStore {
     /// Clears all queued incremental bytes when no incremental consumer exists
     /// (e.g. client mirror or detached/streaming server).
     pub fn clear_pending(&mut self) {
+        self.moved = false;
         self.pending_images.clear();
         self.pending_image_bytes = 0;
         self.pending_effects.clear();
@@ -1124,7 +1169,7 @@ impl GraphicsStore {
                     protocol: GraphicProtocol::Kitty,
                     image_id: id,
                     placement_id,
-                    row: cursor.0,
+                    row: cursor.0 as i32,
                     col: cursor.1,
                     cols: p_cols,
                     rows: p_rows,
@@ -1285,7 +1330,7 @@ impl GraphicsStore {
                     protocol: GraphicProtocol::Kitty,
                     image_id: id,
                     placement_id: chunk.placement_id,
-                    row: cursor.0,
+                    row: cursor.0 as i32,
                     col: cursor.1,
                     cols,
                     rows,
@@ -1384,8 +1429,8 @@ impl GraphicsStore {
             b'c' => {
                 self.placements.retain(|p| {
                     let hit = p.protocol == GraphicProtocol::Kitty
-                        && cursor.0 >= p.row
-                        && cursor.0 < p.row + usize::from(p.rows.max(1))
+                        && (cursor.0 as i32) >= p.row
+                        && (cursor.0 as i32) < p.row + i32::from(p.rows.max(1))
                         && cursor.1 >= p.col
                         && cursor.1 < p.col + usize::from(p.cols.max(1));
                     if hit && free_data {
@@ -1410,8 +1455,8 @@ impl GraphicsStore {
                 let row = y.saturating_sub(1);
                 self.placements.retain(|p| {
                     let hit = p.protocol == GraphicProtocol::Kitty
-                        && row >= p.row
-                        && row < p.row + usize::from(p.rows.max(1));
+                        && (row as i32) >= p.row
+                        && (row as i32) < p.row + i32::from(p.rows.max(1));
                     if hit && free_data {
                         freed_candidates.push(p.image_id);
                     }
@@ -1473,7 +1518,7 @@ impl GraphicsStore {
             protocol: GraphicProtocol::Sixel,
             image_id: id,
             placement_id: 0,
-            row: cursor.0,
+            row: cursor.0 as i32,
             col: cursor.1,
             cols,
             rows,
@@ -1560,7 +1605,7 @@ impl GraphicsStore {
             protocol: GraphicProtocol::ITerm2,
             image_id: id,
             placement_id: 0,
-            row: cursor.0,
+            row: cursor.0 as i32,
             col: cursor.1,
             cols,
             rows,
@@ -1576,16 +1621,17 @@ impl GraphicsStore {
         GraphicEffect { cursor_advance: Some((down, next_col)) }
     }
 
-    pub fn on_scroll_up(&mut self, top: usize, bottom: usize, count: usize) {
+    pub fn on_scroll_up(&mut self, top: usize, bottom: usize, count: usize, history: bool) {
         if count == 0 || top >= bottom {
             return;
         }
+        let n = count.min(bottom - top) as i32;
         self.placements.retain_mut(|p| {
-            if p.row >= top && p.row < bottom {
-                if p.row < top + count {
-                    return false;
-                }
-                p.row -= count;
+            let keep = history && top == 0 && p.protocol == GraphicProtocol::Kitty;
+            if p.row < bottom as i32 && (keep || p.row >= top as i32) {
+                self.moved |= p.protocol == GraphicProtocol::Kitty && p.row + i32::from(p.rows) > 0;
+                p.row -= n;
+                return p.row >= if keep { -(crate::terminal::MAX_SCROLLBACK_LIMIT as i32) } else { top as i32 };
             }
             true
         });
@@ -1596,18 +1642,17 @@ impl GraphicsStore {
             return;
         }
         self.placements.retain_mut(|p| {
-            if p.row >= top && p.row < bottom {
-                if p.row + count >= bottom {
-                    return false;
-                }
-                p.row += count;
+            if p.row >= top as i32 && p.row < bottom as i32 {
+                self.moved |= p.protocol == GraphicProtocol::Kitty;
+                p.row += count.min(bottom - top) as i32;
+                return p.row < bottom as i32;
             }
             true
         });
     }
 
     pub fn on_clear_screen(&mut self) {
-        self.placements.clear();
+        self.placements.retain(|p| p.row < 0);
         // Prune orphaned Sixel/iTerm2 images (they have no separate ID reuse like Kitty).
         let stale: Vec<u32> = self
             .images
@@ -1628,7 +1673,7 @@ impl GraphicsStore {
     pub fn on_clear_row(&mut self, row: usize) {
         let mut deleted_kitty: Vec<(u32, u32)> = Vec::new();
         self.placements.retain(|p| {
-            let hit = row >= p.row && row < p.row + usize::from(p.rows.max(1));
+            let hit = (row as i32) >= p.row && (row as i32) < p.row + i32::from(p.rows.max(1));
             if hit && p.protocol == GraphicProtocol::Kitty {
                 deleted_kitty.push((p.image_id, p.placement_id));
             }
@@ -1652,7 +1697,7 @@ impl GraphicsStore {
             if p.protocol == GraphicProtocol::Kitty && p.z < 0 {
                 return true;
             }
-            let in_row = row >= p.row && row < p.row + usize::from(p.rows.max(1));
+            let in_row = (row as i32) >= p.row && (row as i32) < p.row + i32::from(p.rows.max(1));
             let in_col = col >= p.col && col < p.col + usize::from(p.cols.max(1));
             let hit = in_row && in_col;
             if hit && p.protocol == GraphicProtocol::Kitty {
@@ -1687,18 +1732,27 @@ impl GraphicsStore {
     }
 
     pub fn on_resize(&mut self, rows: usize, cols: usize) {
-        self.placements.retain(|p| p.row < rows && p.col < cols);
+        self.placements.retain(|p| p.row < rows as i32 && p.col < cols);
     }
 
     /// Re-emits all active stored images and placements on attach / reattach / full repaint.
-    pub fn emit_restore(&self, out: &mut Vec<u8>) {
+    pub fn emit_restore(&self, offset: usize, rows: usize, previous: Option<usize>, out: &mut Vec<u8>) {
+        let visible = |p: &ImagePlacement, offset: usize| {
+            let row = p.row + offset as i32;
+            row < rows as i32 && row + i32::from(p.rows.max(1)) > 0
+        };
         // 1. Transmit Kitty images that are referenced by active placements or virtual placements.
         for img in self.images.values() {
             if img.protocol == GraphicProtocol::Kitty
                 && (img.unicode_placeholder
-                    || self.placements.iter().any(|p| p.image_id == img.id)
+                    || self.placements.iter().any(|p| p.image_id == img.id && visible(p, offset))
                     || self.virtual_placements.iter().any(|v| v.image_id == img.id))
             {
+                // A placement-only delete keeps the pixel data. Reuse it on
+                // adjacent scroll steps, but send it again on viewport entry.
+                if previous.is_some_and(|old| self.placements.iter().any(|p| p.image_id == img.id && visible(p, old))) {
+                    continue;
+                }
                 out.extend_from_slice(&img.raw_transmit);
             }
         }
@@ -1709,10 +1763,14 @@ impl GraphicsStore {
             }
         }
         // 3. Emit all active direct placements at their current (row, col).
-        for p in &self.placements {
-            let _ = write!(ByteWriter(out), "\x1b[{};{}H", p.row + 1, p.col + 1);
+        for p in self.placements.iter().filter(|p| visible(p, offset)) {
+            let row = p.row + offset as i32;
+            let _ = write!(ByteWriter(out), "\x1b[{};{}H", row.max(0) + 1, p.col + 1);
             match p.protocol {
-                GraphicProtocol::Kitty => out.extend_from_slice(&p.raw_place),
+                GraphicProtocol::Kitty => {
+                    let Some(img) = self.images.get(&p.image_id) else { continue };
+                    p.emit_kitty(img, row, rows as i32, out);
+                }
                 GraphicProtocol::Sixel | GraphicProtocol::ITerm2 => {
                     if let Some(img) = self.images.get(&p.image_id) {
                         out.extend_from_slice(&img.raw_transmit);
@@ -1730,13 +1788,15 @@ impl GraphicsStore {
     }
 
     pub fn save_placements(placements: &[ImagePlacement], w: &mut Writer) {
-        w.u16(placements.len().min(MAX_PLACEMENTS) as u16);
-        for p in placements.iter().take(MAX_PLACEMENTS) {
+        // Handoff v6 stores only live (unsigned) screen coordinates.
+        let live = placements.iter().filter(|p| p.row >= 0).take(MAX_PLACEMENTS);
+        w.u16(live.clone().count() as u16);
+        for p in live {
             w.u64(p.seq_id)
                 .u8(p.protocol as u8)
                 .u32(p.image_id)
                 .u32(p.placement_id)
-                .u16(p.row.min(u16::MAX as usize) as u16)
+                .u16(p.row.min(i32::from(u16::MAX)) as u16)
                 .u16(p.col.min(u16::MAX as usize) as u16)
                 .u16(p.cols)
                 .u16(p.rows)
@@ -1761,7 +1821,7 @@ impl GraphicsStore {
             };
             let image_id = r.u32()?;
             let placement_id = r.u32()?;
-            let row = usize::from(r.u16()?);
+            let row = i32::from(r.u16()?);
             let col = usize::from(r.u16()?);
             let cols = r.u16()?;
             let rows = r.u16()?;

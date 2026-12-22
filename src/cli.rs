@@ -1334,6 +1334,27 @@ fn eol(tty: bool) -> &'static str {
     }
 }
 
+// Keep portable terminfo, but let image-aware programs select a protocol
+// that both the outer terminal and rsh understand.
+fn screen_env(env: &mut Vec<String>, multiplexed: bool) {
+    let get = |key| env.iter().find_map(|s| s.strip_prefix(key)).unwrap_or("");
+    let program = get("TERM_PROGRAM=");
+    let term = get("TERM=");
+    let name = if multiplexed || term == "dumb" {
+        "rsh"
+    } else {
+        match program.to_ascii_lowercase().as_str() {
+            "ghostty" | "kitty" | "wezterm" | "iterm.app" => program,
+            "" if term == "xterm-kitty" => "kitty",
+            "" if term == "xterm-ghostty" => "ghostty",
+            _ => "rsh",
+        }
+    };
+    let program = format!("TERM_PROGRAM={name}");
+    env.retain(|v| !v.starts_with("TERM=") && !v.starts_with("TERM_PROGRAM="));
+    env.extend(["TERM=xterm-256color".into(), program]);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attach(
     host: &str,
@@ -1399,10 +1420,7 @@ fn attach(
         let mut hello = net::new_hello_forwarding(&host, action.clone(), size, &run, &remote);
         if tty && tmux.is_none() {
             hello.features |= crate::proto::FEATURE_SCROLL;
-            // Programs talk to rsh's cell-based terminal, not directly to
-            // the outer emulator and its graphics-specific capabilities.
-            hello.env.retain(|value| !value.starts_with("TERM=") && !value.starts_with("TERM_PROGRAM="));
-            hello.env.extend(["TERM=xterm-256color".into(), "TERM_PROGRAM=rsh".into()]);
+            screen_env(&mut hello.env, std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some());
         }
         if tty {
             hello.features |= crate::proto::FEATURE_SCREENS;
@@ -2273,6 +2291,23 @@ fn bootstrap_launch_agent(plist: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn image_capable_screen_env() {
+        for (term, program, mux, expected) in [
+            ("xterm-ghostty", "ghostty", false, "ghostty"),
+            ("xterm-kitty", "", false, "kitty"),
+            ("xterm-256color", "iTerm.app", false, "iTerm.app"),
+            ("xterm-256color", "WezTerm", false, "WezTerm"),
+            ("xterm-ghostty", "vscode", false, "rsh"),
+            ("dumb", "ghostty", false, "rsh"),
+            ("screen", "ghostty", true, "rsh"),
+        ] {
+            let mut env = vec![format!("TERM={term}"), format!("TERM_PROGRAM={program}"), "LANG=C".into()];
+            screen_env(&mut env, mux);
+            assert_eq!(env, ["LANG=C", "TERM=xterm-256color", &format!("TERM_PROGRAM={expected}")]);
+        }
+    }
 
     fn setup(name: &str) -> (Server, PathBuf, PathBuf) {
         let server = Server::spawn();
