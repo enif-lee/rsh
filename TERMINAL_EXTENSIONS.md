@@ -14,6 +14,20 @@ never leaks into the local terminal.
 - **Inline graphics**: bounded per-session LRU store (32 MiB) for **Kitty Graphics** (`APC \x1b_G...`, chunked transfers, queries `a=q`, direct placements, deletions, `U=1` Unicode Placeholders, and silent `q=2` restore), **Sixel** (`DCS ... q`, preserving `;4` in `DA1` when the host terminal advertises it), and **iTerm2** (`OSC 1337;File=...`) with cell-size tracking (`CSI 16t`), scroll shifting, overwrite invalidation, reattach restore, and detach cleanup.
 - **Split-pane hardware scrolling & `--tmux --inspect`**: probes local `DECLRMM` (`CSI ? 69 $ p`) support to accelerate vertical split-pane scrolling via `DECSLRM` on the client output path, and supports passthrough `Viewport` inspect mode (`--tmux --inspect` / `~i`) without hijacking tmux mouse or copy-mode.
 
+### Inline images in ordinary sessions
+
+New interactive shells keep `TERM=xterm-256color` and pass through a recognized
+`TERM_PROGRAM` (Ghostty, Kitty, WezTerm or iTerm.app) so applications can select
+their image protocol. With no program name, `xterm-ghostty` and `xterm-kitty`
+also identify the terminal. Unknown terminals, dumb terminals and local
+tmux/screen wrappers use `TERM_PROGRAM=rsh`. Reattaching keeps the existing
+shell environment.
+
+Direct Kitty images follow the text into primary screen history within the
+existing image cache limits. PNG placements are cropped at the viewport edges.
+The v6 server handoff retains live placements only. An image already in
+scrollback can disappear during a server upgrade.
+
 ## Remote shell comparison (rsh vs. OpenSSH, Eternal Terminal, mosh)
 
 Raw byte-stream transports (OpenSSH, Eternal Terminal) pass escape sequences

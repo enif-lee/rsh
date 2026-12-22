@@ -2465,6 +2465,7 @@ impl Terminal {
         full_marks: bool,
         full_sized: bool,
         restore_graphics: bool,
+        previous_offset: Option<usize>,
         out: &mut Vec<u8>,
     ) {
         self.extra.side_state.emit_diff(prev_side, out);
@@ -2476,9 +2477,14 @@ impl Terminal {
             out,
         );
         self.extra.sized_text.emit_anchored(emitted_sized, full_sized, out);
-        if restore_graphics {
+        let offset = self.display_offset();
+        if restore_graphics || self.extra.graphics.moved || (offset > 0 && self.extra.graphics.has_pending()) {
+            let reuse = previous_offset.filter(|_| !self.extra.graphics.has_pending());
             self.extra.graphics.drain_pending_effects_only(out);
-            self.extra.graphics.emit_restore(out);
+            if self.extra.graphics.kitty_used() {
+                out.extend_from_slice(b"\x1b_Ga=d,d=a,q=2\x1b\\");
+            }
+            self.extra.graphics.emit_restore(offset, usize::from(self.size.1), reuse, out);
         } else {
             self.extra.graphics.drain_pending(out);
         }
@@ -2877,9 +2883,11 @@ impl Terminal {
             true,
             &mut ext_bytes,
         );
-        out.push_str(&String::from_utf8_lossy(&ext_bytes));
-        out.push_str("\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?25l\x1b]2;\x07\x1b[?2026l");
-        out.into_bytes()
+        let mut bytes = out.into_bytes();
+        bytes.extend_from_slice(&ext_bytes);
+        self.extra.graphics.emit_restore(self.display_offset(), usize::from(self.size.1), None, &mut bytes);
+        bytes.extend_from_slice(b"\x1b[r\x1b[?6l\x1b[?7l\x1b[4l\x1b[?25l\x1b]2;\x07\x1b[?2026l");
+        bytes
     }
 
     pub(crate) fn display_modes_key(&self, pixel_mouse: bool, server_scroll: bool) -> DisplayModesKey {
@@ -3160,7 +3168,7 @@ impl Terminal {
             self.extra
                 .sized_text
                 .emit_anchored(&mut dummy_sized, true, &mut out_bytes);
-            self.extra.graphics.emit_restore(&mut out_bytes);
+            self.extra.graphics.emit_restore(0, rows, None, &mut out_bytes);
         }
         let mut tail = String::new();
         let (top, bottom) = self.extra.region;
@@ -5941,7 +5949,7 @@ impl<'a, const HAS_EXT: bool> Tracked<'a, HAS_EXT> {
         let (top, bottom) = self.extra.region;
         if row + 1 == bottom {
             self.extra.prompt_marks.on_scroll_up(top, bottom, 1, !alt);
-            self.extra.graphics.on_scroll_up(top, bottom, 1);
+            self.extra.graphics.on_scroll_up(top, bottom, 1, !alt);
             self.extra.sized_text.on_scroll_up(top, bottom, 1);
             self.refresh_ext_flags();
         }
@@ -6185,7 +6193,7 @@ impl<const HAS_EXT: bool> Handler for Tracked<'_, HAS_EXT> {
             let (top, bottom) = self.extra.region;
             if row >= top && row < bottom {
                 self.extra.prompt_marks.on_scroll_up(row, bottom, count, false);
-                self.extra.graphics.on_scroll_up(row, bottom, count);
+                self.extra.graphics.on_scroll_up(row, bottom, count, false);
                 self.extra.sized_text.on_scroll_up(row, bottom, count);
                 self.refresh_ext_flags();
             }
@@ -6281,6 +6289,7 @@ impl<const HAS_EXT: bool> Handler for Tracked<'_, HAS_EXT> {
                 ClearMode::Saved if !alt => {
                     self.extra.history_cleared = true;
                     self.extra.prompt_marks.on_clear_history();
+                    self.extra.graphics.placements.retain(|p| p.row >= 0);
                 }
                 _ => {}
             }
@@ -6321,7 +6330,7 @@ impl<const HAS_EXT: bool> Handler for Tracked<'_, HAS_EXT> {
             let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
             let (top, bottom) = self.extra.region;
             self.extra.prompt_marks.on_scroll_up(top, bottom, count, !alt);
-            self.extra.graphics.on_scroll_up(top, bottom, count);
+            self.extra.graphics.on_scroll_up(top, bottom, count, !alt);
             self.extra.sized_text.on_scroll_up(top, bottom, count);
             self.refresh_ext_flags();
         }

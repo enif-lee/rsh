@@ -660,3 +660,22 @@ fn reviewer_regression_notifications_mux_abort_apc_bel_and_iterm_bounds() {
     assert!(!t.screen_line(0).contains("MUST_NOT_APPEAR"));
     assert!(t.screen_line(1).starts_with("AFTER_APC"));
 }
+
+#[test]
+fn kitty_history_clips_the_requested_source_and_restores_the_anchor() {
+    let mut t = Terminal::with_size(40, 8);
+    let png = sample_png_base64(64, 100);
+    t.feed(format!("\x1b_Ga=t,f=100,i=7;{png}\x1b\\").as_bytes());
+    t.feed(b"\x1b_Ga=p,i=7,c=4,r=4,y=10,h=80;\x1b\\");
+    t.feed(b"\x1b[2S");
+    let live = String::from_utf8(t.render(0)).unwrap();
+    assert!(live.contains("\x1b[1;1H\x1b_Ga=p,i=7,c=4,q=2,C=1,y=50,h=40,r=2\x1b\\"), "{live:?}");
+    t.feed(b"\x1b[6S");
+    assert!(!String::from_utf8(t.render(0)).unwrap().contains("a=p,i=7"));
+    t.scroll_display(8);
+    let past = String::from_utf8(t.render_view()).unwrap();
+    assert!(past.contains("\x1b[1;1H\x1b_Ga=p,i=7,c=4,r=4,y=10,h=80,q=2,C=1\x1b\\"), "{past:?}");
+    t.scroll_display(-8);
+    t.feed(b"\x1b[3J");
+    assert!(t.graphics().placements.is_empty());
+}

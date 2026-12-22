@@ -804,6 +804,7 @@ impl Viewport {
             full_restore,
             full_restore,
             full_restore,
+            None,
             &mut ext,
         );
         if !ext.is_empty() {
