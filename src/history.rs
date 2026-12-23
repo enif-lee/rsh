@@ -18,20 +18,44 @@ fn key(target: &Target) -> Option<String> {
 
 impl History {
     pub fn path(auth: &Path) -> PathBuf {
-        auth.with_extension("recent")
+        crate::net::sibling(auth, ".recent")
     }
 
     pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = std::fs::read(path) else {
-            return Self::default();
-        };
-        let mut r = Reader::new(&bytes);
-        let mut entries = BTreeMap::new();
-        while let Some(key) = r.str() {
-            let Some(time) = r.u64() else { break };
-            entries.insert(key, time);
+        Self::read(path).unwrap_or_default()
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => Self::decode(&bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Older clients replaced the extension. Read the legacy file
+                // only when it isn't the auth file, and never write to it.
+                if path.extension().is_some_and(|ext| ext == "recent") {
+                    let auth = path.with_extension("");
+                    let old = auth.with_extension("recent");
+                    if old != auth && old != path {
+                        if let Ok(bytes) = std::fs::read(old) {
+                            return Ok(Self::decode(&bytes).unwrap_or_default());
+                        }
+                    }
+                }
+                Ok(Self::default())
+            }
+            Err(e) => Err(e),
         }
-        Self(entries)
+    }
+
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let mut r = Reader::new(bytes);
+        let mut entries = BTreeMap::new();
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "not a recent session file");
+        while !r.is_empty() {
+            let key = r.str().ok_or_else(invalid)?;
+            if !matches!(key.split('\n').nth(1), Some("rsh" | "tmux")) { return Err(invalid()); }
+            entries.insert(key, r.u64().ok_or_else(invalid)?);
+        }
+        Ok(Self(entries))
     }
 
     pub fn get(&self, target: &Target) -> u64 {
@@ -40,11 +64,9 @@ impl History {
 
     pub fn record(path: &Path, target: &Target) -> io::Result<()> {
         let Some(key) = key(target) else { return Ok(()) };
-        if let Some(parent) = path.parent() {
-            crate::net::private_dir(parent)?;
-        }
-        let _lock = crate::net::lock_file(&path.with_extension("recent.lock"))?;
-        let mut history = Self::load(path);
+        crate::net::prepare_parent(path)?;
+        let _lock = crate::net::lock_file(&crate::net::sibling(path, ".lock"))?;
+        let mut history = Self::read(path)?;
         history.0.insert(key, crate::server::now_ms());
         const MAX_ENTRIES: usize = 512;
         if history.0.len() > MAX_ENTRIES {

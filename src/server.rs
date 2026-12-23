@@ -1013,6 +1013,8 @@ fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
     })
 }
 
+mod sessions;
+
 impl State {
     fn next_timeout(&self, now: Instant) -> Duration {
         let mut wait = Duration::from_millis(if self.tmux.asking.is_some() || !self.tmux_renames.is_empty() { 10 } else { 200 });
@@ -1407,19 +1409,11 @@ impl State {
         };
         let live = |s: &Session| s.host == hello.host && s.ended_at.is_none();
         if let Action::Kill(target) = &hello.action {
-            let mut killed = Vec::new();
-            for session in self.sessions.values_mut() {
-                let matches = session.id.to_string() == *target || session.label == *target;
-                if matches && session.host == hello.host {
-                    if let Some(pty) = &session.pty {
-                        pty.hangup();
-                        session.hung_up_at.get_or_insert(now);
-                    }
-                    killed.push(session.id);
-                }
-            }
             let mut done = refuse(String::new());
-            done.killed = killed;
+            match self.kill_one(&hello.host, target, now) {
+                Ok(ids) => done.killed = ids,
+                Err(reason) => done.denied = reason,
+            }
             return done;
         }
         if let Action::Rename { target, name, tmux } = &hello.action {
@@ -1560,52 +1554,6 @@ impl State {
             killed: Vec::new(),
             denied: String::new(),
         }
-    }
-
-    fn create(&mut self, hello: &Hello, label: &str, cols: u16, rows: u16, now: Instant) -> io::Result<u64> {
-        const MAX_SESSIONS: usize = 4096;
-        if self.sessions.len() >= MAX_SESSIONS {
-            return Err(io::Error::other("too many sessions"));
-        }
-        // Short enough to type after `rsh kill`; packets are authenticated
-        // by their keys, so the id need not be secret.
-        let mut id = 100_000 + random_u64() % 900_000;
-        while self.sessions.contains_key(&id) {
-            id = 100_000 + random_u64() % 900_000;
-        }
-        let pty = Pty::spawn(&SpawnOptions {
-            session_id: id,
-            cols,
-            rows,
-            env: &hello.env,
-            command: &hello.command,
-        })?;
-        let pid = pty.pid();
-        self.sessions.insert(
-            id,
-            Session {
-                id,
-                host: hello.host.clone(),
-                label: label.to_string(),
-                command: hello.command.join(" "),
-                created: SystemTime::now(),
-                pty: Some(pty),
-                pid,
-                closed_at: None,
-                hung_up_at: None,
-                exit_code: None,
-                ended_at: None,
-                term: Terminal::with_history(cols, rows, self.history_limit),
-                tail: Vec::new(),
-                pty_in: VecDeque::new(),
-                attach: None,
-                last_active: now,
-                last_client: now,
-                output_seen: now,
-                trimmed: false,
-            },
-        );
-        Ok(id)
     }
 
     /// Answers a LIST now, or None when it asked for tmux sessions and they

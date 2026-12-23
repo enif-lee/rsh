@@ -679,3 +679,25 @@ fn kitty_history_clips_the_requested_source_and_restores_the_anchor() {
     t.feed(b"\x1b[3J");
     assert!(t.graphics().placements.is_empty());
 }
+
+#[test]
+fn height_changes_move_anchors_with_the_grid_even_under_alt_screen() {
+    for alternate in [false, true] {
+        let mut t = Terminal::with_size(40, 10);
+        t.feed(b"\x1b[6;1Hlabel\x1b]133;A\x07\x1b[6;10H\x1b_Ga=T,f=100,i=1,c=3,r=1,C=1;AAAA\x1b\\");
+        t.feed(b"\x1b[6;20H\x1b]66;s=2;Hi\x1b\\\x1b[10;1H");
+        for (height, row) in [(7, 2), (10, 5), (13, 5)] {
+            if alternate { t.feed(b"\x1b[?1049h\x1b[=5u\x1b[2;1Halternate"); }
+            t.resize(40, height);
+            if alternate {
+                assert!(t.screen_line(1).contains("alternate"));
+                assert_eq!(t.kitty_flags(), 5);
+                t.feed(b"\x1b[?1049l");
+            }
+            assert!(t.screen_line(row).contains("label"));
+            assert_eq!(t.graphics().placements[0].row, row as i32);
+            assert_eq!(t.prompt_marks().visible[0].row, row);
+            assert_eq!(t.sized_text().spans[0].row, row);
+        }
+    }
+}

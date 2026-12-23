@@ -1169,3 +1169,30 @@ fn a_tmux_rename_refreshes_the_list_behind_a_new_editor() {
         assert_eq!(worker.join().unwrap(), Outcome::Left, "Enter on the current row cannot switch to the old tmux name");
     }
 }
+
+#[test]
+fn ambiguous_kill_never_hangs_up_a_session() {
+    let server = server();
+    let mut mux = HostMux::new();
+    let open = |mux: &mut HostMux, name| attach(server.addr(), mux, Action::Named(name), &["sleep 30"]);
+    let a = open(&mut mux, "work".into());
+    let b = open(&mut mux, "work".into());
+    let c = open(&mut mux, a.session.to_string());
+    for target in ["work".to_owned(), a.session.to_string()] {
+        let err = net::kill_sessions(server.addr(), &key(), HOST, &target).unwrap_err();
+        assert!(err.to_string().contains("ambiguous session"));
+    }
+    let live = net::list_sessions(server.addr(), &key()).unwrap();
+    assert_eq!(live.iter().filter(|s| s.alive).count(), 3);
+    for id in [b.session, c.session] {
+        assert_eq!(net::kill_sessions(server.addr(), &key(), HOST, &id.to_string()).unwrap(), [id]);
+    }
+}
+
+#[test]
+fn picker_with_a_short_budget_still_falls_back_to_tcp() {
+    let server = server();
+    server.set_drop_udp(true);
+    let list = net::list(server.addr(), &key(), Duration::from_millis(950), true).unwrap();
+    assert!(list.sessions.is_empty());
+}

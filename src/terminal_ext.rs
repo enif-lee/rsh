@@ -599,6 +599,20 @@ impl PromptMarks {
         self.visible.retain(|m| m.row != row);
     }
 
+    pub(crate) fn pull_history(&mut self, lines: usize) {
+        for mark in &mut self.visible {
+            mark.row += lines;
+        }
+        self.history_lines = self.history_lines.saturating_sub(lines as u64);
+        while self.history.back().is_some_and(|(line, _)| *line >= self.history_lines) {
+            let (line, mut mark) = self.history.pop_back().unwrap();
+            mark.row = (line - self.history_lines) as usize;
+            self.visible.push(mark);
+        }
+        self.visible.sort_by_key(|m| m.seq_id);
+        self.visible.drain(..self.visible.len().saturating_sub(MAX_PROMPT_MARKS));
+    }
+
     pub fn on_resize(&mut self, rows: usize, cols: usize) {
         self.visible.retain_mut(|m| {
             if m.row >= rows {
