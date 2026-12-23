@@ -1281,6 +1281,8 @@ pub(crate) struct DisplayModesKey {
     inband_resize_2048: bool,
 }
 
+mod resize;
+
 impl Terminal {
     pub fn new() -> Self {
         Self::with_size(80, 24)
@@ -1336,25 +1338,6 @@ impl Terminal {
 
     pub fn size(&self) -> (u16, u16) {
         self.size
-    }
-
-    pub fn resize(&mut self, cols: u16, rows: u16) {
-        let (cols, rows) = (cols.max(1), rows.max(1));
-        if (cols, rows) == self.size {
-            return;
-        }
-        self.size = (cols, rows);
-        self.term.get_mut().resize(TermSize::new(usize::from(cols.max(2)), usize::from(rows)));
-        self.hash_cache.get_mut().invalidate();
-        self.view_window.get_mut().invalidate();
-        if self.kept.get_mut().is_empty() {
-            self.kept.get_mut().cols = cols;
-        }
-        self.extra.region = (0, usize::from(rows));
-        self.extra.kept_alt = None;
-        self.extra.prompt_marks.on_resize(usize::from(rows), usize::from(cols));
-        self.extra.graphics.on_resize(usize::from(rows), usize::from(cols));
-        self.extra.sized_text.on_resize(usize::from(rows), usize::from(cols));
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {

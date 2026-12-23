@@ -1089,3 +1089,73 @@ fn prop_codecs_and_zstream_roundtrip() {
     }
     assert_eq!(out, expected);
 }
+
+#[test]
+fn parallel_onboarding_and_custom_history_keep_every_host_and_parent_permissions() {
+    use rsh::client::Target;
+    use rsh::history::History;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("rsh-custom-auth-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = dir.join("known.recent");
+    std::thread::scope(|scope| {
+        for i in 0..12 {
+            let path = &path;
+            scope.spawn(move || {
+                AuthStore::save_host(path, &format!("host-{i}"), format!("test-{i}"), Some(2200 + i)).unwrap();
+            });
+        }
+    });
+    let history = History::path(&path);
+    assert_eq!(history, dir.join("known.recent.recent"));
+    History::record(&history, &Target::Rsh("host-0".into(), 1)).unwrap();
+    let store = AuthStore::load(&path).unwrap();
+    assert_eq!(store.hosts().len(), 12);
+    for i in 0..12 {
+        assert_eq!(store.port(&format!("host-{i}")), Some(2200 + i));
+    }
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recent_history_migrates_without_overwriting_other_files() {
+    use rsh::{client::Target, history::History};
+    let dir = std::env::temp_dir().join(format!("rsh-recent-{}", std::process::id()));
+    let old = dir.join("known.recent");
+    let new = History::path(&dir.join("known.prod"));
+    let target = Target::Rsh("example".into(), 77);
+    History::record(&old, &target).unwrap();
+    let before = std::fs::read(&old).unwrap();
+    History::record(&new, &Target::Rsh("example".into(), 78)).unwrap();
+    assert!(History::load(&new).get(&target) > 0);
+    assert_eq!(std::fs::read(&old).unwrap(), before);
+    std::fs::write(&old, b"host fixture\n").unwrap();
+    assert!(History::record(&old, &target).is_err());
+    assert_eq!(std::fs::read(&old).unwrap(), b"host fixture\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bare_relative_auth_and_history_paths_work() {
+    // Run in an isolated directory without changing cwd for concurrent tests.
+    if std::env::var_os("RSH_TEST_BARE_AUTH_CHILD").is_some() {
+        let auth = Path::new("known");
+        AuthStore::save_host(auth, "host", "fixture".into(), None).unwrap();
+        rsh::history::History::record(Path::new("known.recent"), &rsh::client::Target::Rsh("host".into(), 1)).unwrap();
+        assert_eq!(AuthStore::load(auth).unwrap().hosts(), ["host"]);
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("rsh-bare-auth-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(&dir)
+        .env("RSH_TEST_BARE_AUTH_CHILD", "1")
+        .args(["--exact", "bare_relative_auth_and_history_paths_work"])
+        .status().unwrap();
+    assert!(status.success());
+    assert!(dir.join("known.recent").is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}

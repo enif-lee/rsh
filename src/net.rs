@@ -98,6 +98,25 @@ impl AuthStore {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        let _lock = store_lock(path)?;
+        self.write(path)
+    }
+
+    /// SSH setup can finish after another client has already saved its host.
+    /// Lock only the read/modify/write step, never the SSH connection.
+    pub fn save_host(path: &Path, host: &str, token: String, port: Option<u16>) -> io::Result<Self> {
+        let _lock = store_lock(path)?;
+        let mut current = match Self::load(path) {
+            Ok(store) => store,
+            Err(err) if err.kind() == ErrorKind::NotFound => Self::new(),
+            Err(err) => return Err(err),
+        };
+        current.insert_with_port(host, token, port);
+        current.write(path)?;
+        Ok(current)
+    }
+
+    fn write(&self, path: &Path) -> io::Result<()> {
         let mut text = String::new();
         for (host, (token, port)) in &self.tokens {
             text.push_str(host);
@@ -108,12 +127,30 @@ impl AuthStore {
             }
             text.push('\n');
         }
-        if let Some(parent) = path.parent() {
-            private_dir(parent)?;
-        }
-        let _lock = lock_file(&path.with_extension("lock"))?;
         write_atomic(path, text.as_bytes())
     }
+}
+
+/// Only the managed directory belongs to rsh. A custom file may live
+/// in a shared project directory, or directly in the working directory.
+pub(crate) fn prepare_parent(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) else { return Ok(()) };
+    if std::env::var_os("HOME").is_some_and(|home| dir == Path::new(&home).join(".rsh")) {
+        return private_dir(dir);
+    }
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+pub(crate) fn sibling(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn store_lock(path: &Path) -> io::Result<std::fs::File> {
+    prepare_parent(path)?;
+    lock_file(&sibling(path, ".lock"))
 }
 
 /// Acquires an exclusive advisory `flock` on `lock_path` (mode 0600), retrying
@@ -428,9 +465,7 @@ fn request_or_tcp(
     accept: &[u8],
     wait: Duration,
 ) -> io::Result<(Packet, [u8; 24])> {
-    // A short wait is a poll (a server starting up): no TCP for it, or one
-    // lost or early datagram would put the process on TCP for good.
-    if wire.is_tcp() || wait < Duration::from_secs(1) {
+    if wire.is_tcp() {
         return request(wire, key, kind, id, payload, accept, wait);
     }
     let bytes = proto::seal(key, Dir::ToServer, kind, id, payload);
@@ -708,7 +743,11 @@ pub fn list(peer: SocketAddr, key: &Key, wait: Duration, tmux: bool) -> io::Resu
         payload.u8(proto::LIST_TMUX);
     }
     let payload = payload.finish();
-    let (packet, nonce) = request_or_tcp(&mut wire, key, KIND_LIST, key.id(), &payload, &[KIND_LIST_REPLY, KIND_DENIED], wait)?;
+    // Short plain polls during startup must not pin the host to TCP.
+    // Picker requests include tmux and still need fallback when sharing
+    // the list deadline with other hosts.
+    let send = if !tmux && wait < Duration::from_secs(1) { request } else { request_or_tcp };
+    let (packet, nonce) = send(&mut wire, key, KIND_LIST, key.id(), &payload, &[KIND_LIST_REPLY, KIND_DENIED], wait)?;
     if packet.kind == KIND_DENIED {
         let (echo, reason) = proto::decode_denied(&packet.payload).ok_or_else(|| bad("bad denial"))?;
         if echo != nonce {
@@ -723,8 +762,8 @@ pub fn list(peer: SocketAddr, key: &Key, wait: Duration, tmux: bool) -> io::Resu
     Ok(listing)
 }
 
-/// Hangs up sessions of `host` whose id or name is `target`; returns their
-/// ids. Goes through the full handshake, so a recorded request cannot be
+/// Hangs up a unique session by ID or name on updated servers.
+/// Goes through the full handshake, so a recorded request cannot be
 /// replayed to end sessions.
 pub fn kill_sessions(peer: SocketAddr, key: &Key, host: &str, target: &str) -> io::Result<Vec<u64>> {
     let sock = bind_for(peer)?;

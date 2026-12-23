@@ -910,3 +910,52 @@ fn in_session_new_shell_uses_the_selected_host() {
     assert!(list.text().contains("rsh remote-1"));
     assert!(!list.text().contains("rsh before"));
 }
+
+#[test]
+fn stale_switch_returns_to_the_exact_session() {
+    let server = Server::spawn();
+    let host = "fixture.example";
+    server.allow(host, "token");
+    let dir = Temp::new("switch-stale");
+    let auth = dir.0.join("known");
+    let mut store = AuthStore::new();
+    store.insert(host, "token");
+    store.save(&auth).unwrap();
+    let key = Key::from_token("token");
+    let socket = net::bind_for(server.addr()).unwrap();
+    let hello = net::new_hello(host, Action::Named("vanishing".into()), (80, 24), &[]);
+    let HelloReply::Ready(done) = net::hello(&socket, server.addr(), &key, &hello).unwrap() else { panic!("denied") };
+    let detach = rsh::proto::ClientStream {
+        scroll: None, flags: rsh::proto::FLAG_DETACH, cols: 80, rows: 24,
+        out_gen: 0, out_ack: 0, in_offset: 0, feedback: &[], data: &[],
+    };
+    let bytes = rsh::proto::seal(&done.key, rsh::crypto::Dir::ToServer, rsh::proto::KIND_STREAM, done.attach, &detach.encode());
+    socket.send_to(&bytes, server.addr()).unwrap();
+    let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = local.local_addr().unwrap();
+    drop(local);
+    let spec = format!("{}:127.0.0.1:9999", address.port());
+    let mut menu = Menu::start(
+        &["-L", &spec, "--auth", auth.to_str().unwrap(), "--peer", &server.addr().to_string(), host, "previous"],
+        &dir.0, false, "xterm-256color",
+    );
+    menu.wait("previous:fixture.example");
+    let previous = server.session_ids().into_iter().find(|id| *id != done.attached.session).unwrap();
+    menu.send(b"~l");
+    menu.wait("vanishing");
+    menu.send(b"/vanishing");
+    menu.wait("filter: vanishing");
+    net::kill_sessions(server.addr(), &key, host, "vanishing").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.session_ids().contains(&done.attached.session) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    menu.send(b"\r");
+    menu.wait_gone("filter: vanishing");
+    menu.wait("previous:fixture.example");
+    menu.send(b"echo restored-$((6*7))\r");
+    menu.wait("restored-42");
+    assert_eq!(server.session_ids(), vec![previous]);
+    std::net::TcpStream::connect(address).expect("local forward restored");
+}

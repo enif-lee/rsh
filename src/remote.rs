@@ -118,6 +118,48 @@ fn split_ssh_command(cmd: &str) -> io::Result<(String, Vec<String>)> {
     Ok((prog, iter.collect()))
 }
 
+fn read_until(pipe: &mut std::process::ChildStdout, bytes: &mut Vec<u8>, deadline: std::time::Instant) -> io::Result<()> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let mut buf = [0; 4096];
+    loop {
+        let ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis();
+        if ms == 0 { return Err(io::ErrorKind::TimedOut.into()); }
+        if unsafe { libc::poll(&mut fd, 1, ms as i32) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted { continue; }
+            return Err(err);
+        }
+        if fd.revents == 0 { continue; }
+        let n = pipe.read(&mut buf)?;
+        if n == 0 { return Ok(()); }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn wait_until(child: &mut std::process::Child, deadline: std::time::Instant) -> bool {
+    // A normal ssh -G closes stdout just before exit. Avoid adding a
+    // millisecond to every lookup, but back off if a wrapper keeps running.
+    let mut delay = std::time::Duration::from_micros(20);
+    let brief = std::time::Instant::now() + std::time::Duration::from_micros(100);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Err(_) => return false,
+            Ok(None) => {}
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() { return false; }
+        if std::time::Instant::now() < brief {
+            std::thread::yield_now();
+            continue;
+        }
+        std::thread::sleep(delay.min(remaining));
+        delay = (delay * 2).min(std::time::Duration::from_millis(10));
+    }
+}
+
 impl Ssh {
     /// `command` is the ssh to run, with any options (`--ssh`). Connections
     /// share one master, when a private socket directory exists, so a
@@ -155,18 +197,33 @@ impl Ssh {
     }
 
     pub fn hostname(&self) -> Option<String> {
-        let (prog, extra) = split_ssh_command(&self.command).ok()?;
-        let out = Command::new(prog)
-            .args(extra)
-            .args(["-G", "--", &self.host])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout)
+        self.hostname_until(None).ok().flatten()
+    }
+
+    pub(crate) fn hostname_until(&self, deadline: Option<std::time::Instant>) -> Result<Option<String>, String> {
+        let Ok((prog, extra)) = split_ssh_command(&self.command) else { return Ok(None) };
+        let mut command = Command::new(prog);
+        command.args(extra).args(["-G", "--", &self.host]).stdin(Stdio::null()).stderr(Stdio::null());
+        let output = if let Some(deadline) = deadline {
+            use std::os::unix::process::CommandExt;
+            let Ok(mut child) = command.process_group(0).stdout(Stdio::piped()).spawn() else { return Ok(None) };
+            let mut pipe = child.stdout.take().expect("piped stdout");
+            let mut bytes = Vec::new();
+            if read_until(&mut pipe, &mut bytes, deadline).is_err() || !wait_until(&mut child, deadline) {
+                // Include subprocesses of a custom SSH wrapper that still hold the pipe.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+                let _ = child.wait();
+                return Err("ssh -G timed out".into());
+            }
+            bytes
+        } else {
+            let Ok(out) = command.output() else { return Ok(None) };
+            out.stdout
+        };
+        Ok(String::from_utf8_lossy(&output)
             .lines()
             .find_map(|line| line.strip_prefix("hostname ").map(|h| h.trim().to_string()))
-            .filter(|h| !h.is_empty())
+            .filter(|h| !h.is_empty()))
     }
 
     /// Runs `script` with the host's `sh`, feeding `input` on stdin. The

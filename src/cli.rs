@@ -325,7 +325,7 @@ enum CliCommand {
     /// End a session
     Kill {
         host: String,
-        /// Session id or name
+        /// Unique session id or name. Ambiguous matches leave every session running.
         target: String,
     },
     /// Run the UDP server in the foreground
@@ -629,14 +629,17 @@ fn peer_for(host: &str, store: &AuthStore, opts: &Options) -> Result<SocketAddr,
 }
 
 fn peer_of(host: &str, store: &AuthStore, ssh: &str, peer: Option<&str>) -> Result<SocketAddr, String> {
+    resolve_host(host, store.port(host).unwrap_or(DEFAULT_PORT), ssh, peer, None)
+}
+
+fn resolve_host(host: &str, port: u16, ssh: &str, peer: Option<&str>, deadline: Option<Instant>) -> Result<SocketAddr, String> {
     if let Some(peer) = peer {
         return resolve_peer(peer);
     }
-    let port = store.port(host).unwrap_or(DEFAULT_PORT);
     // The same address ssh reaches, so a `Host` alias with a `HostName`
     // in ~/.ssh/config works for the UDP session too.
     let name = crate::remote::Ssh::new(ssh, host, None)
-        .hostname()
+        .hostname_until(deadline)?
         .unwrap_or_else(|| ssh_host(host).to_string());
     let addr = if name.contains(':') && !name.starts_with('[') {
         format!("[{name}]:{port}")
@@ -1025,9 +1028,7 @@ struct BootstrapLock(PathBuf);
 impl BootstrapLock {
     fn take(auth: &Path) -> Result<Self, String> {
         let dir = auth.parent().unwrap_or(Path::new(".")).join(".bootstrap.lock");
-        if let Some(parent) = dir.parent() {
-            let _ = net::private_dir(parent);
-        }
+        net::prepare_parent(auth).map_err(|err| err.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match fs::create_dir(&dir) {
@@ -1167,106 +1168,16 @@ fn start_server(opts: &Options, bind: SocketAddr, key: &Key) -> Result<(), Strin
     Ok(())
 }
 
-/// Brings the host to this client's build over ssh and saves the token its
-/// server prints: installs or replaces rsh there when it is missing or
-/// another build, and starts or upgrades the server.
-fn onboard(host: &str, opts: &Options, store: &mut AuthStore, why: &str) -> Result<(), String> {
-    let mut err = io::stderr();
-    let ssh = crate::remote::Ssh::new(&opts.ssh, host, crate::remote::control_dir());
-    let bin = crate::remote::remote_bin(opts.server.as_deref());
-    let _ = writeln!(err, "rsh: {why}; setting up {host} over ssh");
-    let probe = crate::remote::probe(&ssh, &bin).map_err(|e| format!("{host}: {e}"))?;
-    let binary = crate::remote::plan(&probe, &home()).map_err(|e| format!("{host}: {e}"))?;
-    if let Some(binary) = &binary {
-        let what = match &probe.installed {
-            None => "installing".to_string(),
-            Some(old) => format!("replacing rsh {} {}", old.version, old.build.as_deref().unwrap_or("(old build)")),
-        };
-        let _ = writeln!(
-            err,
-            "rsh: {what} with rsh {} {} on {host} ({}, {} KiB)",
-            crate::version::VERSION,
-            crate::version::build(),
-            probe.platform,
-            binary.bytes.len() / 1024
-        );
-    }
-    let (port, token) =
-        crate::remote::install_and_bootstrap(&ssh, &bin, binary.as_ref()).map_err(|e| format!("{host}: {e}"))?;
-    store.insert_with_port(host, token, (port != DEFAULT_PORT).then_some(port));
-    store.save(&opts.auth).map_err(|err| err.to_string())
-}
-
-/// Whether onboarding could bring a server reporting `server` to this
-/// build without ssh telling us more: false when it names a platform for
-/// which no binary of this build is at hand, so connecting does not run
-/// ssh every time only to find that out again.
-fn can_update(server: &crate::version::Remote) -> bool {
-    match &server.platform {
-        Some(platform) => crate::remote::binary_for(platform, &home()).is_ok_and(|binary| binary.this_build),
-        None => true,
-    }
-}
+mod connection;
+mod listing;
 
 fn connect_host(host: &str, opts: &Options, keys: &mut Keys, stdout: &mut dyn Write, tty: bool) -> Result<i32, String> {
     // Before anything is done on the host: a setting meant to be off is not
     // found wrong only after onboarding.
     if opts.inspect && !tty { return Err("--inspect requires an interactive terminal".into()); }
     let config = crate::config::Config::load(&home().join(".rsh").join("config.yaml"))?;
-    let mut store = load_store(&opts.auth)?;
-    // With an explicit --peer the user manages the server; without one the
-    // host is set up and kept at this client's build over ssh, at most once
-    // per connect.
-    let managed = opts.peer.is_none();
-    let mut onboarded = false;
     let tmux_name = opts.name.as_deref().map(crate::tmux::clean_name).filter(|name| !name.is_empty());
-    if store.token(host).is_none() {
-        if !managed {
-            return Err("authentication required: no token for this host".to_string());
-        }
-        onboard(host, opts, &mut store, "no token for this host")?;
-        onboarded = true;
-    }
-    let (key, peer, listing) = loop {
-        let token = store.token(host).ok_or("authentication required")?.to_string();
-        let key = Key::from_token(&token);
-        let peer = peer_for(host, &store, opts)?;
-        // tmux sessions only to name a new one.
-        let tmux = opts.tmux && tmux_name.is_none();
-        match net::list(peer, &key, Duration::from_secs(3), tmux) {
-            Ok(listing) => {
-                let server = listing.server.clone();
-                let remote = crate::version::parse(&server);
-                let need = crate::version::need(remote.as_ref());
-                if managed && !onboarded && need != crate::version::Need::Nothing {
-                    if need == crate::version::Need::Update && remote.as_ref().is_some_and(|r| !can_update(r)) {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "rsh: {host} runs {server}; no {} binary of this build to update it with (scripts/dist.sh)",
-                            remote.and_then(|r| r.platform).unwrap_or_default()
-                        );
-                        break (key, peer, listing);
-                    }
-                    let why = format!("the server runs {server}");
-                    onboarded = true;
-                    match onboard(host, opts, &mut store, &why) {
-                        Ok(()) => continue,
-                        // A compatible server still works; say why it stays.
-                        Err(e) if need == crate::version::Need::Update => {
-                            let _ = writeln!(io::stderr(), "rsh: could not update {host}: {e}");
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                break (key, peer, listing);
-            }
-            Err(e) if e.kind() == ErrorKind::TimedOut && managed && !onboarded => {
-                onboarded = true;
-                onboard(host, opts, &mut store, "the server does not answer")?;
-            }
-            Err(e) => return Err(format!("{host}: {e}")),
-        }
-    };
+    let (key, peer, listing) = connection::prepare(host, opts, opts.tmux && tmux_name.is_none())?;
     // The session picked in `rsh ls` may be gone if updating the host could
     // not keep sessions; then it goes on as `rsh <host>` would.
     let sessions = listing.sessions;
@@ -1369,12 +1280,6 @@ fn attach(
 ) -> Result<i32, String> {
     let tty = raw.is_some();
     let nl = eol(tty);
-    let mut forwarder = Forwarder::new(true);
-    for spec in &opts.local_forwards {
-        if let Err(err) = forwarder.listen(spec) {
-            let _ = write!(io::stderr(), "rsh: local forward {}:{} -> {}: {err}{nl}", spec.bind, spec.port, spec.target);
-        }
-    }
     if tty {
         client::install_signal_handlers();
     }
@@ -1396,43 +1301,75 @@ fn attach(
         Action::Named(name) if opts.tmux => Some(name.clone()),
         _ => None,
     };
-    let mut forwarder = Some(forwarder);
+    let mut original = true;
     let mut first = true;
-    // The session left for another, should attaching that one fail.
-    let mut left: Option<String> = None;
-    let failed = |left: &Option<String>, err: String| match left {
-        Some(left) => format!("{err}; detached {left}"),
-        None => err,
-    };
+    let mut switching: Option<Target> = None;
     loop {
         let config = if first { config.clone() } else { crate::config::Config::load(&home().join(".rsh/config.yaml"))? };
         // RSH_ESCAPE_KEY over `escape_key`, read again for every attachment.
         let escape = crate::config::escape_key_from_env().unwrap_or(config.escape_key);
         let size = if tty { crate::pty::window_size(1) } else { (80, 24) };
         let mut mux = HostMux::new();
-        let sock = mux.socket_for(&host, peer).map_err(|err| err.to_string())?;
-        let remote: Vec<String> = if first { opts.remote_forwards.iter().map(Spec::encode).collect() } else { Vec::new() };
-        let run = match &tmux {
-            Some(name) => vec![crate::tmux::command(name)],
-            None if first => opts.run.clone(),
-            None => Vec::new(),
+        let mut start = |host: &str, peer, key: &Key, action: &Action, tmux: &Option<String>, forwards: bool| {
+            let sock = mux.socket_for(host, peer).map_err(|err| err.to_string())?;
+            let remote: Vec<String> = if forwards { opts.remote_forwards.iter().map(Spec::encode).collect() } else { Vec::new() };
+            let run = match tmux {
+                Some(name) if !matches!(action, Action::Attach(_)) => vec![crate::tmux::command(name)],
+                None if first => opts.run.clone(),
+                _ => Vec::new(),
+            };
+            let mut hello = net::new_hello_forwarding(host, action.clone(), size, &run, &remote);
+            if tty && tmux.is_none() {
+                hello.features |= crate::proto::FEATURE_SCROLL;
+                screen_env(&mut hello.env, std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some());
+            }
+            if tty {
+                hello.features |= crate::proto::FEATURE_SCREENS;
+            }
+            match opts.compress.unwrap_or(config.compress) {
+                crate::config::Compress::Adaptive => {}
+                crate::config::Compress::Always => hello.features |= crate::proto::FEATURE_COMPRESS,
+                crate::config::Compress::Off => hello.features &= !crate::proto::FEATURE_ZSTREAM,
+            }
+            let done = match net::hello(&sock, peer, key, &hello).map_err(|err| format!("{host}: {err}"))? {
+                HelloReply::Ready(done) => *done,
+                HelloReply::Denied(reason) => return Err(format!("{host}: {}", printable(&reason))),
+            };
+            Ok(done)
         };
-        let mut hello = net::new_hello_forwarding(&host, action.clone(), size, &run, &remote);
-        if tty && tmux.is_none() {
-            hello.features |= crate::proto::FEATURE_SCROLL;
-            screen_env(&mut hello.env, std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some());
-        }
-        if tty {
-            hello.features |= crate::proto::FEATURE_SCREENS;
-        }
-        match opts.compress.unwrap_or(config.compress) {
-            crate::config::Compress::Adaptive => {}
-            crate::config::Compress::Always => hello.features |= crate::proto::FEATURE_COMPRESS,
-            crate::config::Compress::Off => hello.features &= !crate::proto::FEATURE_ZSTREAM,
-        }
-        let done = match net::hello(&sock, peer, &key, &hello).map_err(|err| failed(&left, format!("{host}: {err}")))? {
-            HelloReply::Ready(done) => *done,
-            HelloReply::Denied(reason) => return Err(failed(&left, format!("{host}: {}", printable(&reason)))),
+        // Keep the previous route until the destination handshake succeeds.
+        // A failed switch resumes by ID, never by a potentially reused label.
+        let done = if let Some(target) = switching.take() {
+            let to = target.host().to_owned();
+            let (next_action, next_tmux) = match target {
+                Target::Rsh(_, id) => (Action::Attach(id), None),
+                Target::New(_) => (Action::Named(String::new()), None),
+                Target::Tmux(_, name) => (Action::Named(name.clone()), Some(name)),
+            };
+            let route = if to == host {
+                Ok((key.clone(), peer))
+            } else {
+                if let Some(tty) = &raw { tty.restore(); }
+                let prepared = connection::prepare(&to, opts, false);
+                if let Some(tty) = &raw { tty.reenter().map_err(|e| e.to_string())?; }
+                prepared.map(|(key, peer, _)| (key, peer))
+            };
+            match route.and_then(|(k, p)| {
+                start(&to, p, &k, &next_action, &next_tmux, false).map(|done| (k, p, done))
+            }) {
+                Ok((k, p, done)) => {
+                    original = false;
+                    (host, key, peer, tmux) = (to, k, p, next_tmux);
+                    done
+                }
+                Err(err) => {
+                    let _ = write!(io::stderr(), "rsh: switch failed: {}. Returning to {host}{nl}", printable(&err));
+                    start(&host, peer, &key, &action, &tmux, original)
+                        .map_err(|e| format!("switch failed: {err}. Could not return to {host}: {e}"))?
+                }
+            }
+        } else {
+            start(&host, peer, &key, &action, &tmux, original)?
         };
         for note in &done.attached.notes {
             let _ = write!(io::stderr(), "rsh: {}{nl}", printable(note));
@@ -1487,6 +1424,15 @@ fn attach(
                 session_overview(&store, &ssh, peer.as_deref(), &host, &here, &history_path)
             })
         };
+        let forwarder = original.then(|| {
+            let mut forwarder = Forwarder::new(true);
+            for spec in &opts.local_forwards {
+                if let Err(err) = forwarder.listen(spec) {
+                    let _ = write!(io::stderr(), "rsh: local forward {}:{} -> {}: {err}{nl}", spec.bind, spec.port, spec.target);
+                }
+            }
+            forwarder
+        });
         let outcome = client::run(
             &mut mux,
             &attached,
@@ -1496,8 +1442,8 @@ fn attach(
                 size,
                 escape,
                 raw: raw.as_ref(),
-                forwarder: forwarder.take(),
-                allowed_targets: if first { opts.remote_forwards.iter().map(|spec| spec.target.clone()).collect() } else { Vec::new() },
+                forwarder,
+                allowed_targets: if original { opts.remote_forwards.iter().map(|spec| spec.target.clone()).collect() } else { Vec::new() },
                 sessions: Some(lister),
                 frames: frames.clone(),
                 tmux: tmux.clone(),
@@ -1511,7 +1457,7 @@ fn attach(
         .map_err(|err| err.to_string())?;
         first = false;
         let mut current_label = controls.label.lock().unwrap().clone();
-        if !matches!(outcome, Outcome::Exited(_) | Outcome::Kicked(_) | Outcome::Reconnect) {
+        if !matches!(outcome, Outcome::Exited(_) | Outcome::Kicked(_) | Outcome::Reconnect | Outcome::Switch(_)) {
             current_label = current_session_label(peer, &key, attached.session, &current_label);
         }
         if tmux.is_some() { tmux = Some(current_label.clone()); }
@@ -1519,23 +1465,12 @@ fn attach(
         let resume = resume_command(&host, label, tmux.is_some());
         let (code, message) = match outcome {
             Outcome::Reconnect => {
-                left = None;
                 action = Action::Named(current_label.clone());
                 continue;
             }
             Outcome::Switch(target) => {
-                left = Some(format!("{host}:{label}; resume: {resume}"));
-                let to = target.host().to_owned();
-                let store = load_store(&opts.auth).map_err(|err| failed(&left, err))?;
-                let token = store.token(&to).ok_or_else(|| failed(&left, format!("{to}: no token")))?;
-                key = Key::from_token(token);
-                peer = if to == host { peer } else { peer_for(&to, &store, opts).map_err(|err| failed(&left, err))? };
-                host = to;
-                (action, tmux) = match target {
-                    Target::Rsh(_, id) => (Action::Attach(id), None),
-                    Target::New(_) => (Action::Named(String::new()), None),
-                    Target::Tmux(_, name) => (Action::Named(name.clone()), Some(name)),
-                };
+                action = Action::Attach(attached.session);
+                switching = Some(target);
                 continue;
             }
             // Ending the rsh session hangs up its tmux client: tmux detaches it.
@@ -1933,27 +1868,7 @@ fn reachable_rows(store: &AuthStore, opts: &Options) -> Vec<(Row, SocketAddr, Op
 
 fn host_rows(store: &AuthStore, hosts: Vec<String>, ssh: &str, peer: Option<&str>, history_path: &Path) -> Vec<(Row, SocketAddr, Option<Key>)> {
     let unknown = SocketAddr::from(([0, 0, 0, 0], 0));
-    // Resolve peers (`ssh -G`) and query hosts concurrently so N hosts cost
-    // one lookup and one timeout in total.
-    let answers: Vec<_> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = hosts
-            .into_iter()
-            .filter_map(|host| store.token(&host).map(|token| (host, Key::from_token(token))))
-            .map(|(host, key)| {
-                scope.spawn(move || {
-                    let peer = peer_of(&host, store, ssh, peer);
-                    let listed = peer
-                        .as_ref()
-                        .map_err(Clone::clone)
-                        .and_then(|peer| net::list(*peer, &key, Duration::from_millis(1500), true).map_err(|err| {
-                            if err.kind() == ErrorKind::TimedOut { "no reply".to_string() } else { err.to_string() }
-                        }));
-                    (host, peer, key, listed)
-                })
-            })
-            .collect();
-        jobs.into_iter().filter_map(|job| job.join().ok()).collect()
-    });
+    let answers = listing::query(store, hosts, ssh, peer);
     let history = crate::history::History::load(history_path);
     let mut groups = Vec::new();
     for (host, peer, key, listed) in answers {

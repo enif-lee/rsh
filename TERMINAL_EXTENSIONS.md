@@ -24,7 +24,9 @@ tmux/screen wrappers use `TERM_PROGRAM=rsh`. Reattaching keeps the existing
 shell environment.
 
 Direct Kitty images follow the text into primary screen history within the
-existing image cache limits. PNG placements are cropped at the viewport edges.
+existing image cache limits. When the terminal height changes, the image
+anchors move with the rows pushed into or pulled out of history.
+PNG placements are cropped at the viewport edges.
 The v6 server handoff retains live placements only. An image already in
 scrollback can disappear during a server upgrade.
 

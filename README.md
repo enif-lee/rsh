@@ -241,8 +241,9 @@ graphics, `OSC 66` text sizing, capability queries, modern private modes, and
 See [Terminal extensions and compatibility matrix](TERMINAL_EXTENSIONS.md)
 for the full feature matrix and interactive test script (`scripts/ext_lab.py`).
 
-New ordinary interactive shells receive `TERM=xterm-256color` and
-`TERM_PROGRAM=rsh` to describe this terminal host.
+New ordinary interactive shells use `TERM=xterm-256color` and preserve a
+recognized image-capable terminal name in `TERM_PROGRAM`. Other terminals
+use `TERM_PROGRAM=rsh`.
 
 Terminal output uses cyan for hosts/session names, magenta for session types,
 green/yellow for attachment state, and red for failures. The in-session `~l`
@@ -256,7 +257,17 @@ Lists keep host groups together and sort sessions by **idle time ascending**
 ordered by their shortest session idle time; empty and unreachable hosts
 follow. When idle times are equal, the most recent local access wins.
 Successful connections are remembered alongside the auth file
-(`~/.rsh/known.recent` by default).
+(`~/.rsh/known.recent` by default). Custom auth paths append `.recent` to
+the full filename. Older history is read when the new file does not exist.
+
+Both lists query up to 32 hosts concurrently with a three-second total budget.
+Hosts that miss the deadline stay in the list with a timeout message.
+Switching hosts in `~l` uses the same server version check as `rsh ls`.
+If the destination fails, rsh tries to reattach the previous session by ID
+and reopen its port forwards. Existing forwarded TCP connections are closed.
+
+`rsh kill HOST ID_OR_NAME` refuses ambiguous matches on updated servers.
+Use a unique ID or rename a session before retrying.
 
 `~` followed by Cmd+, also opens settings when the terminal forwards the
 Kitty Super-comma sequence (`CSI 44;9u`). A terminal app that reserves Cmd+,
@@ -581,6 +592,7 @@ python3 benchmark/lab/lab.py stop
 
 ```sh
 (ulimit -n 4096 && cargo test --locked --all-targets)
+# The Python tests require pyte (or run with uv run --with pyte python).
 python3 -m unittest discover -s benchmark/lab -p 'test_*.py' -v
 ```
 
