@@ -80,6 +80,68 @@ fn spawn_with(server: &Server, args: &[&str], auth: &std::path::Path, script: &[
     console::strip_ansi_codes(&stdout).into_owned()
 }
 
+/// A client without a terminal that types `hi` into a new session running
+/// `command`: its exit code, stdout and stderr.
+fn type_into(tag: &str, command: &str) -> (Option<i32>, String, String) {
+    type_into_then(tag, command, |_| {})
+}
+
+/// `then` gets a client for the same server once the script has ended.
+fn type_into_then(tag: &str, command: &str, then: impl FnOnce(&mut std::process::Command)) -> (Option<i32>, String, String) {
+    let peer = Server::spawn();
+    peer.allow("fixture.example", "secret-token");
+    let dir = std::env::temp_dir().join(format!("rsh-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let auth = dir.join("auth");
+    let mut store = AuthStore::new();
+    store.insert("fixture.example", "secret-token");
+    store.save(&auth).unwrap();
+    let mut child = bin()
+        .args(["fixture.example", "--", command])
+        .env("RSH_AUTH", &auth)
+        .env("RSH_PEER", peer.addr().to_string())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hi\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    then(bin().env("RSH_AUTH", &auth).env("RSH_PEER", peer.addr().to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// As a login shell that takes long to start: the client must not take the
+/// quiet before the program reads its input for the end of its output.
+#[test]
+fn a_script_waits_until_its_input_is_read() {
+    let (code, out, err) = type_into("late", "sleep 4; read line; echo OUT-$line");
+    assert!(out.contains("OUT-hi"), "{code:?} {out} {err}");
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// The program goes on: the client leaves by itself, and not at the limit.
+#[test]
+fn a_script_leaves_once_its_input_is_read() {
+    let (code, out, err) = type_into("read", "sleep 3; read line; echo OUT-$line; exec sleep 40");
+    assert!(out.contains("OUT-hi"), "{code:?} {out} {err}");
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn a_script_whose_input_is_never_read_fails() {
+    let (code, out, err) = type_into_then("never", "exec sleep 40", |rsh| {
+        // One that only looks does not wait for what others typed.
+        let start = Instant::now();
+        let look = rsh.arg("fixture.example").stdin(std::process::Stdio::null()).output().unwrap();
+        assert_eq!(look.status.code(), Some(0), "{}", String::from_utf8_lossy(&look.stderr));
+        assert!(start.elapsed() < Duration::from_secs(12), "{:?}", start.elapsed());
+    });
+    assert_eq!(code, Some(1), "{out} {err}");
+    assert!(err.contains("has not read all of its input"), "{err}");
+}
+
 #[test]
 fn binary_host_and_ls_repeat_same_session() {
     let peer = Server::spawn();

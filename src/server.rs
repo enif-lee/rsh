@@ -320,6 +320,9 @@ struct Attachment {
     /// The client writes to a terminal, so screen updates may stand in
     /// for the bytes (HELLO features); a pipe gets every byte.
     screens: bool,
+    /// Whether the last packet said input is unread; None for a client that
+    /// does not ask (HELLO features).
+    unread: Option<bool>,
     /// The path as the client's arrival reports show it (UDP attachments).
     path: Option<PathModel>,
     /// The client inflates a generation sent as one deflate stream, and
@@ -985,6 +988,7 @@ fn import_with(bytes: &[u8], resume_nonce: bool) -> Option<Handoff> {
                 shadow,
                 diff_scratch: DiffScratch::default(),
                 screens: feat & proto::FEATURE_SCREENS != 0,
+                unread: (feat & proto::FEATURE_UNREAD != 0).then_some(false),
                 path: (!is_tcp_addr(addr)).then(|| PathModel::new(now)),
                 zstream,
                 compress,
@@ -1131,6 +1135,7 @@ impl State {
                     if a.screens { feat |= proto::FEATURE_SCREENS; }
                     if a.zstream { feat |= proto::FEATURE_ZSTREAM; }
                     if a.compress { feat |= proto::FEATURE_COMPRESS; }
+                    if a.unread.is_some() { feat |= proto::FEATURE_UNREAD; }
                     w.u64(a.input.next)
                         .u32(a.output.gen)
                         .strs(&a.remote_forwards)
@@ -1542,6 +1547,7 @@ impl State {
             shadow,
             diff_scratch: DiffScratch::default(),
             screens: hello.features & proto::FEATURE_SCREENS != 0,
+            unread: (hello.features & proto::FEATURE_UNREAD != 0).then_some(false),
             path: (!is_tcp_addr(addr)).then(|| PathModel::new(now)),
             zstream: hello.features & proto::FEATURE_ZSTREAM != 0,
             compress: hello.features & proto::FEATURE_COMPRESS != 0,
@@ -2025,6 +2031,12 @@ impl State {
             session.refresh(now);
         }
         let exit_code = session.exit_code;
+        if session.attach.as_ref().is_some_and(|a| a.unread.is_some()) {
+            let unread = Some(session.input_unread());
+            let attach = session.attach.as_mut().expect("attachment");
+            attach.reply_due |= attach.unread != unread;
+            attach.unread = unread;
+        }
         let Some(attach) = session.attach.as_mut() else {
             return;
         };
@@ -2063,6 +2075,9 @@ impl State {
             }
             if attach.syncing_until.is_some() || attach.scroll.is_some() {
                 flags |= proto::FLAG_UPDATES;
+            }
+            if attach.unread == Some(true) {
+                flags |= proto::FLAG_UNREAD;
             }
             let udp = !is_tcp_addr(attach.addr);
             // Each datagram a number of its own (copies too), for the path
@@ -2249,10 +2264,12 @@ impl State {
                     }
                 }
             }
-            if let Some(attach) = self.sessions.get(&id).and_then(|s| s.attach.as_ref()) {
+            if let Some((session, attach)) = self.sessions.get(&id).and_then(|s| Some((s, s.attach.as_ref()?))) {
+                // Nothing wakes the server when the program reads its input.
+                let unread_changed = attach.unread.is_some_and(|unread| unread != session.input_unread());
                 let ack_due = attach.ack_at.is_some_and(|at| now >= at);
                 let gathered = attach.output.all_sent() && attach.gathered_at().is_some_and(|at| now >= at);
-                if attach.output.deadline().is_some_and(|deadline| now >= deadline) || attach.reply_due || ack_due || attach.next_screen_due(now) || attach.scroll_due(now) || gathered {
+                if attach.output.deadline().is_some_and(|deadline| now >= deadline) || attach.reply_due || unread_changed || ack_due || attach.next_screen_due(now) || attach.scroll_due(now) || gathered {
                     self.pump(id, now);
                 }
             }
@@ -2789,6 +2806,11 @@ impl Attachment {
 }
 
 impl Session {
+    /// Whether input that arrived still waits for the program to read it.
+    fn input_unread(&self) -> bool {
+        self.pty.as_ref().is_some_and(|pty| !self.pty_in.is_empty() || pty.unread())
+    }
+
     fn refresh_scroll(&mut self, now: Instant) {
         let offset = self.term.display_offset();
         let attach = self.attach.as_mut().expect("attachment");
@@ -4265,6 +4287,7 @@ mod server_scroll_tests {
             let session = state.sessions.get_mut(&id).unwrap();
             let attach = session.attach.as_mut().unwrap();
             attach.screens = true;
+            attach.unread = Some(true);
             attach.zstream = true;
             attach.compress = true;
             attach.forwards_closed = true;
@@ -4275,6 +4298,7 @@ mod server_scroll_tests {
         let session = restored.sessions.get(&id).expect("session restored");
         let attach = session.attach.as_ref().expect("attach restored");
         assert!(attach.screens);
+        assert!(attach.unread.is_some());
         assert!(attach.zstream);
         assert!(attach.compress);
         assert!(attach.path.is_some());

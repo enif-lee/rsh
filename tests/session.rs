@@ -1270,3 +1270,47 @@ fn picker_with_a_short_budget_still_falls_back_to_tcp() {
     let list = net::list(server.addr(), &key(), Duration::from_millis(950), true).unwrap();
     assert!(list.sessions.is_empty());
 }
+
+/// Old clients do not ask for `FLAG_UNREAD` and must see the packets they
+/// always did; one that asks is told, also when nothing else is sent.
+#[test]
+fn unread_input_is_told_only_to_a_client_that_asks() {
+    let server = server();
+    for ask in [false, true] {
+        let mut mux = HostMux::new();
+        let sock = mux.socket(HOST).unwrap();
+        let mut hello = net::new_hello(HOST, Action::Named(format!("ask-{ask}")), (80, 24), &["stty -echo; printf up; sleep 2; read line; sleep 30".into()]);
+        if ask {
+            hello.features |= proto::FEATURE_UNREAD;
+        }
+        let ready = match net::hello(&sock, server.addr(), &key(), &hello).unwrap() {
+            HelloReply::Ready(ready) => *ready,
+            HelloReply::Denied(reason) => panic!("{reason}"),
+        };
+        let attached = Attached::new(HOST, server.addr(), &key(), ready);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !server.session_screen(attached.session).is_some_and(|rows| rows[0].starts_with("up")) {
+            assert!(Instant::now() < deadline, "program did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // One packet only: what comes back later is the server's own doing.
+        let input = proto::ClientStream { scroll: None, flags: 0, cols: 80, rows: 24, out_gen: 0, out_ack: 2, in_offset: 0, feedback: &[], data: b"hi\r" };
+        sock.send_to(&proto::seal(&attached.key, rsh::crypto::Dir::ToServer, proto::KIND_STREAM, attached.attach, &input.encode()), server.addr()).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let (end, mut told, mut buf) = (Instant::now() + Duration::from_secs(4), Vec::new(), [0u8; 2048]);
+        while Instant::now() < end {
+            let Ok((n, _)) = sock.recv_from(&mut buf) else { continue };
+            let Some(packet) = proto::open(&attached.key, rsh::crypto::Dir::ToClient, &buf[..n]).filter(|p| p.kind == proto::KIND_STREAM) else { continue };
+            let stream = proto::ServerStream::decode(&packet.payload).unwrap();
+            if stream.in_ack == 3 {
+                told.push(stream.flags & proto::FLAG_UNREAD != 0);
+            }
+        }
+        assert!(!told.is_empty(), "input not acked");
+        if ask {
+            assert_eq!((told[0], told[told.len() - 1]), (true, false), "{told:?}");
+        } else {
+            assert!(!told.contains(&true), "{told:?}");
+        }
+    }
+}

@@ -134,6 +134,13 @@ saved across host reboots. UDP sessions can follow a client to a new IP
 address. TCP fallback provides connectivity on networks that block UDP,
 and recovers from IP changes more slowly by reconnecting.
 
+Without a terminal (`echo make | rsh user@host`), rsh detaches once its
+input has been read and output has been quiet for 1.5 seconds, or about 15
+seconds after the input ended. It then exits with status 1 if input is
+undelivered or known to be unread; a macOS server can tell only until a
+program changes the terminal's line mode, usually while the shell starts.
+The session goes on either way.
+
 Type these keys at the start of a line:
 
 | Key | Action |

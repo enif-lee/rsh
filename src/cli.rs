@@ -1325,6 +1325,8 @@ fn attach(
             }
             if tty {
                 hello.features |= crate::proto::FEATURE_SCREENS;
+            } else {
+                hello.features |= crate::proto::FEATURE_UNREAD;
             }
             match opts.compress.unwrap_or(config.compress) {
                 crate::config::Compress::Adaptive => {}
@@ -1479,6 +1481,11 @@ fn attach(
                 Err(err) => (1, format!("[rsh: detached {host}:{label}, but could not end its rsh session: {err}]")),
             },
             Outcome::Detached => (0, format!("[rsh: detached {host}:{label}; resume: {resume}]")),
+            Outcome::Unread => {
+                let message = format!("rsh: {host}:{label} has not read all of its input, so input or output may be lost; the session goes on: {resume}");
+                let _ = write!(io::stderr(), "{message}{nl}");
+                (1, message)
+            }
             // Detached in tmux, or its last shell ended.
             Outcome::Exited(0) if tmux.is_some() => (0, format!("[rsh: tmux client of {label} on {host} ended]")),
             Outcome::Exited(127) if tmux.is_some() => (127, format!("[rsh: tmux not found on {host}]")),
