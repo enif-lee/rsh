@@ -309,6 +309,16 @@ pub fn login_shell() -> String {
     user_account().shell
 }
 
+/// For tests: zsh sessions of this process and its children start with
+/// `tests/shell/.zshrc` instead of the developer's own startup files. Those
+/// can take seconds, load plugins after the first prompt, and record what
+/// a test types in the history.
+#[doc(hidden)]
+pub fn plain_test_shell() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var("ZDOTDIR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shell")));
+}
+
 fn user_account() -> Account {
     let mut name = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
     let mut home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
@@ -437,7 +447,8 @@ mod tests {
         let start = Instant::now();
         let mut all = Vec::new();
         let mut buf = [0u8; 4096];
-        while start.elapsed() < Duration::from_secs(5) {
+        // Only ends a hang: a busy machine can take many seconds.
+        while start.elapsed() < Duration::from_secs(60) {
             match pty.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => all.extend_from_slice(&buf[..n]),
@@ -453,6 +464,7 @@ mod tests {
     #[test]
     fn pty_runs_login_shell_in_home() {
         let env = vec!["TERM=screen".to_string(), "LANG=C.UTF-8".to_string(), "EVIL=1".to_string()];
+        plain_test_shell();
         let pty = Pty::spawn(&SpawnOptions {
             session_id: 7,
             cols: 100,
@@ -485,6 +497,7 @@ mod tests {
     #[test]
     fn command_exit_code_and_sigpipe_default() {
         let command = vec!["yes | head -n 2; exit 3".to_string()];
+        plain_test_shell();
         let pty = Pty::spawn(&SpawnOptions {
             session_id: 1,
             cols: 80,

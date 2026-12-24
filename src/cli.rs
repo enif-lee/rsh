@@ -2251,17 +2251,57 @@ mod tests {
         (code, console::strip_ansi_codes(&String::from_utf8_lossy(&out)).into_owned())
     }
 
+    /// Stdin for a session: what is typed into it is handed over once the
+    /// shells on `server` are ready, so a slow login shell does not
+    /// outlast the quiet spell that ends a script.
+    struct Typed<'a>(&'a Server, Cursor<Vec<u8>>);
+
+    impl io::Read for Typed<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.1.read(buf)
+        }
+
+        /// Called with the session attached; menus read single bytes.
+        fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+            for id in self.0.session_ids() {
+                self.0.wait_for_shell(id);
+            }
+            self.1.read_to_end(buf)
+        }
+    }
+
+    impl BufRead for Typed<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            self.1.fill_buf()
+        }
+
+        fn consume(&mut self, n: usize) {
+            self.1.consume(n);
+        }
+    }
+
+    fn typed<'a>(server: &'a Server, text: &str) -> Typed<'a> {
+        Typed(server, Cursor::new(text.as_bytes().to_vec()))
+    }
+
+    /// `run_text` with `stdin` typed into a shell on `server`.
+    fn run_typed(server: &Server, list: &[&str], stdin: &str) -> (i32, String) {
+        let mut out = Vec::new();
+        let code = run(&args(list), &mut typed(server, stdin), &mut out).unwrap();
+        (code, console::strip_ansi_codes(&String::from_utf8_lossy(&out)).into_owned())
+    }
+
     #[test]
     fn cli_host_banner_has_no_auth_prompt() {
         let (server, dir, auth) = setup("host");
         let addr = server.addr().to_string();
         let auth = auth.display().to_string();
         let host = ["--auth", &auth, "--peer", &addr, "fixture.example"];
-        let (code, text) = run_text(&host, "echo MARK:$RSH_SESSION\n");
+        let (code, text) = run_typed(&server, &host, "echo MARK:$RSH_SESSION\n");
         assert_eq!(code, 0);
         assert!(!text.to_lowercase().contains("password"), "{text}");
         assert!(!text.contains("authentication required"));
-        let (_, again) = run_text(&host, "echo MARK:$RSH_SESSION\n");
+        let (_, again) = run_typed(&server, &host, "echo MARK:$RSH_SESSION\n");
         assert_eq!(marker(&again), marker(&text));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2449,16 +2489,16 @@ mod tests {
         let second_name = rows[1].split_whitespace().nth(2).unwrap();
         let second = live.iter().find(|s| s.label == second_name).unwrap().id;
         assert!(rows.iter().all(|row| row.split_whitespace().nth(1) == Some("rsh")));
-        let (_, picked) = run_text(&ls, "2\necho MARK:$RSH_SESSION\n");
+        let (_, picked) = run_typed(&server, &ls, "2\necho MARK:$RSH_SESSION\n");
         assert_eq!(marker(&picked), second, "{picked}");
         let (_, reordered) = run_text(&ls, "");
         let first_now = reordered.lines().find(|line| line.starts_with("[1] ")).unwrap();
         assert_eq!(first_now.split_whitespace().nth(2).unwrap(), second_name);
-        let (_, again) = run_text(&ls, "1\necho MARK:$RSH_SESSION\n");
+        let (_, again) = run_typed(&server, &ls, "1\necho MARK:$RSH_SESSION\n");
         assert_eq!(marker(&again), second);
         let new = listing.lines().find(|line| line.contains("] new session on fixture.example")).unwrap();
         let number = new.split_once(']').unwrap().0.trim_start_matches('[');
-        let (_, fresh) = run_text(&ls, &format!("{number}\necho MARK:$RSH_SESSION\n"));
+        let (_, fresh) = run_typed(&server, &ls, &format!("{number}\necho MARK:$RSH_SESSION\n"));
         let id = marker(&fresh);
         assert!(live.iter().all(|s| s.id != id));
         let (code, killed) = run_text(&["kill", "fixture.example", "two", "--auth", &auth, "--peer", &addr], "");
@@ -2476,17 +2516,17 @@ mod tests {
             args(&["--auth", &auth, "--peer", addr, "--name", "work", "fixture.example"])
         };
         let mut out = Vec::new();
-        run(&with(&server.addr().to_string()), &mut Cursor::new("export RSH_MARK=kept\n"), &mut out).unwrap();
+        run(&with(&server.addr().to_string()), &mut typed(&server, "export RSH_MARK=kept\n"), &mut out).unwrap();
         server.set_drop_incoming(true);
         let mut lost = Vec::new();
         assert!(run(&with(&server.addr().to_string()), &mut Cursor::new("echo MARK:$RSH_MARK\n"), &mut lost).is_err());
         server.set_drop_incoming(false);
         let mut restored = Vec::new();
-        run(&with(&server.addr().to_string()), &mut Cursor::new("echo MARK:$RSH_MARK\n"), &mut restored).unwrap();
+        run(&with(&server.addr().to_string()), &mut typed(&server, "echo MARK:$RSH_MARK\n"), &mut restored).unwrap();
         assert!(String::from_utf8_lossy(&restored).contains("MARK:kept"));
         let moved = server.rebind().unwrap();
         let mut again = Vec::new();
-        run(&with(&moved.to_string()), &mut Cursor::new("echo MARK:$RSH_MARK\n"), &mut again).unwrap();
+        run(&with(&moved.to_string()), &mut typed(&server, "echo MARK:$RSH_MARK\n"), &mut again).unwrap();
         assert!(String::from_utf8_lossy(&again).contains("MARK:kept"));
         let _ = fs::remove_dir_all(&dir);
     }

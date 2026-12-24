@@ -381,12 +381,14 @@ impl Server {
 
     /// Binds and serves; `auth_path` is re-read when it changes, and
     /// sessions without a client for `disconnect_timeout` are hung up.
+    /// For tests, as `spawn` and `bind`: `rsh serve` is `serve_process`.
     pub fn start(
         addr: SocketAddr,
         store: &AuthStore,
         auth_path: Option<PathBuf>,
         disconnect_timeout: Option<Duration>,
     ) -> io::Result<Self> {
+        crate::pty::plain_test_shell();
         let (socket, tcp) = bind_both(addr)?;
         let auth_stamp = auth_path.as_ref().and_then(modified);
         let shared = Arc::new(Shared {
@@ -523,6 +525,26 @@ impl Server {
             let rows = s.term.size().1 as usize;
             (0..rows).map(|row| s.term.screen_line(row)).collect()
         })
+    }
+
+    /// For tests: waits until the session's shell runs what is typed. A
+    /// script's client detaches after a quiet spell, which a shell still
+    /// starting on a busy machine can outlast.
+    pub fn wait_for_shell(&self, id: u64) {
+        static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // The typed line does not hold the text it prints, and no earlier
+        // probe printed the same.
+        let probe = PROBES.fetch_add(1, Ordering::Relaxed);
+        let line = format!("echo SHELL-\"42\"-{probe}-READY\r");
+        let shown = format!("SHELL-42-{probe}-READY");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut typed = false;
+        while !self.session_screen(id).is_some_and(|rows| rows.iter().any(|row| row.contains(&shown))) {
+            assert!(Instant::now() < deadline, "no shell in session {id}: {:?}", self.session_screen(id));
+            // A terminal the child has not opened yet takes no input.
+            typed = typed || self.state().sessions.get(&id).and_then(|s| s.pty.as_ref()?.write(line.as_bytes()).ok()) == Some(line.len());
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub fn session_ids(&self) -> Vec<u64> {
