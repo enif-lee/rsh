@@ -1186,10 +1186,20 @@ fn mouse(raw: &[u8]) -> Option<(u16, u16, u16, bool)> {
     let mut fields = text.split(';');
     let button: u16 = fields.next()?.parse().ok()?;
     let button = if sgr { button } else { button.checked_sub(32)? };
+    // A coordinate past the top or left edge counts as the first cell.
+    let mut coordinate = || -> Option<u16> {
+        let value: i64 = fields.next()?.parse().ok()?;
+        match u16::try_from(value) {
+            Ok(value) => Some(value),
+            Err(_) if value < 0 && sgr => Some(1),
+            Err(_) => None,
+        }
+    };
+    let (x, y) = (coordinate()?, coordinate()?);
     let result = (
         button,
-        fields.next()?.parse().ok()?,
-        fields.next()?.parse().ok()?,
+        x,
+        y,
         last == b'm' || !sgr && button & 3 == 3 && button & 64 == 0,
     );
     fields.next().is_none().then_some(result)
@@ -1251,12 +1261,17 @@ fn mouse_input(raw: &[u8]) -> Option<MouseInput> {
     };
     let mut field = 0;
     let mut digits = 0;
+    let mut signed = false;
     for (at, &byte) in raw.iter().enumerate().skip(start) {
         match byte {
             b'0'..=b'9' => digits += 1,
+            // Some terminals report a negative coordinate once a drag passes
+            // the top or left edge of the window.
+            b'-' if sgr && field > 0 && digits == 0 && !signed => signed = true,
             b';' if field < 2 && digits > 0 => {
                 field += 1;
                 digits = 0;
+                signed = false;
             }
             // Empty parameter in non-SGR CSI (e.g. kitty `\x1b[97;;97u`) is not a mouse report.
             b';' if !sgr && digits == 0 => return None,
@@ -1953,6 +1968,37 @@ mod tests {
         let now = Instant::now();
         assert_eq!(view.input(b"\x1b]11;rgb:0/0/0\x07\x1b[?62;4;22c", false, now), b"\x1b]11;rgb:0/0/0\x07\x1b[?62;4c");
         assert_eq!(view.input(b"\x1b[?62;22c", false, now), b"\x1b[?6c");
+    }
+
+    #[test]
+    fn negative_mouse_coordinates_never_reach_the_shell_as_keys() {
+        // Some terminals report these when a drag passes the top or left
+        // edge of the window.
+        let now = Instant::now();
+        for report in [&b"\x1b[<32;10;-2M"[..], b"\x1b[<32;-3;5M", b"\x1b[<0;-1;-1m"] {
+            let mut view = Viewport::new((80, 5));
+            view.draw();
+            let out = view.input(report, false, now);
+            assert!(out.is_empty(), "no mouse mode: {report:?} leaked {:?}", String::from_utf8_lossy(&out));
+            let mut view = Viewport::new((80, 5));
+            view.feed(b"\x1b[?1002h\x1b[?1006h");
+            view.draw();
+            let out = view.input(report, false, now);
+            assert!(!out.contains(&b'-'), "mouse mode: {report:?} sent {:?}", String::from_utf8_lossy(&out));
+            assert!(out.is_empty() || out.starts_with(b"\x1b[<"), "{report:?} sent {:?}", String::from_utf8_lossy(&out));
+        }
+        // The edge cell goes to a program that asked for the mouse, also
+        // when the report is cut right after the sign.
+        let mut view = Viewport::new((80, 5));
+        view.feed(b"\x1b[?1002h\x1b[?1006h");
+        view.draw();
+        assert_eq!(view.input(b"\x1b[<32;10;-2M", false, now), b"\x1b[<32;10;1M");
+        assert!(view.input(b"\x1b[<32;-", false, now).is_empty());
+        assert_eq!(view.input(b"3;5M", false, now), b"\x1b[<32;1;5M");
+        // A sign anywhere else is still not a mouse report.
+        for bad in [&b"\x1b[<-32;1;1M"[..], b"\x1b[<32;--1;1M", b"\x1b[<32;1-;1M"] {
+            assert!(!view.input(bad, false, now).starts_with(b"\x1b[<"), "{bad:?}");
+        }
     }
 
     #[test]

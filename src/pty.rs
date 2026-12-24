@@ -29,6 +29,10 @@ pub struct SpawnOptions<'a> {
 pub struct Pty {
     fd: i32,
     pid: i32,
+    /// The program changed how the terminal reads, so asking for unread
+    /// input is no longer free of effects (macOS, [`Pty::unread`]).
+    #[cfg(target_os = "macos")]
+    modes_changed: std::cell::Cell<bool>,
 }
 
 impl Pty {
@@ -49,7 +53,16 @@ impl Pty {
                 libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
-        Self { fd, pid }
+        Self::new(fd, pid)
+    }
+
+    fn new(fd: i32, pid: i32) -> Self {
+        Self {
+            fd,
+            pid,
+            #[cfg(target_os = "macos")]
+            modes_changed: std::cell::Cell::new(false),
+        }
     }
 
     pub fn pid(&self) -> i32 {
@@ -78,6 +91,57 @@ impl Pty {
         }
     }
 
+    /// Whether the terminal holds input its program has not read. An
+    /// unfinished line does not count while the terminal reads by lines.
+    pub fn unread(&self) -> bool {
+        self.unread_bytes().is_some_and(|n| n > 0)
+    }
+
+    /// Here the master shares the terminal's input queue. Once a line editor
+    /// has turned line mode off and on again, `PENDIN` is set and FIONREAD
+    /// would echo what waits: type-ahead twice, a password for `read -s` in
+    /// clear. So this only covers a program that is still starting.
+    #[cfg(target_os = "macos")]
+    fn unread_bytes(&self) -> Option<i32> {
+        let mut modes: libc::termios = unsafe { std::mem::zeroed() };
+        // This fails until the child has opened the terminal.
+        if self.modes_changed.get() || unsafe { libc::tcgetattr(self.fd, &mut modes) } != 0 {
+            return None;
+        }
+        if modes.c_lflag & libc::ICANON == 0 || modes.c_lflag & libc::PENDIN != 0 {
+            self.modes_changed.set(true);
+            return None;
+        }
+        fionread(self.fd)
+    }
+
+    /// Here only the slave knows. It is opened just while the child has it
+    /// open: closing the only slave would look like the end of the session.
+    /// A starting shell may read something else meanwhile and keep it under
+    /// another number, as zsh does with Powerlevel10k's instant prompt.
+    #[cfg(target_os = "linux")]
+    fn unread_bytes(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut name = [0 as libc::c_char; libc::PATH_MAX as usize];
+        if unsafe { libc::ptsname_r(self.fd, name.as_mut_ptr(), name.len()) } != 0 {
+            return None;
+        }
+        let slave = std::path::Path::new(unsafe { CStr::from_ptr(name.as_ptr()) }.to_str().ok()?);
+        let files = std::path::PathBuf::from(format!("/proc/{}/fd", self.pid));
+        let is_slave = |file: std::path::PathBuf| std::fs::read_link(file).is_ok_and(|to| to == slave);
+        if !is_slave(files.join("0")) && !std::fs::read_dir(&files).ok()?.flatten().any(|file| is_slave(file.path())) {
+            return None;
+        }
+        let slave = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(slave).ok()?;
+        fionread(slave.as_raw_fd())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn unread_bytes(&self) -> Option<i32> {
+        None
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         let size = Winsize {
             row: rows.max(1),
@@ -101,6 +165,12 @@ impl Pty {
     pub fn kill(&self) {
         kill_group(self.pid);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn fionread(fd: i32) -> Option<i32> {
+    let mut n: libc::c_int = 0;
+    (unsafe { libc::ioctl(fd, libc::FIONREAD as _, &mut n) } == 0).then_some(n)
 }
 
 pub fn kill_group(pid: i32) {
@@ -237,7 +307,7 @@ unsafe fn spawn_pty(opts: &SpawnOptions) -> io::Result<Pty> {
         libc::execve(shell_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
         libc::_exit(127);
     }
-    Ok(Pty { fd: master, pid })
+    Ok(Pty::new(master, pid))
 }
 
 fn child_env(account: &Account, opts: &SpawnOptions) -> Vec<CString> {
@@ -307,6 +377,16 @@ unsafe fn prepare_slave(slave: i32, cols: u16, rows: u16) {
 /// The user's login shell, as sessions run it.
 pub fn login_shell() -> String {
     user_account().shell
+}
+
+/// For tests: zsh sessions of this process and its children start with
+/// `tests/shell/.zshrc` instead of the developer's own startup files. Those
+/// can take seconds, load plugins after the first prompt, and record what
+/// a test types in the history.
+#[doc(hidden)]
+pub fn plain_test_shell() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_var("ZDOTDIR", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shell")));
 }
 
 fn user_account() -> Account {
@@ -437,7 +517,8 @@ mod tests {
         let start = Instant::now();
         let mut all = Vec::new();
         let mut buf = [0u8; 4096];
-        while start.elapsed() < Duration::from_secs(5) {
+        // Only ends a hang: a busy machine can take many seconds.
+        while start.elapsed() < Duration::from_secs(60) {
             match pty.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => all.extend_from_slice(&buf[..n]),
@@ -453,6 +534,7 @@ mod tests {
     #[test]
     fn pty_runs_login_shell_in_home() {
         let env = vec!["TERM=screen".to_string(), "LANG=C.UTF-8".to_string(), "EVIL=1".to_string()];
+        plain_test_shell();
         let pty = Pty::spawn(&SpawnOptions {
             session_id: 7,
             cols: 100,
@@ -482,9 +564,102 @@ mod tests {
         assert!(code.is_some());
     }
 
+    /// Waits for the killed child. On macOS it cannot finish exiting while
+    /// the terminal still holds output nobody has read.
+    fn reap(pty: &Pty) {
+        let start = Instant::now();
+        while try_wait(pty.pid()).is_none() {
+            let _ = pty.read(&mut [0u8; 256]);
+            assert!(start.elapsed() < Duration::from_secs(30), "the child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn unread_input_is_seen_until_the_program_reads_it() {
+        let go = std::env::temp_dir().join(format!("rsh-unread-{}", std::process::id()));
+        let _ = std::fs::remove_file(&go);
+        let command = vec![format!("printf up; until [ -e '{}' ]; do sleep 0.1; done; read line; printf \"got-$line\"; sleep 1", go.display())];
+        let pty = Pty::spawn(&SpawnOptions { session_id: 1, cols: 80, rows: 24, env: &[], command: &command }).unwrap();
+        let until = |what: &str| {
+            let (start, mut seen, mut buf) = (Instant::now(), Vec::new(), [0u8; 256]);
+            while !String::from_utf8_lossy(&seen).contains(what) {
+                pty.unread(); // also before the child opened the terminal
+                assert!(start.elapsed() < Duration::from_secs(30), "no {what}: {}", String::from_utf8_lossy(&seen));
+                match pty.read(&mut buf) {
+                    Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+        until("up");
+        assert!(!pty.unread());
+        assert_eq!(pty.write(b"hi\n").unwrap(), 3);
+        until("hi"); // the echo comes whether or not the program reads
+        assert!(pty.unread());
+        std::fs::write(&go, "").unwrap();
+        until("got-hi");
+        assert!(!pty.unread());
+        pty.kill();
+        reap(&pty);
+        let _ = std::fs::remove_file(&go);
+    }
+
+    #[test]
+    fn unread_input_is_seen_while_the_program_reads_something_else() {
+        let command = vec!["exec 3<&0 </dev/null; printf up; exec sleep 60".to_string()];
+        let pty = Pty::spawn(&SpawnOptions { session_id: 1, cols: 80, rows: 24, env: &[], command: &command }).unwrap();
+        collect(&pty, |text| text.contains("up"));
+        assert!(!pty.unread());
+        assert_eq!(pty.write(b"hi\n").unwrap(), 3);
+        collect(&pty, |text| text.contains("hi"));
+        assert!(pty.unread());
+        pty.kill();
+        reap(&pty);
+    }
+
+    /// Asking must not make the terminal echo input meant for `read -s`.
+    #[test]
+    fn asking_for_unread_input_does_not_echo_a_password() {
+        password_stays_hidden("");
+        // Asked for the first time when the password already waits.
+        password_stays_hidden("now");
+    }
+
+    fn password_stays_hidden(ask_from: &str) {
+        let command = vec!["PS1='ready> ' exec bash --norc --noprofile -i".to_string()];
+        let pty = Pty::spawn(&SpawnOptions { session_id: 1, cols: 80, rows: 24, env: &[], command: &command }).unwrap();
+        let (mut seen, mut buf) = (Vec::new(), [0u8; 256]);
+        let mut until = |what: &str| {
+            let start = Instant::now();
+            loop {
+                if String::from_utf8_lossy(&seen).contains(ask_from) {
+                    pty.unread();
+                }
+                match pty.read(&mut buf) {
+                    Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+                let text = String::from_utf8_lossy(&seen).into_owned();
+                if text.contains(what) {
+                    return text;
+                }
+                assert!(start.elapsed() < Duration::from_secs(30), "no {what}: {text}");
+            }
+        };
+        until("ready> ");
+        let input = b"printf n%s ow; sleep 1; read -s p; echo len-${#p}\nhunter2\n";
+        assert_eq!(pty.write(input).unwrap(), input.len());
+        let text = until("len-7");
+        assert!(!text.contains("hunter2"), "{text}");
+        pty.kill();
+        reap(&pty);
+    }
+
     #[test]
     fn command_exit_code_and_sigpipe_default() {
         let command = vec!["yes | head -n 2; exit 3".to_string()];
+        plain_test_shell();
         let pty = Pty::spawn(&SpawnOptions {
             session_id: 1,
             cols: 80,

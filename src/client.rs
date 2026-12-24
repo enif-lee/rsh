@@ -152,6 +152,9 @@ pub enum Outcome {
     Switch(Target),
     /// Session is gone on the server; user chose to start or reattach it.
     Reconnect,
+    /// Without a terminal: detached at the time limit with input that had
+    /// not arrived, or that the session's program had not read.
+    Unread,
     Exited(i32),
     Kicked(String),
 }
@@ -783,6 +786,10 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
     // a fast retransmit; a few more cover lost ones.
     let mut dup_acked = (0u32, 0u64, 0u8);
     let mut script_activity = start;
+    // What the newest packet said about unread input (`FLAG_UNREAD`), and
+    // when that was last so.
+    let mut unread = (0u64, false);
+    let mut unread_at = None;
     let mut wake = Wakeful::new(start);
     let mut alert_drawn = start;
     let mut sync_since: Option<Instant> = None;
@@ -1033,6 +1040,9 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
             let data: &[u8] = stream.data;
             if let Some(status) = stream.scroll.and_then(|status| link.scroll_status(packet.counter, status)) {
                 out.queue_view_status(stream.out_gen, stream.end_offset, status);
+            }
+            if packet.counter > unread.0 {
+                unread = (packet.counter, stream.flags & proto::FLAG_UNREAD != 0);
             }
             if tx.on_ack(0, stream.in_ack, now, !data.is_empty()) {
                 // Accepted input can still be queued for the remote PTY.
@@ -1743,13 +1753,35 @@ pub fn run(mux: &mut HostMux, attached: &Attached, input: Input, screen: &mut dy
         out.updates = updates;
         out.flush_paced(now)?;
         if let Some(eof) = stdin_eof {
-            let quiet = now.duration_since(script_activity.max(eof)) >= SCRIPT_IDLE;
-            if (tx.pending() == 0 && !behind && quiet) || now.duration_since(eof) >= SCRIPT_LIMIT {
+            // What someone else typed into the session is not ours to await.
+            let unread = unread.1 && tx.end() > 0;
+            if unread {
+                unread_at = Some(now);
+            }
+            if let Some(outcome) = script_end(now, eof, script_activity, unread_at, tx.pending() > 0, behind) {
                 detach(&mut link, &rx, size, now);
-                return Ok(Outcome::Detached);
+                return Ok(outcome);
             }
         }
     }
+}
+
+/// Whether a client without a terminal is done, its input having ended at
+/// `eof`: after a quiet spell, which starts once the program has its input
+/// (last seen unread at `unread_at`), or at the time limit.
+fn script_end(now: Instant, eof: Instant, activity: Instant, unread_at: Option<Instant>, unsent: bool, behind: bool) -> Option<Outcome> {
+    let unread = unread_at == Some(now);
+    let since = |at: Instant| now.saturating_duration_since(at);
+    // Input read just before the limit still gets its quiet spell.
+    let just_read = !unread && unread_at.is_some_and(|at| since(at) < SCRIPT_IDLE);
+    let quiet = since(activity.max(eof)) >= SCRIPT_IDLE && !just_read;
+    if quiet && !unread && !unsent && !behind {
+        return Some(Outcome::Detached);
+    }
+    if since(eof) < SCRIPT_LIMIT || just_read {
+        return None;
+    }
+    Some(if unread || unsent { Outcome::Unread } else { Outcome::Detached })
 }
 
 fn client_stream<'a>(rx: &Receiver, size: (u16, u16), flags: u8, offset: u64, data: &'a [u8]) -> ClientStream<'a> {
@@ -2800,6 +2832,27 @@ pub fn human(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_ends_when_its_input_was_read_or_says_so() {
+        let eof = Instant::now();
+        let at = |ms: u64| eof + Duration::from_millis(ms);
+        let end = |now, activity, unread_at: Option<u64>, unsent| script_end(at(now), eof, at(activity), unread_at.map(at), unsent, false);
+        // Quiet for 1.5 s after the last output, with nothing unread.
+        assert_eq!(end(1499, 0, None, false), None);
+        assert_eq!(end(1500, 0, None, false), Some(Outcome::Detached));
+        // Unread input holds that back, and the spell starts once it is read.
+        assert_eq!(end(4000, 0, Some(4000), false), None);
+        assert_eq!(end(5000, 0, Some(4000), false), None);
+        assert_eq!(end(5500, 0, Some(4000), false), Some(Outcome::Detached));
+        // At the limit: unread or undelivered input is no success.
+        assert_eq!(end(15_000, 0, Some(15_000), false), Some(Outcome::Unread));
+        assert_eq!(end(15_000, 0, None, true), Some(Outcome::Unread));
+        assert_eq!(end(15_000, 14_900, None, false), Some(Outcome::Detached));
+        // Read just before the limit: the output still gets its time.
+        assert_eq!(end(15_000, 0, Some(14_500), false), None);
+        assert_eq!(end(16_000, 15_900, Some(14_500), false), Some(Outcome::Detached));
+    }
 
     #[test]
     fn a_signal_queued_before_poll_wakes_it_and_can_be_drained() {

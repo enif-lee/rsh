@@ -9,6 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod serving;
+
 struct Menu {
     pty: Pty,
     screen: Terminal,
@@ -37,6 +39,7 @@ impl Menu {
             .map(|s| rsh::remote::shell_quote(s))
             .collect::<Vec<_>>()
             .join(" ");
+        rsh::pty::plain_test_shell();
         let pty = Pty::spawn(&SpawnOptions {
             session_id: 0,
             cols: 130,
@@ -211,19 +214,18 @@ fn help_always_uses_colors() {
 
 #[test]
 fn tmux_menu_rename_is_visible_in_an_immediate_and_reopened_list() {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
+    rsh::pty::plain_test_shell();
     if Command::new("tmux").arg("-V").output().is_err() {
         return;
     }
     let dir = Temp::new("tmux");
     struct Backend {
-        child: std::process::Child,
+        _server: serving::Serving,
         dir: PathBuf,
     }
     impl Drop for Backend {
         fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
             let _ = Command::new("tmux")
                 .arg("kill-server")
                 .env("TMUX_TMPDIR", &self.dir)
@@ -254,36 +256,19 @@ fn tmux_menu_rename_is_visible_in_an_immediate_and_reopened_list() {
     let mut store = AuthStore::new();
     store.insert("fixture.example", "token");
     store.save(&auth).unwrap();
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let address = format!("127.0.0.1:{port}");
-    let child = Command::new(env!("CARGO_BIN_EXE_rsh"))
-        .args([
-            "serve",
-            "--bind",
-            &address,
-            "--authorized",
-            auth.to_str().unwrap(),
-        ])
-        .env("TMUX_TMPDIR", &dir.0)
-        .env_remove("TMUX")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let key = Key::from_token("token");
+    let server = serving::serve(&dir.0.join("serve.log"), &key, |addr| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsh"));
+        cmd.args(["serve", "--bind", &addr.to_string(), "--authorized"]).arg(&auth);
+        cmd.env("TMUX_TMPDIR", &dir.0).env_remove("TMUX");
+        cmd
+    });
+    let peer = server.peer;
+    let address = peer.to_string();
     let _backend = Backend {
-        child,
+        _server: server,
         dir: dir.0.clone(),
     };
-    let peer = address.parse().unwrap();
-    let key = Key::from_token("token");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while net::list_sessions_wait(peer, &key, Duration::from_millis(100)).is_err() {
-        assert!(Instant::now() < deadline);
-    }
     // Keep a native tmux client attached throughout. It must not affect
     // rsh's detached/attached labels, colors or sorting.
     let command = format!(
@@ -319,6 +304,8 @@ fn tmux_menu_rename_is_visible_in_an_immediate_and_reopened_list() {
     };
     assert_eq!(tmux_clients(), 1);
     let args = ["ls", "--auth", auth.to_str().unwrap(), "--peer", &address];
+    // The server has found tmux before the menu asks, once, for the list.
+    serving::list_tmux(peer, &key);
     let mut menu = Menu::start(&args, &dir.0, false, "xterm-256color");
     menu.wait("[1] tmux before  detached");
     assert!(
@@ -366,10 +353,12 @@ fn tmux_menu_rename_is_visible_in_an_immediate_and_reopened_list() {
     assert_eq!(active.attr("tmux   after", "after").fg, rsh::terminal::Color::Indexed(6));
     assert_eq!(active.attr("tmux   after", "attached").fg, rsh::terminal::Color::Indexed(2));
     assert_ne!(active.attr("tmux   after", "idle").flags & rsh::terminal::DIM, 0);
-    assert!(
-        tmux_clients() >= 2,
-        "native and rsh tmux clients are both actually attached"
-    );
+    // rsh lists its session as attached before the tmux client in it is.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while tmux_clients() < 2 {
+        assert!(Instant::now() < deadline, "native and rsh tmux clients are both actually attached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     active.send(b"\x1b[A\x1b[Bm");
     active.wait("Rename session");
     active.send(b"\x7f\x7f\x7f\x7f\x7flater\r");
@@ -403,7 +392,7 @@ fn in_session_rename_returns_to_list_and_can_switch_afterwards() {
     store.save(&auth).unwrap();
     let key = Key::from_token("token");
     let socket = net::bind_for(server.addr()).unwrap();
-    let mut other = 0;
+    let (mut before, mut other) = (0, 0);
     for name in ["before", "other"] {
         let hello = net::new_hello("fixture.example", Action::Named(name.into()), (80, 24), &[]);
         let HelloReply::Ready(done) = net::hello(&socket, server.addr(), &key, &hello).unwrap()
@@ -418,8 +407,13 @@ fn in_session_rename_returns_to_list_and_can_switch_afterwards() {
             };
             let bytes = rsh::proto::seal(&done.key, rsh::crypto::Dir::ToServer, rsh::proto::KIND_STREAM, done.attach, &detach.encode());
             socket.send_to(&bytes, server.addr()).unwrap();
+        } else {
+            before = done.attached.session;
         }
     }
+    // The least idle comes first: before, whose shell is heard from last.
+    server.wait_for_shell(other);
+    server.wait_for_shell(before);
     let deadline = Instant::now() + Duration::from_secs(2);
     while !net::list_sessions_wait(server.addr(), &key, Duration::from_secs(1)).unwrap()
         .iter().any(|s| s.id == other && !s.attached) {
@@ -543,12 +537,17 @@ fn list_arrows_wrap_with_filtered_single_and_empty_results() {
     store.save(&auth).unwrap();
     let key = Key::from_token("token");
     let socket = net::bind_for(server.addr()).unwrap();
+    let mut ids = Vec::new();
     for name in ["wrap-a", "wrap-b"] {
         let hello = net::new_hello("fixture.example", Action::Named(name.into()), (80, 24), &[]);
-        assert!(matches!(
-            net::hello(&socket, server.addr(), &key, &hello).unwrap(),
-            HelloReply::Ready(_)
-        ));
+        let HelloReply::Ready(done) = net::hello(&socket, server.addr(), &key, &hello).unwrap() else {
+            panic!("denied")
+        };
+        ids.push(done.attached.session);
+    }
+    // The least idle comes first: wrap-a, whose shell is heard from last.
+    for id in ids.into_iter().rev() {
+        server.wait_for_shell(id);
     }
     let address = server.addr().to_string();
     let mut menu = Menu::start(
@@ -713,6 +712,7 @@ fn header_stats_toggle_live_and_persist_as_global_defaults() {
     menu.wait_for("measured RTT", |text| text.contains("KB/s]") && !text.contains("--ms"));
     // Drive real remote output, so the header must measure nonzero FPS and traffic.
     let render = format!("{} test render --seconds 2.5 --fps 60\r", rsh::remote::shell_quote(env!("CARGO_BIN_EXE_rsh")));
+    server.wait_for_shell(server.session_ids()[0]);
     menu.send(render.as_bytes());
     menu.wait_for("active output statistics", |text| {
         let top = text.lines().next().unwrap_or("");
@@ -906,8 +906,8 @@ fn in_session_new_shell_uses_the_selected_host() {
     );
     list.wait("new session on two@127.0.0.1");
     list.send(b"/two@");
-    list.wait("filter: two@");
-    assert!(list.text().contains("rsh remote-1"));
+    // The filter line is drawn before the rows.
+    list.wait_for("filter: two@", |text| text.contains("filter: two@") && text.contains("rsh remote-1"));
     assert!(!list.text().contains("rsh before"));
 }
 

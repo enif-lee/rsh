@@ -20,6 +20,30 @@ fn server() -> Server {
     server
 }
 
+/// A new server on the port of one just dropped. A child another test
+/// forked holds a copy of the old socket until it execs, so the port can
+/// stay taken for a moment.
+fn restart(addr: SocketAddr) -> Server {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Server::bind(addr, &rsh::net::AuthStore::new()) {
+            Ok(server) => return server,
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("bind {addr} again: {err}"),
+        }
+    }
+}
+
+/// The session `name` with its shell ready, before a test's own client
+/// attaches: what is measured there does not include the shell's start.
+fn shell(server: &Server, name: &str) {
+    let mut mux = HostMux::new();
+    let attached = attach(server.addr(), &mut mux, Action::Named(name.into()), &[]);
+    server.wait_for_shell(attached.session);
+}
+
 fn key() -> Key {
     Key::from_token(TOKEN)
 }
@@ -143,6 +167,7 @@ impl Drop for LossyProxy {
 #[test]
 fn shell_output_and_resume_redraws_screen() {
     let server = server();
+    shell(&server, "work");
     let (first, outcome, out) = run_script(server.addr(), Action::Named("work".into()), "echo MARK:$RSH_SESSION\n");
     assert_eq!(outcome, Outcome::Detached);
     let text = String::from_utf8_lossy(&out);
@@ -231,6 +256,7 @@ impl Drop for DelayProxy {
 fn output_over_a_slow_round_trip_is_compressed_and_exact() {
     let server = server();
     let proxy = DelayProxy::start(server.addr(), Duration::from_millis(25));
+    shell(&server, "far");
     let (_, outcome, out) = run_script(proxy.addr, Action::Named("far".into()), "sleep 1; yes abcdefgh | head -n 2000; echo DONE-$((6*7))\n");
     assert_eq!(outcome, Outcome::Detached);
     let text = String::from_utf8_lossy(&out);
@@ -251,6 +277,7 @@ fn where_udp_is_blocked_the_session_goes_over_tcp() {
     let started = Instant::now();
     // A listing (with less time than a handshake) goes over TCP too.
     assert!(net::list_sessions(server.addr(), &key()).unwrap().is_empty());
+    shell(&server, "tcp");
     let (first, outcome, out) = run_script(server.addr(), Action::Named("tcp".into()), "seq 1 30000; echo MARK:$RSH_SESSION\n");
     assert_eq!(outcome, Outcome::Detached);
     assert!(first.wire.borrow().is_none(), "run took the connection");
@@ -271,8 +298,21 @@ fn where_udp_is_blocked_the_session_goes_over_tcp() {
 fn idle_tcp_connections_do_not_shut_out_clients() {
     let server = server();
     server.set_drop_udp(true);
-    let idle: Vec<_> = (0..300).map(|_| std::net::TcpStream::connect(server.addr()).unwrap()).collect();
+    let idle: Vec<_> = (0..300)
+        .map(|_| {
+            // More at once than the listen queue holds are reset on a busy machine.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match std::net::TcpStream::connect(server.addr()) {
+                    Ok(stream) => return stream,
+                    Err(err) => assert!(Instant::now() < deadline, "{err}"),
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        })
+        .collect();
     thread::sleep(Duration::from_millis(300));
+    shell(&server, "crowd");
     let (_, outcome, out) = run_script(server.addr(), Action::Named("crowd".into()), "echo MARK-$((6*7))\n");
     assert_eq!(outcome, Outcome::Detached);
     assert!(String::from_utf8_lossy(&out).contains("MARK-42"));
@@ -287,10 +327,9 @@ fn input_past_the_pty_backlog_arrives_whole_over_tcp() {
     // the pty, so part is dropped there and must come again.
     let mut mux = HostMux::new();
     let attached = attach(server.addr(), &mut mux, Action::Named("paste".into()), &[
-        "stty raw -echo && printf 'PTY_READY\\r\\n' && sleep 2 && bytes=$(head -c 600000 | wc -c) && sleep 1 && printf 'BYTES:%s\\r\\n' \"$bytes\"",
+        "stty raw -echo && printf 'PTY_READY\\r\\n' && sleep 2 && bytes=$(head -c 600000 | wc -c) && sleep 1 && printf 'BYTES:%s\\r\\n' \"$bytes\" && head -c 1 >/dev/null",
     ]);
-    // Wait for raw mode before sending any bytes. The command delays its
-    // result so the client must keep reading after the final input ACK.
+    // Wait for raw mode before sending any bytes.
     let deadline = Instant::now() + Duration::from_secs(5);
     while !server
         .session_screen(attached.session)
@@ -299,11 +338,28 @@ fn input_past_the_pty_backlog_arrives_whole_over_tcp() {
         assert!(Instant::now() < deadline, "remote command did not set raw mode");
         thread::sleep(Duration::from_millis(5));
     }
-    let mut out = Vec::new();
+    // The program ends only when typed to again: on a busy machine it may
+    // still be counting when the first client's quiet spell is over.
     let outcome = client::run(
         &mut mux,
         &attached,
         Input::Script("x\n".repeat(300_000).into_bytes()),
+        &mut Vec::new(),
+        client::Options { size: (80, 24), escape: None, raw: None, forwarder: None, allowed_targets: Vec::new(), sessions: None, frames: None, tmux: None, clipboard_read: false, notifications: true, inspect: false, show_stats: false, controls: None },
+    )
+    .unwrap();
+    assert_eq!(outcome, Outcome::Detached);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !server.session_screen(attached.session).is_some_and(|rows| rows.iter().any(|line| line.starts_with("BYTES:"))) {
+        assert!(Instant::now() < deadline, "not all input arrived: {:?}", server.session_screen(attached.session));
+        thread::sleep(Duration::from_millis(5));
+    }
+    let attached = attach(server.addr(), &mut mux, Action::Named("paste".into()), &[]);
+    let mut out = Vec::new();
+    let outcome = client::run(
+        &mut mux,
+        &attached,
+        Input::Script(b"\n".to_vec()),
         &mut out,
         client::Options { size: (80, 24), escape: None, raw: None, forwarder: None, allowed_targets: Vec::new(), sessions: None, frames: None, tmux: None, clipboard_read: false, notifications: true, inspect: false, show_stats: false, controls: None },
     )
@@ -357,6 +413,7 @@ impl TcpProxy {
 #[test]
 fn a_broken_tcp_connection_is_made_again() {
     let server = server();
+    shell(&server, "cut");
     // Nothing answers UDP at the proxy's port.
     let proxy = TcpProxy::start(server.addr());
     let cutter = {
@@ -385,6 +442,7 @@ fn a_broken_tcp_connection_is_made_again() {
 #[test]
 fn compression_asked_for_works_on_a_fast_link_too() {
     let server = server();
+    shell(&server, "asked");
     let proxy = DelayProxy::start(server.addr(), Duration::ZERO);
     let mut mux = HostMux::new();
     let sock = mux.socket_for(HOST, proxy.addr).unwrap();
@@ -413,6 +471,7 @@ fn compression_asked_for_works_on_a_fast_link_too() {
 fn output_is_exact_through_loss_duplication_and_reordering() {
     let server = server();
     let proxy = LossyProxy::start(server.addr(), 20);
+    shell(&server, "lossy");
     let (_, outcome, out) = run_script(proxy.addr, Action::Named("lossy".into()), "seq 1 30000; echo DONE-$((6*7))\n");
     assert_eq!(outcome, Outcome::Detached);
     let text = String::from_utf8_lossy(&out);
@@ -519,8 +578,10 @@ fn server_adopts_new_client_address() {
 #[test]
 fn reattach_after_server_moves_port() {
     let server = server();
+    shell(&server, "move");
     let (first, _, _) = run_script(server.addr(), Action::Named("move".into()), "export KEEP=survives; echo set\n");
     let moved = server.rebind().unwrap();
+    shell(&server, "move");
     let (again, _, out) = run_script(moved, Action::Attach(first.session), "echo GOT:$KEEP\n");
     assert_eq!(again.session, first.session);
     assert!(String::from_utf8_lossy(&out).contains("GOT:survives"));
@@ -597,7 +658,7 @@ fn stale_attachment_is_told_after_server_restart() {
     let attached = attach(server.addr(), &mut mux, Action::Default, &[]);
     let addr = server.addr();
     drop(server);
-    let fresh = Server::bind(addr, &rsh::net::AuthStore::new()).unwrap();
+    let fresh = restart(addr);
     fresh.allow(HOST, TOKEN);
     let started = Instant::now();
     let mut out = Vec::new();
@@ -640,7 +701,7 @@ fn tty_prompts_to_reconnect_or_quit_after_server_restart() {
         let attached = attach(server.addr(), &mut mux, Action::Named("deadlock".into()), &[]);
         let addr = server.addr();
         drop(server);
-        let fresh = Server::bind(addr, &rsh::net::AuthStore::new()).unwrap();
+        let fresh = restart(addr);
         fresh.allow(HOST, TOKEN);
 
         let mut fds = [-1; 2];
@@ -726,6 +787,7 @@ fn ctrl_c_drops_a_large_unacked_backlog() {
     let server = server();
     let mut mux = HostMux::new();
     let attached = attach(server.addr(), &mut mux, Action::Named("flood".into()), &[]);
+    server.wait_for_shell(attached.session);
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut offset = 0u64;
     let mut type_bytes = |bytes: &[u8]| {
@@ -783,21 +845,31 @@ fn round_trip(port: u16, text: &[u8]) -> Vec<u8> {
 fn local_and_remote_port_forwarding() {
     use rsh::forward::{Forwarder, Spec};
     let server = server();
+    shell(&server, "fwd");
     let echo = echo_server();
-    let local_port = free_port();
-    let remote_port = free_port();
-    let remote = Spec { bind: "127.0.0.1".into(), port: remote_port, target: echo.to_string() };
+    // Another program can take a port between `free_port` and its use.
+    let in_use = "Address already in use";
     let mut mux = HostMux::new();
     let sock = mux.socket(HOST).unwrap();
-    let hello = net::new_hello_forwarding(HOST, Action::Named("fwd".into()), (80, 24), &[], &[remote.encode()]);
-    let ready = match net::hello(&sock, server.addr(), &key(), &hello).unwrap() {
-        HelloReply::Ready(ready) => *ready,
-        HelloReply::Denied(reason) => panic!("{reason}"),
+    let mut tries = 0;
+    let (remote_port, ready) = loop {
+        tries += 1;
+        assert!(tries <= 10, "every port was taken");
+        let port = free_port();
+        let remote = Spec { bind: "127.0.0.1".into(), port, target: echo.to_string() };
+        let hello = net::new_hello_forwarding(HOST, Action::Named("fwd".into()), (80, 24), &[], &[remote.encode()]);
+        let ready = match net::hello(&sock, server.addr(), &key(), &hello).unwrap() {
+            HelloReply::Ready(ready) => *ready,
+            HelloReply::Denied(reason) => panic!("{reason}"),
+        };
+        if !ready.attached.notes.iter().any(|note| note.contains(in_use)) {
+            break (port, ready);
+        }
     };
     assert!(ready.attached.notes.is_empty(), "{:?}", ready.attached.notes);
     let attached = Attached::new(HOST, server.addr(), &key(), ready);
     let mut forwarder = Forwarder::new(true);
-    forwarder.listen(&Spec { bind: "127.0.0.1".into(), port: local_port, target: echo.to_string() }).unwrap();
+    let local_port = forwarder.listen(&Spec { bind: "127.0.0.1".into(), port: 0, target: echo.to_string() }).unwrap().port();
     let runner = thread::spawn(move || {
         let mut out = Vec::new();
         client::run(
@@ -957,6 +1029,7 @@ fn revoked_token_ends_its_attachment_and_bad_permissions_fail_closed() {
     let server = Server::start("127.0.0.1:0".parse().unwrap(), &store, Some(auth.clone()), None).unwrap();
     let mut mux = HostMux::new();
     let attached = attach(server.addr(), &mut mux, Action::Default, &[]);
+    server.wait_for_shell(attached.session);
     rsh::net::AuthStore::new().save(&auth).unwrap();
     let mut out = Vec::new();
     let outcome = client::run(
@@ -998,6 +1071,7 @@ fn rename_preserves_attachment_and_refuses_collisions() {
     assert!(session.attached);
     assert!(listed.iter().any(|s| s.id == other.session && s.label == "occupied"));
     // The original attachment can still type and receive its output.
+    server.wait_for_shell(attached.session);
     let mut out = Vec::new();
     let outcome = client::run(&mut mux, &attached, Input::Script(b"echo RENAME_ALIVE; exit\n".to_vec()), &mut out,
         client::Options { size: (80, 24), escape: None, raw: None, forwarder: None, allowed_targets: Vec::new(), sessions: None, frames: None, tmux: None, clipboard_read: false, notifications: true, inspect: false, show_stats: false, controls: None }).unwrap();
@@ -1195,4 +1269,48 @@ fn picker_with_a_short_budget_still_falls_back_to_tcp() {
     server.set_drop_udp(true);
     let list = net::list(server.addr(), &key(), Duration::from_millis(950), true).unwrap();
     assert!(list.sessions.is_empty());
+}
+
+/// Old clients do not ask for `FLAG_UNREAD` and must see the packets they
+/// always did; one that asks is told, also when nothing else is sent.
+#[test]
+fn unread_input_is_told_only_to_a_client_that_asks() {
+    let server = server();
+    for ask in [false, true] {
+        let mut mux = HostMux::new();
+        let sock = mux.socket(HOST).unwrap();
+        let mut hello = net::new_hello(HOST, Action::Named(format!("ask-{ask}")), (80, 24), &["stty -echo; printf up; sleep 2; read line; sleep 30".into()]);
+        if ask {
+            hello.features |= proto::FEATURE_UNREAD;
+        }
+        let ready = match net::hello(&sock, server.addr(), &key(), &hello).unwrap() {
+            HelloReply::Ready(ready) => *ready,
+            HelloReply::Denied(reason) => panic!("{reason}"),
+        };
+        let attached = Attached::new(HOST, server.addr(), &key(), ready);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !server.session_screen(attached.session).is_some_and(|rows| rows[0].starts_with("up")) {
+            assert!(Instant::now() < deadline, "program did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // One packet only: what comes back later is the server's own doing.
+        let input = proto::ClientStream { scroll: None, flags: 0, cols: 80, rows: 24, out_gen: 0, out_ack: 2, in_offset: 0, feedback: &[], data: b"hi\r" };
+        sock.send_to(&proto::seal(&attached.key, rsh::crypto::Dir::ToServer, proto::KIND_STREAM, attached.attach, &input.encode()), server.addr()).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let (end, mut told, mut buf) = (Instant::now() + Duration::from_secs(4), Vec::new(), [0u8; 2048]);
+        while Instant::now() < end {
+            let Ok((n, _)) = sock.recv_from(&mut buf) else { continue };
+            let Some(packet) = proto::open(&attached.key, rsh::crypto::Dir::ToClient, &buf[..n]).filter(|p| p.kind == proto::KIND_STREAM) else { continue };
+            let stream = proto::ServerStream::decode(&packet.payload).unwrap();
+            if stream.in_ack == 3 {
+                told.push(stream.flags & proto::FLAG_UNREAD != 0);
+            }
+        }
+        assert!(!told.is_empty(), "input not acked");
+        if ask {
+            assert_eq!((told[0], told[told.len() - 1]), (true, false), "{told:?}");
+        } else {
+            assert!(!told.contains(&true), "{told:?}");
+        }
+    }
 }

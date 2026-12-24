@@ -64,7 +64,9 @@ pub fn list() -> Vec<Found> {
     let mut command = Command::new(tmux);
     // The server's own TMUX (started inside tmux) would point at that
     // server; sessions use the default one (`pty::child_env` drops it too).
-    command.args(["list-sessions", "-F", FORMAT]).env_remove("TMUX").env_remove("TMUX_PANE");
+    // `-u`: without a UTF-8 locale, which this server may not have, tmux
+    // prints tabs and non-ASCII characters as `_`.
+    command.args(["-u", "list-sessions", "-F", FORMAT]).env_remove("TMUX").env_remove("TMUX_PANE");
     parse(&run(command, Duration::from_secs(1), |_| false))
 }
 

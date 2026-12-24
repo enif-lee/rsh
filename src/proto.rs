@@ -118,6 +118,13 @@ pub const FLAG_ZSTREAM: u8 = 2;
 pub const FLAG_UPDATES: u8 = 8;
 /// Ordinary clients keep no history; scroll requests select the server's view.
 pub const FEATURE_SCROLL: u8 = 32;
+/// HELLO features: the client has no terminal and ends once its input is
+/// used and output goes quiet: it wants `FLAG_UNREAD`.
+pub const FEATURE_UNREAD: u8 = 64;
+/// Server stream flag, for clients with `FEATURE_UNREAD`: input that arrived
+/// has not been read by the session's program yet (a login shell still
+/// starting). Echo tells the client nothing: the terminal echoes on arrival.
+pub const FLAG_UNREAD: u8 = 64;
 /// Optional scroll request/status in client/server stream headers.
 pub const FLAG_SCROLL: u8 = 32;
 

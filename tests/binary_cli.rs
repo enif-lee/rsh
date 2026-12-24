@@ -1,7 +1,10 @@
 use std::io::Write;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use rsh::net::{AuthStore, Server};
+
+mod serving;
 
 fn bin() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsh"));
@@ -29,16 +32,43 @@ fn marker(text: &str) -> u64 {
 }
 
 
-fn spawn_with(args: &[&str], auth: &std::path::Path, peer: &str, script: &[u8]) -> String {
+/// `Server::wait_for_shell` for a server in another process: `type_line`
+/// types a command into the shell, which makes a file in `dir`.
+fn wait_for_shell(dir: &std::path::Path, type_line: impl FnOnce(&str)) {
+    let made = dir.join("ready");
+    type_line(&format!("touch {}", rsh::remote::shell_quote(&made.to_string_lossy())));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !made.exists() {
+        assert!(Instant::now() < deadline, "no shell: {} was not made", made.display());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until `server` has a session whose shell is ready: a login shell
+/// still starting can outlast the quiet spell after which a client
+/// without a terminal detaches.
+fn wait_for_session(server: &Server) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(id) = server.session_ids().first() {
+            return server.wait_for_shell(*id);
+        }
+        assert!(Instant::now() < deadline, "no session");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn spawn_with(server: &Server, args: &[&str], auth: &std::path::Path, script: &[u8]) -> String {
     let mut child = bin()
         .args(args)
         .env("RSH_AUTH", auth)
-        .env("RSH_PEER", peer)
+        .env("RSH_PEER", server.addr().to_string())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    wait_for_session(server);
     child.stdin.as_mut().unwrap().write_all(script).unwrap();
     drop(child.stdin.take());
     let out = child.wait_with_output().unwrap();
@@ -48,6 +78,68 @@ fn spawn_with(args: &[&str], auth: &std::path::Path, peer: &str, script: &[u8]) 
     assert!(!stdout.contains("authentication required"), "{stdout}");
     assert!(!stderr.contains("authentication required"), "{stderr}");
     console::strip_ansi_codes(&stdout).into_owned()
+}
+
+/// A client without a terminal that types `hi` into a new session running
+/// `command`: its exit code, stdout and stderr.
+fn type_into(tag: &str, command: &str) -> (Option<i32>, String, String) {
+    type_into_then(tag, command, |_| {})
+}
+
+/// `then` gets a client for the same server once the script has ended.
+fn type_into_then(tag: &str, command: &str, then: impl FnOnce(&mut std::process::Command)) -> (Option<i32>, String, String) {
+    let peer = Server::spawn();
+    peer.allow("fixture.example", "secret-token");
+    let dir = std::env::temp_dir().join(format!("rsh-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let auth = dir.join("auth");
+    let mut store = AuthStore::new();
+    store.insert("fixture.example", "secret-token");
+    store.save(&auth).unwrap();
+    let mut child = bin()
+        .args(["fixture.example", "--", command])
+        .env("RSH_AUTH", &auth)
+        .env("RSH_PEER", peer.addr().to_string())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hi\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    then(bin().env("RSH_AUTH", &auth).env("RSH_PEER", peer.addr().to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// As a login shell that takes long to start: the client must not take the
+/// quiet before the program reads its input for the end of its output.
+#[test]
+fn a_script_waits_until_its_input_is_read() {
+    let (code, out, err) = type_into("late", "sleep 4; read line; echo OUT-$line");
+    assert!(out.contains("OUT-hi"), "{code:?} {out} {err}");
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// The program goes on: the client leaves by itself, and not at the limit.
+#[test]
+fn a_script_leaves_once_its_input_is_read() {
+    let (code, out, err) = type_into("read", "sleep 3; read line; echo OUT-$line; exec sleep 40");
+    assert!(out.contains("OUT-hi"), "{code:?} {out} {err}");
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn a_script_whose_input_is_never_read_fails() {
+    let (code, out, err) = type_into_then("never", "exec sleep 40", |rsh| {
+        // One that only looks does not wait for what others typed.
+        let start = Instant::now();
+        let look = rsh.arg("fixture.example").stdin(std::process::Stdio::null()).output().unwrap();
+        assert_eq!(look.status.code(), Some(0), "{}", String::from_utf8_lossy(&look.stderr));
+        assert!(start.elapsed() < Duration::from_secs(12), "{:?}", start.elapsed());
+    });
+    assert_eq!(code, Some(1), "{out} {err}");
+    assert!(err.contains("has not read all of its input"), "{err}");
 }
 
 #[test]
@@ -60,21 +152,20 @@ fn binary_host_and_ls_repeat_same_session() {
     let mut store = AuthStore::new();
     store.insert("fixture.example", "secret-token");
     store.save(&auth).unwrap();
-    let peer_addr = peer.addr().to_string();
 
     let script = b"echo MARK:$RSH_SESSION\n";
-    let first = spawn_with(&["fixture.example"], &auth, &peer_addr, script);
-    let second = spawn_with(&["fixture.example"], &auth, &peer_addr, script);
+    let first = spawn_with(&peer, &["fixture.example"], &auth, script);
+    let second = spawn_with(&peer, &["fixture.example"], &auth, script);
     assert!(!first.to_lowercase().contains("password"), "{first}");
     assert_eq!(marker(&first), marker(&second), "{first}\n{second}");
 
     let pick = b"1\necho MARK:$RSH_SESSION\n";
-    let listed = spawn_with(&["ls"], &auth, &peer_addr, pick);
+    let listed = spawn_with(&peer, &["ls"], &auth, pick);
     let only = marker(&first);
     assert!(listed.lines().any(|line| line.starts_with("[1] rsh ")), "{listed}");
     assert_eq!(listed.lines().filter(|line| line.starts_with('[') && line.contains("] rsh ")).count(), 1, "{listed}");
     assert_eq!(marker(&listed), only, "{listed}");
-    let again = spawn_with(&["ls"], &auth, &peer_addr, pick);
+    let again = spawn_with(&peer, &["ls"], &auth, pick);
     assert_eq!(marker(&again), only, "{again}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -98,8 +189,10 @@ fn piped_stdin_streams_into_the_session() {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
+    wait_for_session(&peer);
     stdin.write_all(b"echo first-$((1+1))\n").unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(3));
+    wait_for_session(&peer);
     stdin.write_all(b"echo second-$((2+2))\n").unwrap();
     drop(stdin);
     let out = child.wait_with_output().unwrap();
@@ -111,13 +204,35 @@ fn piped_stdin_streams_into_the_session() {
 }
 
 #[test]
+fn a_port_taken_before_the_server_binds_it_is_replaced() {
+    let dir = std::env::temp_dir().join(format!("rsh-port-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let auth = dir.join("auth");
+    let mut store = AuthStore::new();
+    store.insert("port.example", "tok");
+    store.save(&auth).unwrap();
+    let taken = std::cell::RefCell::new(Vec::new());
+    let server = serving::serve(&dir.join("serve.log"), &rsh::crypto::Key::from_token("tok"), |addr| {
+        if taken.borrow().is_empty() {
+            taken.borrow_mut().push(std::net::UdpSocket::bind(addr).unwrap());
+        }
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsh"));
+        cmd.args(["serve", "--bind", &addr.to_string(), "--authorized"]).arg(&auth);
+        cmd
+    });
+    assert_ne!(server.peer, taken.borrow()[0].local_addr().unwrap());
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn live_upgrade_keeps_sessions_and_attached_clients() {
     use rsh::client::{self, Attached, Input, Outcome};
-    use rsh::crypto::Key;
+    use rsh::crypto::{Dir, Key};
     use rsh::net::{self, HelloReply, HostMux};
-    use rsh::proto::Action;
-    use std::time::{Duration, Instant};
+    use rsh::proto::{self, Action};
 
+    rsh::pty::plain_test_shell();
     let dir = std::env::temp_dir().join(format!("rsh-upgrade-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -127,25 +242,24 @@ fn live_upgrade_keeps_sessions_and_attached_clients() {
     let mut store = AuthStore::new();
     store.insert("up.example", "tok");
     store.save(&auth).unwrap();
-    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let log = std::fs::File::create(dir.join("serve.log")).unwrap();
-    let mut server = Command::new(&exe)
-        .args(["--bind", &format!("127.0.0.1:{port}"), "serve", "--authorized"])
-        .arg(&auth)
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .spawn()
-        .unwrap();
-    let peer: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let key = Key::from_token("tok");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while net::list_sessions_wait(peer, &key, Duration::from_millis(200)).is_err() {
-        assert!(Instant::now() < deadline, "server did not start");
-    }
+    let mut serving = serving::serve(&dir.join("serve.log"), &key, |addr| {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["--bind", &addr.to_string(), "serve", "--authorized"]).arg(&auth);
+        cmd
+    });
+    let (peer, port) = (serving.peer, serving.peer.port());
+    let server = &mut serving.child;
     let pidfile = dir.join(format!("serve-{port}.pid"));
     let args = rsh::upgrade::process_args(server.id() as i32).unwrap();
     assert!(rsh::upgrade::is_rsh_serve(&args));
     assert_eq!(rsh::upgrade::serve_authorized(&args).as_ref(), Some(&auth));
+    // The server answers before it writes its pidfile.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&pidfile).map_or(true, |text| !text.ends_with('\n')) {
+        assert!(Instant::now() < deadline, "no pidfile");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let before = std::fs::read_to_string(&pidfile).unwrap();
 
     let attach = |action: Action| {
@@ -155,8 +269,17 @@ fn live_upgrade_keeps_sessions_and_attached_clients() {
         let HelloReply::Ready(ready) = net::hello(&sock, peer, &key, &hello).unwrap() else { panic!("denied") };
         (mux, Attached::new("up.example", peer, &key, *ready))
     };
-    let (mut mux, attached) = attach(Action::Named("keep".into()));
+    let (_, attached) = attach(Action::Named("keep".into()));
     let session = attached.session;
+    // The script's client detaches after a quiet spell: the shell must be up.
+    let sock = net::bind_for(peer).unwrap();
+    wait_for_shell(&dir, |line| {
+        let line = format!("{line}\r");
+        let stream = proto::ClientStream { scroll: None, flags: 0, cols: 80, rows: 24, out_gen: 0, out_ack: 0, in_offset: 0, feedback: &[], data: line.as_bytes() };
+        sock.send_to(&proto::seal(&attached.key, Dir::ToServer, proto::KIND_STREAM, attached.attach, &stream.encode()), peer).unwrap();
+    });
+    let (mut mux, attached) = attach(Action::Named("keep".into()));
+    assert_eq!(attached.session, session);
     let script = b"export KEEP=yes; for i in $(seq 1 14); do echo tick-$i; sleep 0.5; done\n".to_vec();
     let client = std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -248,8 +371,7 @@ fn live_upgrade_keeps_sessions_and_attached_clients() {
     assert!(log.contains("cannot take over"), "{log}");
     assert!(log.contains("kept 2 sessions"), "{log}");
 
-    let _ = server.kill();
-    let _ = server.wait();
+    drop(serving);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -261,12 +383,12 @@ fn tmux_sessions_are_joined_listed_and_left() {
     use rsh::crypto::Key;
     use rsh::net::{self, HelloReply, HostMux};
     use rsh::proto::Action;
-    use std::time::{Duration, Instant};
 
     if Command::new("tmux").arg("-V").output().map_or(true, |out| !out.status.success()) {
         eprintln!("no tmux; skipped");
         return;
     }
+    rsh::pty::plain_test_shell();
     let dir = std::env::temp_dir().join(format!("rsh-tmux-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -293,27 +415,15 @@ fn tmux_sessions_are_joined_listed_and_left() {
     let mut store = AuthStore::new();
     store.insert("t.example", "tok");
     store.save(&auth).unwrap();
-    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut server = Command::new(env!("CARGO_BIN_EXE_rsh"))
-        .args(["serve", "--bind", &format!("127.0.0.1:{port}"), "--authorized"])
-        .arg(&auth)
-        .env("TMUX_TMPDIR", &dir)
-        .env_remove("TMUX")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let server_pid = server.id() as i32;
-    let stop_server = Cleanup(Box::new(move || unsafe {
-        libc::kill(server_pid, libc::SIGTERM);
-    }));
-    let peer: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let key = Key::from_token("tok");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while net::list_sessions_wait(peer, &key, Duration::from_millis(200)).is_err() {
-        assert!(Instant::now() < deadline, "server did not start");
-    }
-    let listed = net::list(peer, &key, Duration::from_secs(5), true).unwrap();
+    let server = serving::serve(&dir.join("serve.log"), &key, |addr| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsh"));
+        cmd.args(["serve", "--bind", &addr.to_string(), "--authorized"]).arg(&auth);
+        cmd.env("TMUX_TMPDIR", &dir).env_remove("TMUX");
+        cmd
+    });
+    let peer = server.peer;
+    let listed = serving::list_tmux(peer, &key);
     let outside = listed.tmux.iter().find(|t| t.name == "outside").expect("the tmux session made outside rsh is listed");
     assert_eq!((outside.cols, outside.rows, outside.session), (90, 20, 0));
     assert!(net::list(peer, &key, Duration::from_secs(5), false).unwrap().tmux.is_empty(), "only when asked");
@@ -344,12 +454,20 @@ fn tmux_sessions_are_joined_listed_and_left() {
     let (mut mux, first, created) = join();
     assert!(created);
     assert_eq!(first.label, "work");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tmux(&["list-sessions", "-F", "#{session_name}"]).lines().any(|name| name == "work") {
+        assert!(Instant::now() < deadline, "tmux session not made");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_for_shell(&dir, |line| {
+        tmux(&["send-keys", "-t", "work", line, "Enter"]);
+    });
     let (outcome, text) = run(&mut mux, &first, b"echo from-tmux-$((6*7))\n");
     assert_eq!(outcome, Outcome::Detached, "{text}");
     assert!(text.contains("from-tmux-42"), "{text}");
     assert!(tmux(&["list-sessions", "-F", "#{session_name}"]).lines().any(|name| name == "work"));
     std::thread::sleep(Duration::from_millis(2100));
-    let listed = net::list(peer, &key, Duration::from_secs(5), true).unwrap();
+    let listed = serving::list_tmux(peer, &key);
     let work = listed.tmux.iter().find(|t| t.name == "work").expect("work listed");
     assert_eq!((work.session, work.clients), (first.session, 1));
 
@@ -398,9 +516,8 @@ fn tmux_sessions_are_joined_listed_and_left() {
     assert!(tmux(&["list-sessions", "-F", "#{session_name}"]).lines().any(|name| name == "work"), "tmux session kept");
 
     // The tmux server goes while its socket is still there to reach it.
-    drop(stop_server);
+    drop(server);
     drop(tmux_server);
-    let _ = server.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -408,10 +525,7 @@ fn tmux_sessions_are_joined_listed_and_left() {
 fn server_history_and_partial_clipboard_effect_survive_live_upgrade() {
     use rsh::{crypto::{Dir, Key}, net::{self, HelloReply}, proto::{self, Action, Receiver, ScrollRequest, ScrollStatus}};
     use std::net::UdpSocket;
-    use std::time::{Duration, Instant};
 
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
     struct Client {
         socket: UdpSocket, peer: std::net::SocketAddr, key: Key, attach: u64,
         rx: Receiver, request: ScrollRequest, status: ScrollStatus, offset: u64, seen: Vec<u8>,
@@ -441,22 +555,20 @@ fn server_history_and_partial_clipboard_effect_survive_live_upgrade() {
             }
         }
     }
+    rsh::pty::plain_test_shell();
     let dir = std::env::temp_dir().join(format!("rsh-native-upgrade-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("rsh");
     std::fs::copy(env!("CARGO_BIN_EXE_rsh"), &exe).unwrap();
     let auth = dir.join("auth");
     let mut store = AuthStore::new(); store.insert("up.example", "tok"); store.save(&auth).unwrap();
-    let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let peer: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let log = std::fs::File::create(dir.join("serve.log")).unwrap();
-    let server = ChildGuard(Command::new(&exe).args(["serve", "--bind", &peer.to_string(), "--authorized"])
-        .arg(&auth).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
     let key = Key::from_token("tok");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while net::list_sessions_wait(peer, &key, Duration::from_millis(100)).is_err() {
-        assert!(Instant::now() < deadline, "server startup");
-    }
+    let server = serving::serve(&dir.join("serve.log"), &key, |addr| {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["serve", "--bind", &addr.to_string(), "--authorized"]).arg(&auth);
+        cmd
+    });
+    let (peer, port) = (server.peer, server.peer.port());
     let socket = net::bind_for(peer).unwrap();
     let marker = dir.join("partial-ready");
     let command = format!("stty -echo; n=0; while [ $n -lt 100 ]; do printf 'line-%03d\\n' $n; n=$((n+1)); done; printf 'READY\\n'; read a; printf '\\033]52;c;'; : > {}; read b; printf 'aGVsbG8=\\007'; read c",
@@ -484,7 +596,7 @@ fn server_history_and_partial_clipboard_effect_survive_live_upgrade() {
     let generation = client.rx.gen;
     std::fs::copy(env!("CARGO_BIN_EXE_rsh"), dir.join("next")).unwrap();
     std::fs::rename(dir.join("next"), &exe).unwrap();
-    unsafe { libc::kill(server.0.id() as i32, libc::SIGUSR2); }
+    unsafe { libc::kill(server.child.id() as i32, libc::SIGUSR2); }
     let deadline = Instant::now() + Duration::from_secs(5);
     while std::fs::read_to_string(&pidfile).unwrap_or_default() == before {
         assert!(Instant::now() < deadline, "server upgrade: {}", std::fs::read_to_string(dir.join("serve.log")).unwrap());
